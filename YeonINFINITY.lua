@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v60 - admin panel
+--[[ BGSI | YeonINFINITY v61 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -115,7 +115,12 @@
              no client code opens a rift chest by name at all.
              chestGoTo is simplified to the single Prompt-part
              aim. Spent-key proof unchanged (key, then display
-             """name fallback, honest SENT/REJECT with dist). v60 (v59 live log): all loops moved the player at once. The chest walk teleported once, then gifts/hatches teleported away during the 0.35s wait + travel lag, so AFTER WALK read 5279/5208 studs. A move lock (Bot.moveUntil) is now set by the chest walk; park() refuses moves while it runs and the main tick skips move jobs. chestGoTo re-teleports once after the wait; if still far it logs TRAVEL FAILED. Infinity/Ticket have no Cooldowns entry, so timers now read no cooldown data instead of a fake countdown, and REJECT logs say so."""
+             """name fallback, honest SENT/REJECT with dist). v60 (v59 live log): all loops moved the player at once. The chest walk teleported once, then gifts/hatches teleported away during the 0.35s wait + travel lag, so AFTER WALK read 5279/5208 studs. A move lock (Bot.moveUntil) is now set by the chest walk; park() refuses moves while it runs and the main tick skips move jobs. chestGoTo re-teleports once after the wait; if still far it logs TRAVEL FAILED. Infinity/Ticket have no Cooldowns entry, so timers now read no cooldown data instead of a fake countdown, and REJECT logs say so.""" v61 (move-lock re-read): the lock
+self-expired mid key-chest proof (6s deadline vs up to ~7s of
+waits per step) and a force-dead chest loop left it held for
+6s. chestGoTo now renews the deadline (os.clock()+10) before
+every wait; claimChests clears it on entry and on exit. The
+lock still auto-expires, so a dead loop cannot wedge movement.
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -132,7 +137,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v60): sectioned plain file; run-token guard, saved
+     Structure (v61): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -208,11 +213,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v60/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v61/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 60
+local YEON_VERSION = 61
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -4232,7 +4237,7 @@ end
 -- the model is not found or the player has no root part).
 local function chestGoTo(inst)
     if not inst then return nil end
-    Bot.moveUntil = os.clock() + 6
+    Bot.moveUntil = os.clock() + 10
     Bot.moveWhy = "chest claim"
     -- Single aim (v59): the Prompt part when one exists in
     -- the subtree, else the instance itself. The prompt rule
@@ -4247,14 +4252,16 @@ local function chestGoTo(inst)
     pcall(function() target = aim:GetPivot().Position end)
     if not target then Bot.moveUntil = 0; return nil end
     Bot.moveBypass = true goTo(target) Bot.moveBypass = false
+    Bot.moveUntil = os.clock() + 10
     task.wait(0.35)
     -- Re-teleport once (v60) if another loop won the race.
     local d1 = nil
     pcall(function() local h0 = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart") if h0 then d1 = (h0.Position - target).Magnitude end end)
     if d1 == nil or d1 > 20 then
         log(("chest walk %s: dist %s after first teleport - retry once"):format(tostring(inst.Name), d1 ~= nil and tostring(math.floor(d1)) or "?"))
-        Bot.moveUntil = os.clock() + 6
+        Bot.moveUntil = os.clock() + 10
         Bot.moveBypass = true goTo(target) Bot.moveBypass = false
+        Bot.moveUntil = os.clock() + 10
         task.wait(0.35)
     end
     local dist = nil
@@ -4402,6 +4409,9 @@ local function chestRiftPresent()
 end
 
 function Bot.claimChests()
+    -- Safety clear (v61): the lock auto-expires, but never carry
+    -- a stale lock into a new pass.
+    Bot.moveUntil = 0
     if not CFG.AutoChests then return end
     if dead() then return end
     local now = os.clock()
@@ -4663,6 +4673,8 @@ function Bot.claimLoopStart(name, tokenAttr, fn, waitS)
                     if CFG.AutoPrizes or CFG.AutoPass or CFG.AutoChests then
                         local ok, err = pcall(fn)
                         if not ok then log(name .. " loop error: " .. tostring(err)) end
+                        -- Lock safety (v61): a dead fn must not leave the move lock held.
+                        pcall(function() if (Bot.moveUntil or 0) > os.clock() then Bot.moveUntil = os.clock() end if Bot.moveBypass then Bot.moveBypass = false end end)
                     end
                     state.stamp = os.clock()
                     task.wait(waitS)
