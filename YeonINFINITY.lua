@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v47 - admin panel
+--[[ BGSI | YeonINFINITY v48 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -42,6 +42,9 @@
              key sends fire only for a rift actually present there
              (children read live, World attribute vs player world).
              The rift gate fails closed: unknown world = no send.
+             Open calls match game code exactly: prompt path sends
+             ClaimChest(name) with NO second arg; obby chests send
+             ClaimObbyChest(multi) and need the player at the chest.
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -58,7 +61,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v47): sectioned plain file; run-token guard, saved
+     Structure (v48): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -134,11 +137,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v47/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v48/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 47
+local YEON_VERSION = 48
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -4133,7 +4136,7 @@ function Bot.chestSendWorld(c, label)
     if (Bot.chests.nextAt[c.name] or 0) > now then return end
     Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + 1
     local before = chestFieldSnap(c)
-    if not fire("ClaimChest", c.name, true) then
+    if not fire("ClaimChest", c.name) then
         Bot.chests.nextAt[c.name] = now + 60
         log(("chest send FAILED %s - retry in 60s"):format(c.name))
         return
@@ -4145,7 +4148,7 @@ function Bot.chestSendWorld(c, label)
     -- Local timer is only a fallback until fresh data lands; the
     -- background confirm re-syncs it from Cooldowns when it proves.
     Bot.chests.nextAt[c.name] = os.clock() + c.cd
-    log(("chest sent %s via ClaimChest(%s, true) | try %d | confirm in background (chest fields only)"):format(c.name, c.name, Bot.chests.tries[c.name]))
+    log(("chest sent %s via ClaimChest(%s) | try %d | confirm in background (chest fields only)"):format(c.name, c.name, Bot.chests.tries[c.name]))
     chestConfirmBg(c, label, before, false, nil)
 end
 
@@ -4269,12 +4272,44 @@ function Bot.claimChests()
                 local spend = math.min(limit, have, c.burst)
                 local beforeK = chestFieldSnap(c)
                 local sentOk = true
+                -- Exact game calls: obby chests open with
+                -- ClaimObbyChest(multi) from the obby frame and
+                -- need the player within 15 studs of the chest
+                -- prompt (the server checks this). Rift/season
+                -- chests open with ClaimChest(name), no second arg.
+                local isObby = (c.cfg == "KeyObbyEasy" or c.cfg == "KeyObbyMedium"
+                    or c.cfg == "KeyObbyHard")
+                local callDesc = ("ClaimChest(%s)"):format(c.name)
+                if isObby then
+                    callDesc = "ClaimObbyChest(false)"
+                    -- Stand at the obby chest first (game gate:
+                    -- prompt within 15 studs). Best effort: go to
+                    -- the chest model, then send once per key.
+                    local chestInst = nil
+                    pcall(function()
+                        for _, inst in ipairs(WS:GetDescendants()) do
+                            if inst:IsA("Model") and inst.Name == c.name then
+                                chestInst = inst
+                                break
+                            end
+                        end
+                    end)
+                    if chestInst then
+                        local target = nil
+                        pcall(function() target = chestInst:GetPivot().Position end)
+                        if target then goTo(target + Vector3.new(0, 3, 0)) end
+                    end
+                end
                 for _ = 1, spend do
-                    if not fire("ClaimChest", c.name, true) then sentOk = false end
+                    if isObby then
+                        if not fire("ClaimObbyChest", false) then sentOk = false end
+                    else
+                        if not fire("ClaimChest", c.name) then sentOk = false end
+                    end
                 end
                 Bot.chests.nextAt[c.name] = os.clock() + 20
                 Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + spend
-                log(("key chest sent %s x%d via ClaimChest(%s, true) | keys %d (%s), cap %d"):format(c.name, spend, c.name, have, fname or "?", limit))
+                log(("key chest sent %s x%d via %s | keys %d (%s), cap %d"):format(c.name, spend, callDesc, have, fname or "?", limit))
                 -- Background confirm (chest fields / spent key only),
                 -- never Coins/Bubbles: farming moves those in 3s.
                 if sentOk then chestConfirmBg(c, "key chest", beforeK, true, spend) end
