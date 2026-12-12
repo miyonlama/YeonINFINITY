@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v41 - admin panel
+--[[ BGSI | YeonINFINITY v42 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -27,6 +27,10 @@
              15m) sits under an EVENT header in the Chests tab, separate
              from the always-on world chests. The user sets how many
              keys of each kind to spend; 0 means never spend.
+             Chest confirm uses chest-only fields in LocalData (a
+             cooldown/opened field for that chest, or a spent key);
+             Coins/Bubbles are not used, farming moves them. Confirm
+             runs in the background so one chest never blocks the next.
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -43,7 +47,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v41): sectioned plain file; run-token guard, saved
+     Structure (v42): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -116,11 +120,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v41/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v42/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 41
+local YEON_VERSION = 42
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -3783,6 +3787,7 @@ Bot.chests.diag = Bot.chests.diag or false
 Bot.chests.nextAt = Bot.chests.nextAt or {}
 Bot.chests.tries = Bot.chests.tries or {}
 Bot.chests.keySeen = Bot.chests.keySeen or {}
+Bot.chests.confirming = Bot.chests.confirming or {}
 
 local CHEST_WORLD = {
     { name = "Giant Chest",     cd = 900 },
@@ -3811,51 +3816,6 @@ local function chestDur(sec)
     sec = math.max(0, math.floor(sec + 0.5))
     if sec < 60 then return sec .. "s" end
     return math.floor(sec / 60) .. "m " .. (sec % 60) .. "s"
-end
-
--- Fresh-data confirm for chest sends. A FireServer that does not
--- error proves nothing: re-read LocalData for up to ~3s and report
--- what grew. "claimed" is logged only when a value grew.
-local function chestSnap(c)
-    local d = playerData()
-    if type(d) ~= "table" then return nil end
-    local have = c and chestKeyCount(c) or nil
-    return {
-        Coins = type(d.Coins) == "number" and d.Coins or nil,
-        Gems = type(d.Gems) == "number" and d.Gems or nil,
-        Bubbles = type(d.Bubbles) == "number" and d.Bubbles or nil,
-        key = have,
-    }
-end
-
-local function chestGrowth(before, after)
-    if type(before) ~= "table" or type(after) ~= "table" then return nil end
-    local parts = {}
-    for _, f in ipairs({ "Coins", "Gems", "Bubbles" }) do
-        local b, a = before[f], after[f]
-        if type(b) == "number" and type(a) == "number" and a > b then
-            parts[#parts + 1] = f .. " +" .. fmtNum(a - b)
-        end
-    end
-    if type(before.key) == "number" and type(after.key) == "number" and after.key > before.key then
-        parts[#parts + 1] = "keys +" .. tostring(after.key - before.key)
-    end
-    if #parts == 0 then return nil end
-    return table.concat(parts, ", ")
-end
-
--- Wait up to ~3s for fresh data to grow. Returns the growth text
--- (nil when nothing grew) and the last snapshot read.
-local function chestConfirm(before, c)
-    local last = before
-    for _ = 1, 6 do
-        task.wait(0.5)
-        if dead() then break end
-        last = chestSnap(c) or last
-        local g = chestGrowth(before, last)
-        if g then return g, last end
-    end
-    return nil, last
 end
 
 -- Cooldown fields in LocalData, for the first-scan diagnostic.
@@ -3969,26 +3929,157 @@ local function chestKeyDiag(d)
     end
 end
 
+-- Chest-only confirm signal. Coins and Bubbles grow from normal
+-- farming during the wait, so they can falsely log "claimed" and are
+-- NOT used. Proof is a chest-specific LocalData field changing: a
+-- cooldown/opened value for THIS chest (path holds this chest token,
+-- or a generic chest field with no other chest token), or, for key
+-- chests, this chest's key count dropping (a spent key). A number
+-- that only falls is ignored: a countdown ticking down is not proof.
+-- The exact field names are still unconfirmed; the first-scan diag
+-- logs matching fields so they can be pinned later. Until a field
+-- changes, the log stays at "NOT confirmed" - never a false claimed.
+local CHEST_TOKENS = { "giant", "void", "infinity", "ticket", "peppermint",
+    "halloween", "golden", "royal", "super", "dice", "season", "obby",
+    "easy", "medium", "hard", "christmas" }
+
+local function chestMyTokens(c)
+    if type(c) ~= "table" or type(c.name) ~= "string" then return {} end
+    local first = c.name:lower():match("^%a+") or ""
+    local toks = { first }
+    if first == "easy" or first == "medium" or first == "hard" then
+        toks[#toks + 1] = "obby"
+    end
+    return toks
+end
+
+local function chestPathMine(path, c)
+    local pl = tostring(path):lower()
+    local mine = chestMyTokens(c)
+    for _, t in ipairs(mine) do
+        if t ~= "" and pl:find(t, 1, true) then return true end
+    end
+    if pl:find("chest", 1, true) then
+        -- Generic chest field: counts only if no OTHER chest token
+        -- is in the path, so one chest cannot prove another.
+        for _, t in ipairs(CHEST_TOKENS) do
+            local isMine = false
+            for _, m in ipairs(mine) do if m == t then isMine = true break end end
+            if not isMine and pl:find(t, 1, true) then return false end
+        end
+        return true
+    end
+    return false
+end
+
+local function chestFieldSnap(c)
+    local d = playerData()
+    if type(d) ~= "table" then return nil end
+    local out = { fields = {}, key = nil }
+    local function walk(tbl, prefix, depth)
+        if depth > 4 or type(tbl) ~= "table" then return end
+        for k, v in pairs(tbl) do
+            if type(k) == "string" then
+                local path = prefix .. k
+                if type(v) == "number" or type(v) == "boolean" or type(v) == "string" then
+                    if chestPathMine(path, c) then out.fields[path] = v end
+                elseif type(v) == "table" then
+                    walk(v, path .. ".", depth + 1)
+                end
+            end
+        end
+    end
+    walk(d, "", 0)
+    if type(c) == "table" and c.cfg then
+        local have = chestKeyCount(c)
+        out.key = have
+    end
+    return out
+end
+
+local function chestChange(before, after)
+    if type(before) ~= "table" or type(after) ~= "table" then return nil end
+    local paths = {}
+    for path in pairs(after.fields or {}) do paths[#paths + 1] = path end
+    table.sort(paths)
+    local parts = {}
+    for _, path in ipairs(paths) do
+        local b, a = before.fields[path], after.fields[path]
+        if b ~= a then
+            if type(a) == "number" and type(b) == "number" then
+                if a > b then
+                    parts[#parts + 1] = path .. " " .. tostring(b) .. "->" .. tostring(a)
+                end
+            else
+                parts[#parts + 1] = path .. " changed"
+            end
+        end
+    end
+    if type(before.key) == "number" and type(after.key) == "number" and after.key < before.key then
+        parts[#parts + 1] = "keys spent " .. tostring(before.key - after.key)
+    end
+    if #parts == 0 then return nil end
+    if #parts > 3 then
+        local cut = {}
+        for i = 1, 3 do cut[i] = parts[i] end
+        parts = cut
+    end
+    return table.concat(parts, ", ")
+end
+
+-- Background confirm: waits in its own thread so the chest loop can
+-- send the next chest at once. One confirm per chest at a time.
+local function chestConfirmBg(c, label, before, isKey, spend)
+    if Bot.chests.confirming[c.name] then return end
+    Bot.chests.confirming[c.name] = true
+    task.spawn(function()
+        local okC, errC = pcall(function()
+            local proved = nil
+            for _ = 1, 6 do
+                task.wait(0.5)
+                if dead() then break end
+                proved = chestChange(before, chestFieldSnap(c))
+                if proved then break end
+            end
+            if dead() then return end
+            if proved then
+                if isKey then
+                    log(("key chest claimed %s x%d | %s"):format(c.name, spend or 1, proved))
+                else
+                    log(("%s chest claimed %s | %s"):format(label or "chest", c.name, proved))
+                end
+            else
+                if isKey then
+                    log(("key chest NOT confirmed %s (sent, no chest field change)"):format(c.name))
+                else
+                    log(("chest NOT confirmed %s (sent, no chest field change) | try %d"):format(c.name, Bot.chests.tries[c.name] or 0))
+                end
+            end
+        end)
+        Bot.chests.confirming[c.name] = nil
+        if not okC and not dead() then
+            log("chest confirm error " .. tostring(c.name) .. ": " .. tostring(errC))
+        end
+    end)
+end
+
 function Bot.chestSendWorld(c, label)
     local now = os.clock()
     if (Bot.chests.nextAt[c.name] or 0) > now then return end
     Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + 1
-    local before = chestSnap(nil)
+    local before = chestFieldSnap(c)
     if not fire("ClaimChest", c.name, true) then
         Bot.chests.nextAt[c.name] = now + 60
         log(("chest send FAILED %s - retry in 60s"):format(c.name))
         return
     end
     -- Sent does not mean claimed. Local cooldown starts now either
-    -- way, so a cold chest gets no repeat send while we confirm.
+    -- way, so a cold chest gets no repeat send. Confirm runs in the
+    -- background (chestFieldSnap/chestChange) so this loop can send
+    -- the next chest at once instead of waiting ~3s here.
     Bot.chests.nextAt[c.name] = os.clock() + c.cd
-    log(("chest sent %s via ClaimChest(%s, true) | try %d | waiting for data confirm"):format(c.name, c.name, Bot.chests.tries[c.name]))
-    local grew, _last = chestConfirm(before, nil)
-    if grew then
-        log(("%s chest claimed %s | %s | cooldown %s"):format(label or "chest", c.name, grew, chestDur(c.cd)))
-    else
-        log(("chest NOT confirmed %s (sent, no growth in fresh data) | cooldown %s | try %d"):format(c.name, chestDur(c.cd), Bot.chests.tries[c.name]))
-    end
+    log(("chest sent %s via ClaimChest(%s, true) | try %d | confirm in background (chest fields only)"):format(c.name, c.name, Bot.chests.tries[c.name]))
+    chestConfirmBg(c, label, before, false, nil)
 end
 
 function Bot.claimChests()
@@ -4043,7 +4134,7 @@ function Bot.claimChests()
             else
                 Bot.chests.keySeen[c.cfg] = nil
                 local spend = math.min(limit, have, c.burst)
-                local beforeK = chestSnap(c)
+                local beforeK = chestFieldSnap(c)
                 local sentOk = true
                 for _ = 1, spend do
                     if not fire("ClaimChest", c.name, true) then sentOk = false end
@@ -4051,26 +4142,9 @@ function Bot.claimChests()
                 Bot.chests.nextAt[c.name] = os.clock() + 20
                 Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + spend
                 log(("key chest sent %s x%d via ClaimChest(%s, true) | keys %d (%s), cap %d"):format(c.name, spend, c.name, have, fname or "?", limit))
-                if sentOk then
-                    local grew = nil
-                    for _ = 1, 6 do
-                        task.wait(0.5)
-                        if dead() then break end
-                        local afterK = chestSnap(c)
-                        grew = chestGrowth(beforeK, afterK)
-                        -- Spending a key lowers the count: that also
-                        -- proves the game took the send.
-                        if not grew and afterK and type(afterK.key) == "number" and type(beforeK.key) == "number" and afterK.key < beforeK.key then
-                            grew = "keys spent " .. tostring(beforeK.key - afterK.key)
-                        end
-                        if grew then break end
-                    end
-                    if grew then
-                        log(("key chest claimed %s x%d | %s"):format(c.name, spend, grew))
-                    else
-                        log(("key chest NOT confirmed %s (sent, no change in fresh data)"):format(c.name))
-                    end
-                end
+                -- Background confirm (chest fields / spent key only),
+                -- never Coins/Bubbles: farming moves those in 3s.
+                if sentOk then chestConfirmBg(c, "key chest", beforeK, true, spend) end
             end
         end
     end
