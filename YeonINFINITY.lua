@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v38 - admin panel
+--[[ BGSI | YeonINFINITY v39 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -36,7 +36,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v38): sectioned plain file; run-token guard, saved
+     Structure (v39): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -100,11 +100,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://yeoninfinity-loader-m43ta9-preview.freebuff.site/raw"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v39/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 38
+local YEON_VERSION = 39
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
