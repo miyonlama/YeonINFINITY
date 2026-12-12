@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v56 - admin panel
+--[[ BGSI | YeonINFINITY v57 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -82,7 +82,15 @@
              helper attaches to). The send re-check now tries
              the rift key first and falls back to the display
              name, logs the exact argument in SENT, and rejects
-             with the tried names.
+             with the tried names. v57: rift walks aim at the
+             spawned model's inner "Chest" model (it carries
+             the Prompt part), not the whole-model pivot. Studio
+             probe 57: the inner Chest pivot sits 7-21 studs
+             off the model pivot (golden-chest 7.0, royal/super
+             ~21), so every rift send was up to ~21 studs from
+             the real prompt target. chestGoTo now takes a
+             target instance; the rift branch passes the inner
+             Chest. AFTER WALK dist now measures to that part.
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -99,7 +107,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v56): sectioned plain file; run-token guard, saved
+     Structure (v57): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -175,11 +183,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v56/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v57/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 56
+local YEON_VERSION = 57
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -4187,8 +4195,16 @@ end
 -- the model is not found or the player has no root part).
 local function chestGoTo(inst)
     if not inst then return nil end
+    -- Rift models carry the open target inside: an inner
+    -- "Chest" model whose subtree holds the Prompt part. Aim
+    -- there, not at the whole-model pivot (7-21 studs off).
+    local aim = inst
+    pcall(function()
+        local inner = inst:FindFirstChild("Chest", true)
+        if inner and inner:IsA("Model") then aim = inner end
+    end)
     local target = nil
-    pcall(function() target = inst:GetPivot().Position end)
+    pcall(function() target = aim:GetPivot().Position end)
     if not target then return nil end
     goTo(target)
     task.wait(0.35)
@@ -4421,7 +4437,15 @@ function Bot.claimChests()
                                 for _, ch in ipairs(riftsFolder:GetChildren()) do
                                     local info = CHEST_RIFTKEY[ch.Name]
                                     if info and info.name == c.name then
-                                        x = ch
+                                        -- Aim at the inner Chest
+                                        -- model (carries Prompt),
+                                        -- not the model pivot.
+                                        local inner = ch:FindFirstChild("Chest", true)
+                                        if inner and inner:IsA("Model") then
+                                            x = inner
+                                        else
+                                            x = ch
+                                        end
                                         break
                                     end
                                 end
