@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v34 - admin panel
+--[[ BGSI | YeonINFINITY v37 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -36,7 +36,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v34): sectioned plain file; run-token guard, saved
+     Structure (v37): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -104,9 +104,9 @@ local SCRIPT_URL = "https://yeoninfinity-loader-m43ta9-preview.freebuff.site/raw
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 34
+local YEON_VERSION = 37
 
-local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0 }
+local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, diagDone = false }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
               blows = 0, hatches = 0, gums = 0, climbs = 0, climbBlows = 0, stall = 0,
               lastProg = nil, progress = nil, unlocked = false, buyAt = 0,
@@ -1211,8 +1211,19 @@ refreshWebStatus()
 
 ------------------------------------------------------------------ world scan
 local function park(pos)
+    Bot.parkWhy = nil
     local char = LP.Character
-    if not char or not char.Parent or not char:FindFirstChild("HumanoidRootPart") then return nil end
+    -- Root part: any BasePart child works. This rig has no part
+    -- named HumanoidRootPart (v35 log: teleport failed). PivotTo
+    -- itself needs a PrimaryPart on the Model; set it here from
+    -- the first BasePart child when the game left it unset.
+    if not char then Bot.parkWhy = "no character"; return nil end
+    if not char.Parent then Bot.parkWhy = "character has no parent"; return nil end
+    if not char.PrimaryPart then
+        local firstPart = char:FindFirstChildOfClass("BasePart")
+        if firstPart then pcall(function() char.PrimaryPart = firstPart end) end
+        if not char.PrimaryPart then Bot.parkWhy = "no PrimaryPart"; return nil end
+    end
     -- Lift out of solid geometry: if the target point sits inside a solid
     -- part, PivotTo puts the character inside that part and it falls or
     -- gets stuck under the island (Void: Input at Y 10066, deck top at
@@ -1227,8 +1238,9 @@ local function park(pos)
             pos = Vector3.new(pos.X, hit.Position.Y + 3, pos.Z)
         end
     end)
-    local ok2 = pcall(function() char:PivotTo(CFrame.new(pos)) end)
-    return ok2 and char or nil
+    local ok2, err2 = pcall(function() char:PivotTo(CFrame.new(pos)) end)
+    if not ok2 then Bot.parkWhy = "pivot: " .. tostring(err2):sub(1, 60); return nil end
+    return char
 end
 
 -- One movement entry point (Atlas pattern). All travel goes through
@@ -1237,9 +1249,49 @@ end
 -- up = studs above pos. up == nil means use pos as-is: exact-spot
 -- landings (trampoline drop) keep their own Y and get no offset.
 local function goTo(pos, up)
-    if type(pos) ~= "Vector3" then return nil end
-    if up == nil then return park(pos) end
-    return park(pos + Vector3.new(0, up, 0))
+    -- type(pos) is userdata on some executors, never "Vector3".
+    -- The old check returned nil before park() set any reason,
+    -- so v36 logged "teleport: ?" for every house.
+    local isVec = type(pos) == "Vector3"
+        or (type(pos) == "userdata" and type(pos.X) == "number"
+            and type(pos.Y) == "number" and type(pos.Z) == "number")
+    if not isVec then Bot.parkWhy = "bad pos (" .. type(pos) .. ")"; return nil end
+    local target = Vector3.new(pos.X, pos.Y, pos.Z)
+    if up == nil then return park(target) end
+    return park(target + Vector3.new(0, tonumber(up) or 3, 0))
+end
+
+-- One-time movement diagnostic (v37). Runs before the first gift
+-- claim in tick(). Logs type(pos), character state, PrimaryPart,
+-- humanoid and root-part names, and the exact PivotTo error on a
+-- safe in-place pivot. Remove after the diag log is read.
+local function diagMoveOnce(pos, up)
+    if Bot.diagDone then return end
+    Bot.diagDone = true
+    local char = LP.Character
+    local pp = char and char.PrimaryPart
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local kids = "?"
+    if char then
+        local names = {}
+        for _, c in ipairs(char:GetChildren()) do names[#names + 1] = c.Name end
+        kids = table.concat(names, ","):sub(1, 120)
+    end
+    local target = Vector3.new(pos.X, pos.Y, pos.Z)
+    local before = "?"
+    if char then
+        local okB, pB = pcall(function() return char:GetPivot() end)
+        if okB then before = tostring(pB.Position) end
+    end
+    local okP, errP = pcall(function() char:PivotTo(char:GetPivot()) end)
+    local okG = goTo(pos, up)
+    log(("diag move: type=%s pos=%s up=%s | char=%s parent=%s PP=%s hum=%s hrp=%s kids=[%s] | in-place PivotTo ok=%s err=%s | goTo=%s why=%s | pivot before=%s"):format(
+        tostring(type(pos)), tostring(pos), tostring(up),
+        tostring(char ~= nil), tostring(char and char.Parent ~= nil),
+        tostring(pp and pp.Name), tostring(hum ~= nil), tostring(hrp ~= nil), kids,
+        tostring(okP), tostring(errP):sub(1, 120),
+        tostring(okG ~= nil), tostring(Bot.parkWhy), before))
 end
 local function here()
     local char = LP.Character
@@ -3321,7 +3373,10 @@ end
 
 local function claim(h)
     if not remoteEvent then return false, nil, "no remote" end
-    if not goTo(h.pad.Position, CFG.StandOffset) then return false, nil, "dead" end
+    local char = LP.Character
+    if not char or not char.Parent then return false, nil, "no character" end
+    diagMoveOnce(h.pad.Position, CFG.StandOffset)
+    if not goTo(h.pad.Position, CFG.StandOffset) then return false, nil, "teleport: " .. tostring(Bot.parkWhy or "no reason set") end
     task.wait(0.15)
     remoteEvent:FireServer("GiveGifts", h.name)
 
@@ -3359,7 +3414,7 @@ local function hatch(egg)
     if not base then return false, "no pivot" end
 
     for _, count in ipairs({ CFG.HatchCount, 1 }) do
-        if not goTo(base, CFG.HatchStand) then return false, "dead" end
+        if not goTo(base, CFG.HatchStand) then return false, "teleport: " .. tostring(Bot.parkWhy or "no reason set") end
         task.wait(0.15)
         local before = LP:GetAttribute("NextEggOpenAt") or 0
         remoteEvent:FireServer("HatchEgg", egg.Name, count)
