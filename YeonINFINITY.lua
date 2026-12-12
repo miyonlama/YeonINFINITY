@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v53 - admin panel
+--[[ BGSI | YeonINFINITY v54 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -65,7 +65,12 @@
              after the move (same pattern as the working gift
              send) so the server sees the new position; v52
              fired in the same frame as the teleport and every
-             send was ignored at dist 3.
+             send was ignored at dist 3. v54 proof loop (key
+             chests): log keys+cooldown BEFORE, walk+wait, send
+             ONE ClaimChest(name), re-read keys; repeat only
+             after a spent key proves the open. A reject now
+             names its exact point: no model / dist>20 / no key
+             spent / cooldown set.
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -82,7 +87,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v53): sectioned plain file; run-token guard, saved
+     Structure (v54): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -158,11 +163,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v53/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v54/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 53
+local YEON_VERSION = 54
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -4355,73 +4360,107 @@ function Bot.claimChests()
                 end
             else
                 Bot.chests.keySeen[c.cfg] = nil
-                local spend = math.min(limit, have, c.burst)
-                local beforeK = chestFieldSnap(c)
-                local sentOk = true
-                -- Exact game calls: obby chests open with
-                -- ClaimObbyChest(multi) from the obby frame and
-                -- need the player within 15 studs of the chest
-                -- prompt (the server checks this). Rift/season
-                -- chests open with ClaimChest(name), no second arg.
+                local spendCap = math.min(limit, have, c.burst)
                 local isObby = (c.cfg == "KeyObbyEasy" or c.cfg == "KeyObbyMedium"
                     or c.cfg == "KeyObbyHard")
                 local callDesc = ("ClaimChest(%s)"):format(c.name)
-                -- Rift and Season chests open from the prompt
-                -- (ClaimChest(name), needs the player within
-                -- 20 studs), so stand at the spawned model first.
-                -- Rift models live in Rendered.Rifts; the Season
-                -- Chest is a world model named "Season Chest".
-                local sendDist = nil
-                if riftGated then
-                    -- Exact spawned rift model in Rendered.Rifts
-                    -- (same world, hand-picked by the gate above).
-                    local riftInst = nil
-                    pcall(function()
-                        local renderedNode = WS:FindFirstChild("Rendered")
-                        local riftsFolder = renderedNode and renderedNode:FindFirstChild("Rifts")
-                        if riftsFolder then
-                            for _, ch in ipairs(riftsFolder:GetChildren()) do
-                                local info = CHEST_RIFTKEY[ch.Name]
-                                if info and info.name == c.name then
-                                    riftInst = ch
+                if isObby then callDesc = "ClaimObbyChest(false)" end
+                -- PROOF LOOP (v54): one send at a time. Log the
+                -- state BEFORE, walk+wait, send ONE, re-read the
+                -- key count. Repeat only after a spent key proves
+                -- the server opened the chest. Any reject stops
+                -- the loop and names its point, so a failure says
+                -- exactly where the server said no.
+                local function keyInst()
+                    if isObby then
+                        local x = nil
+                        pcall(function()
+                            for _, inst in ipairs(WS:GetDescendants()) do
+                                if inst:IsA("Model") and inst.Name == c.name then
+                                    x = inst
                                     break
                                 end
                             end
-                        end
-                    end)
-                    sendDist = chestGoTo(riftInst)
-                elseif c.cfg == "KeySeason" then
-                    sendDist = chestGoTo(chestFindWorld(c.name))
-                end
-                if isObby then
-                    callDesc = "ClaimObbyChest(false)"
-                    -- Stand at the obby chest first (game gate:
-                    -- prompt within 15 studs). Best effort: go to
-                    -- the chest model, then send once per key.
-                    local chestInst = nil
-                    pcall(function()
-                        for _, inst in ipairs(WS:GetDescendants()) do
-                            if inst:IsA("Model") and inst.Name == c.name then
-                                chestInst = inst
-                                break
+                        end)
+                        return x
+                    elseif riftGated then
+                        local x = nil
+                        pcall(function()
+                            local renderedNode = WS:FindFirstChild("Rendered")
+                            local riftsFolder = renderedNode and renderedNode:FindFirstChild("Rifts")
+                            if riftsFolder then
+                                for _, ch in ipairs(riftsFolder:GetChildren()) do
+                                    local info = CHEST_RIFTKEY[ch.Name]
+                                    if info and info.name == c.name then
+                                        x = ch
+                                        break
+                                    end
+                                end
                             end
-                        end
-                    end)
-                    sendDist = chestGoTo(chestInst)
-                end
-                for _ = 1, spend do
-                    if isObby then
-                        if not fire("ClaimObbyChest", false) then sentOk = false end
-                    else
-                        if not fire("ClaimChest", c.name) then sentOk = false end
+                        end)
+                        return x
                     end
+                    return chestFindWorld(c.name)
+                end
+                local opened = 0
+                local keysBefore = have
+                for step = 1, spendCap do
+                    if dead() then break end
+                    local ra = chestReadyAt(c.name)
+                    local cdTxt = ra ~= nil and ("cdLeft=" .. math.max(0, math.floor(ra - chestNow()))) or "cd=none"
+                    log(("key chest proof %s step %d/%d BEFORE | keys=%s %s cap=%d | %s"):format(c.name, step, spendCap, tostring(keysBefore), cdTxt, limit, fname or "?"))
+                    local inst = keyInst()
+                    if not inst then
+                        log(("key chest REJECT %s | no model found (rift present=%s) - not sent"):format(c.name, tostring(riftGated and riftHere and riftHere[c.name])))
+                        break
+                    end
+                    local dist = chestGoTo(inst)
+                    log(("key chest proof %s step %d AFTER WALK | dist=%s"):format(c.name, step, dist ~= nil and tostring(math.floor(dist)) or "?"))
+                    if dist == nil or dist > 20 then
+                        log(("key chest REJECT %s | dist %s > 20 (prompt range) - not sent"):format(c.name, dist ~= nil and tostring(math.floor(dist)) or "?"))
+                        break
+                    end
+                    Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + 1
+                    local sentOne = false
+                    if isObby then
+                        sentOne = fire("ClaimObbyChest", false)
+                    else
+                        sentOne = fire("ClaimChest", c.name)
+                    end
+                    log(("key chest proof %s step %d SENT via %s | fireOk=%s"):format(c.name, step, callDesc, tostring(sentOne)))
+                    if not sentOne then
+                        log(("key chest REJECT %s | local send failed (no remote)"):format(c.name))
+                        break
+                    end
+                    -- Re-check: a spent key is the server proof.
+                    local spentIn = nil
+                    for _ = 1, 8 do
+                        task.wait(0.4)
+                        if dead() then break end
+                        local nowK = chestKeyCount(c)
+                        if type(nowK) == "number" and nowK < keysBefore then
+                            spentIn = keysBefore - nowK
+                            keysBefore = nowK
+                            break
+                        end
+                    end
+                    if spentIn == nil then
+                        local ra2 = chestReadyAt(c.name)
+                        local cd2 = ra2 ~= nil and ("cdLeft=" .. math.max(0, math.floor(ra2 - chestNow()))) or "cd=none"
+                        log(("key chest REJECT %s | no key spent after send | keys still %s | %s - server ignored ClaimChest(%s) at dist %s"):format(c.name, tostring(keysBefore), cd2, c.name, tostring(math.floor(dist))))
+                        break
+                    end
+                    opened = opened + 1
+                    log(("key chest PROVED %s step %d | key spent x%d | keys now %s"):format(c.name, step, spentIn, tostring(keysBefore)))
+                    task.wait(0.4)
+                    local nowK2 = chestKeyCount(c)
+                    if type(nowK2) == "number" then keysBefore = nowK2 end
+                    if keysBefore <= 0 then break end
                 end
                 Bot.chests.nextAt[c.name] = os.clock() + 20
-                Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + spend
-                log(("key chest sent %s x%d via %s | dist %s | keys %d (%s), cap %d"):format(c.name, spend, callDesc, sendDist ~= nil and tostring(math.floor(sendDist)) or "?", have, fname or "?", limit))
-                -- Background confirm (chest fields / spent key only),
-                -- never Coins/Bubbles: farming moves those in 3s.
-                if sentOk then chestConfirmBg(c, "key chest", beforeK, true, spend) end
+                if opened > 0 then
+                    log(("key chest claimed %s x%d | %s | keys spent proved"):format(c.name, opened, callDesc))
+                end
             end
         end
     end
