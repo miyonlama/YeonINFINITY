@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v43 - admin panel
+--[[ BGSI | YeonINFINITY v44 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -34,6 +34,8 @@
              Cooldown gate reads LocalData.Cooldowns[name] (ready-at
              time, game clock) - never a local-only timer. Keys read
              LocalData.Powerups[powerup name]. Send only when ready.
+             Season Chest costs Season Key (EventChests). Each obby
+             chest has its own key (Easy/Medium/Hard Obby Key, Obbys).
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -50,7 +52,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v43): sectioned plain file; run-token guard, saved
+     Structure (v44): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -109,7 +111,9 @@ local CFG = {
     KeySuper    = 0,
     KeyDice     = 0,
     KeySeason   = 0,
-    KeyObby     = 0,
+    KeyObbyEasy   = 0,
+    KeyObbyMedium = 0,
+    KeyObbyHard   = 0,
     PrizeEvery  = 3,
     SaveSettings = true,
 
@@ -123,11 +127,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v43/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v44/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 43
+local YEON_VERSION = 44
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -172,7 +176,9 @@ function Bot.saveSettings()
             AutoPeppermint = CFG.AutoPeppermint,
             KeyCounts = { Golden = CFG.KeyGolden, Royal = CFG.KeyRoyal,
                           Super = CFG.KeySuper, Dice = CFG.KeyDice,
-                          Season = CFG.KeySeason, Obby = CFG.KeyObby },
+                          Season = CFG.KeySeason,
+                          ObbyEasy = CFG.KeyObbyEasy, ObbyMedium = CFG.KeyObbyMedium,
+                          ObbyHard = CFG.KeyObbyHard, Obby = CFG.KeyObby },
             Rarities = CFG.Rarities,
             GiftCDs = Bot.giftCDs,
         })
@@ -206,10 +212,20 @@ function Bot.loadSettings()
     end
     if type(d.KeyCounts) == "table" then
         local km = { Golden = "KeyGolden", Royal = "KeyRoyal", Super = "KeySuper",
-                     Dice = "KeyDice", Season = "KeySeason", Obby = "KeyObby" }
+                     Dice = "KeyDice", Season = "KeySeason",
+                     ObbyEasy = "KeyObbyEasy", ObbyMedium = "KeyObbyMedium",
+                     ObbyHard = "KeyObbyHard" }
         for tag, cfgKey in pairs(km) do
             local n = tonumber(d.KeyCounts[tag])
             if n then CFG[cfgKey] = math.clamp(math.floor(n), 0, 999) end
+        end
+        -- Legacy single obby cap migrates to all three difficulties.
+        local legacyObby = tonumber(d.KeyCounts.Obby)
+        if legacyObby then
+            local lv = math.clamp(math.floor(legacyObby), 0, 999)
+            if CFG.KeyObbyEasy == 0 then CFG.KeyObbyEasy = lv end
+            if CFG.KeyObbyMedium == 0 then CFG.KeyObbyMedium = lv end
+            if CFG.KeyObbyHard == 0 then CFG.KeyObbyHard = lv end
         end
     end
     if type(d.WebhookURL) == "string" then CFG.WebhookURL = d.WebhookURL end
@@ -1039,7 +1055,7 @@ addTab("Chests")
 local chestPage = Tab.Chests.page
 chestToggle = row(chestPage, "Auto claim all chests", CFG.AutoChests, function(v) CFG.AutoChests = v; Bot.saveSettings() end)
 caption(chestPage, "WORLD CHESTS")
-local chestWorldLbl = infoLabel(chestPage, "world chests: reading data", 62)
+local chestWorldLbl = infoLabel(chestPage, "world chests: reading data", 74)
 caption(chestPage, "RIFT + KEY CHESTS (need keys)")
 local chestKeyLbl = infoLabel(chestPage, "key chests: reading data", 92)
 caption(chestPage, "EVENT - CHRISTMAS")
@@ -1052,7 +1068,9 @@ field(chestPage, "Royal keys", CFG.KeyRoyal, function(s) local n = tonumber(s); 
 field(chestPage, "Super keys", CFG.KeySuper, function(s) local n = tonumber(s); if n then CFG.KeySuper = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
 field(chestPage, "Dice keys", CFG.KeyDice, function(s) local n = tonumber(s); if n then CFG.KeyDice = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
 field(chestPage, "Season keys", CFG.KeySeason, function(s) local n = tonumber(s); if n then CFG.KeySeason = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
-field(chestPage, "Obby keys", CFG.KeyObby, function(s) local n = tonumber(s); if n then CFG.KeyObby = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Easy obby keys", CFG.KeyObbyEasy, function(s) local n = tonumber(s); if n then CFG.KeyObbyEasy = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Medium obby keys", CFG.KeyObbyMedium, function(s) local n = tonumber(s); if n then CFG.KeyObbyMedium = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Hard obby keys", CFG.KeyObbyHard, function(s) local n = tonumber(s); if n then CFG.KeyObbyHard = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
 chestNowBtn = button(chestPage, "CHECK CHESTS NOW", COL.btn, function()
     if dead() then return end
     Bot.chestCheck()
@@ -3794,23 +3812,27 @@ Bot.chests.tries = Bot.chests.tries or {}
 Bot.chests.keySeen = Bot.chests.keySeen or {}
 Bot.chests.confirming = Bot.chests.confirming or {}
 
+-- Cooldown fallbacks are the game values (Shared.Data.Chests);
+-- the real gate is LocalData.Cooldowns[name], these only cover a
+-- missing data read on the first pass.
 local CHEST_WORLD = {
     { name = "Giant Chest",     cd = 900 },
     { name = "Void Chest",      cd = 2400 },
-    { name = "Infinity Chest",  cd = 2040 },
+    { name = "Infinity Chest",  cd = 600 },
     { name = "Ticket Chest",    cd = 1800 },
+    { name = "Icy Chest",       cd = 1800 },
     { name = "Halloween Chest", cd = 5400 },
 }
-local CHEST_PEP = { name = "Peppermint Chest", cd = 900 }
+local CHEST_PEP = { name = "Peppermint Chest", cd = 1800 }
 local CHEST_KEY = {
     { name = "Golden Chest", cfg = "KeyGolden", burst = 5 },
     { name = "Royal Chest",  cfg = "KeyRoyal",  burst = 3 },
     { name = "Super Chest",  cfg = "KeySuper",  burst = 3 },
     { name = "Dice Chest",   cfg = "KeyDice",   burst = 3 },
     { name = "Season Chest", cfg = "KeySeason", burst = 3 },
-    { name = "Easy Obby Chest", cfg = "KeyObby", burst = 1 },
-    { name = "Medium Obby Chest", cfg = "KeyObby", burst = 1 },
-    { name = "Hard Obby Chest", cfg = "KeyObby", burst = 1 },
+    { name = "Easy Obby Chest", cfg = "KeyObbyEasy", burst = 1 },
+    { name = "Medium Obby Chest", cfg = "KeyObbyMedium", burst = 1 },
+    { name = "Hard Obby Chest", cfg = "KeyObbyHard", burst = 1 },
 }
 
 local function chestLeft(name)
@@ -3884,7 +3906,9 @@ local CHEST_KEYNAME = {
     Super = "Super Key",
     Dice = "Dice Key",
     Season = "Season Key",
-    Obby = "Obby Key",
+    ObbyEasy = "Easy Obby Key",
+    ObbyMedium = "Medium Obby Key",
+    ObbyHard = "Hard Obby Key",
 }
 
 local function chestKeyCount(c)
@@ -3896,7 +3920,9 @@ local function chestKeyCount(c)
     elseif c.cfg == "KeySuper" then tag = "Super"
     elseif c.cfg == "KeyDice" then tag = "Dice"
     elseif c.cfg == "KeySeason" then tag = "Season"
-    elseif c.cfg == "KeyObby" then tag = "Obby" end
+    elseif c.cfg == "KeyObbyEasy" then tag = "ObbyEasy"
+    elseif c.cfg == "KeyObbyMedium" then tag = "ObbyMedium"
+    elseif c.cfg == "KeyObbyHard" then tag = "ObbyHard" end
     if not tag then return nil end
     local kname = CHEST_KEYNAME[tag]
     if type(d.Powerups) == "table" and type(d.Powerups[kname]) == "number" then
