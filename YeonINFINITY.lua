@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v65 - admin panel
+--[[ BGSI | YeonINFINITY v66 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -150,7 +150,16 @@ that hits Workspace.Stages.Stage.Part 59 studs above the
 prompt, so the player lands on a stage 62 studs away and no
 HUD shows. Rift walks now teleport direct (no park raycast):
 PivotTo the character at prompt + up 4 + toward-player offset
-10, so the player stands beside the chest on the island.
+10, so the player stands beside the chest on the island. v66 (v65 log +
+Studio probe 65): direct landing worked (dist=10) but the prompt sits
+BEHIND the chest body: prompt localOff (-2.6, 2.9, 2.4), chest Bottom
+localOff z=7.0 (4.6 in FRONT of prompt), Display at (5.0, 3.4, 1.9).
+Landing toward-player*10 put the player behind/beside the body, prompt
+ray blocked, no HUD, and all 3 send shapes rejected (same for Royal).
+Rift walk now lands IN FRONT: prompt + modelLook*(-7) + up 3, 5 studs
+from prompt, dist measured to prompt. Ticket Chest sandwich: its own
+thin Part (4x0.1x2, collide) is the park ray top, so goTo lands the
+player inside it; world walks now add +3 up over the chest part.
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -167,7 +176,7 @@ PivotTo the character at prompt + up 4 + toward-player offset
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v65): sectioned plain file; run-token guard, saved
+     Structure (v66): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -243,11 +252,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v65/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v66/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 65
+local YEON_VERSION = 66
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -4315,14 +4324,13 @@ local function chestGoTo(inst)
     local isRiftAim = (inst.Name == "golden-chest" or inst.Name == "royal-chest"
         or inst.Name == "super-chest" or inst.Name == "dice-rift")
     if isRiftAim then
-        local dest = target + Vector3.new(0, 4, 0)
+        -- In FRONT of the chest (v66, probe 65): prompt local z=2.4,
+        -- body z=7.0. Front = prompt - look*7 (look is +Z local).
+        local dest = target + Vector3.new(0, 3, 0)
         pcall(function()
-            local hrp0 = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
-            if hrp0 then
-                local dir = (hrp0.Position - target)
-                dir = Vector3.new(dir.X, 0, dir.Z)
-                if dir.Magnitude > 0.1 then dest = target + dir.Unit * 10 + Vector3.new(0, 4, 0) end
-            end
+            local look = inst:GetPivot().LookVector
+            look = Vector3.new(look.X, 0, look.Z)
+            if look.Magnitude > 0.1 then dest = target - look.Unit * 7 + Vector3.new(0, 3, 0) end
         end)
         Bot.moveBypass = true
         pcall(function()
@@ -4331,7 +4339,7 @@ local function chestGoTo(inst)
         end)
         Bot.moveBypass = false
     else
-        Bot.moveBypass = true goTo(target) Bot.moveBypass = false
+        Bot.moveBypass = true goTo(target + Vector3.new(0, 3, 0)) Bot.moveBypass = false
     end
     Bot.moveUntil = os.clock() + 10
     task.wait(0.35)
@@ -4342,12 +4350,17 @@ local function chestGoTo(inst)
         log(("chest walk %s: dist %s after first teleport - retry once"):format(tostring(inst.Name), d1 ~= nil and tostring(math.floor(d1)) or "?"))
         Bot.moveUntil = os.clock() + 10
         if isRiftAim then
-            local dest2 = target + Vector3.new(0, 4, 0)
+            local dest2 = target + Vector3.new(0, 3, 0)
+            pcall(function()
+                local look2 = inst:GetPivot().LookVector
+                look2 = Vector3.new(look2.X, 0, look2.Z)
+                if look2.Magnitude > 0.1 then dest2 = target - look2.Unit * 7 + Vector3.new(0, 3, 0) end
+            end)
             Bot.moveBypass = true
             pcall(function() local char = LP.Character if char then char:PivotTo(CFrame.new(dest2)) end end)
             Bot.moveBypass = false
         else
-            Bot.moveBypass = true goTo(target) Bot.moveBypass = false
+            Bot.moveBypass = true goTo(target + Vector3.new(0, 3, 0)) Bot.moveBypass = false
         end
         Bot.moveUntil = os.clock() + 10
         task.wait(0.35)
