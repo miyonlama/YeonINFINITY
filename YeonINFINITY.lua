@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v52 - admin panel
+--[[ BGSI | YeonINFINITY v53 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -61,7 +61,11 @@
              (AutoClaimChest mastery / QuickCollect) and goes
              unconfirmed from anywhere now, so sends walk to the
              exact model/Part position first; logs state the
-             distance at send time.
+             distance at send time. v53: the send waits 0.35s
+             after the move (same pattern as the working gift
+             send) so the server sees the new position; v52
+             fired in the same frame as the teleport and every
+             send was ignored at dist 3.
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -78,7 +82,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v52): sectioned plain file; run-token guard, saved
+     Structure (v53): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -154,11 +158,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v52/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v53/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 52
+local YEON_VERSION = 53
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -4163,7 +4167,8 @@ local function chestGoTo(inst)
     local target = nil
     pcall(function() target = inst:GetPivot().Position end)
     if not target then return nil end
-    goTo(target + Vector3.new(0, 3, 0))
+    goTo(target)
+    task.wait(0.35)
     local dist = nil
     pcall(function()
         local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
