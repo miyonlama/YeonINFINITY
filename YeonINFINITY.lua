@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v42 - admin panel
+--[[ BGSI | YeonINFINITY v43 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -31,6 +31,9 @@
              cooldown/opened field for that chest, or a spent key);
              Coins/Bubbles are not used, farming moves them. Confirm
              runs in the background so one chest never blocks the next.
+             Cooldown gate reads LocalData.Cooldowns[name] (ready-at
+             time, game clock) - never a local-only timer. Keys read
+             LocalData.Powerups[powerup name]. Send only when ready.
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -47,7 +50,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v42): sectioned plain file; run-token guard, saved
+     Structure (v43): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -120,11 +123,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v42/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v43/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 42
+local YEON_VERSION = 43
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -357,7 +360,7 @@ do
     if ok2 and type(q) == "table" then QuestUtil = q end
 end
 
-local PrizesDef, PrizesUtil, TutorialUtil, PlayDef, netModule, PassDef, ChalDef, StatsUtil
+local PrizesDef, PrizesUtil, TutorialUtil, PlayDef, netModule, PassDef, ChalDef, StatsUtil, TimeUtilNow
 do
     local ok, d = pcall(function() return require(RS.Shared.Data.Prizes) end)
     if ok and type(d) == "table" then PrizesDef = d end
@@ -373,6 +376,8 @@ do
     if ok7 and type(chal) == "table" then ChalDef = chal end
     local ok8, st = pcall(function() return require(RS.Shared.Utils.Stats.StatsUtil) end)
     if ok8 and type(st) == "table" then StatsUtil = st end
+    local ok9, tu = pcall(function() return require(RS.Shared.Framework.Utilities.Math.Time) end)
+    if ok9 and type(tu) == "table" and type(tu.now) == "function" then TimeUtilNow = tu.now end
     if remoteNet then
         local ok5, n = pcall(function() return require(remoteNet) end)
         if ok5 and type(n) == "table" then netModule = n end
@@ -3822,62 +3827,69 @@ end
 -- Chest cooldowns are not read from here yet (local timers in
 -- Bot.chests.nextAt stay the gate); this only finds the field
 -- names and values so they can be pinned on a later version.
+-- Game-clock now, same clock the game uses for Cooldowns values
+-- (shared Time util now()). Falls back to os.time when unavailable.
+local function chestNow()
+    if not TimeUtilNow then return os.time() end
+    local ok, v = pcall(TimeUtilNow)
+    if ok and type(v) == "number" then return v end
+    return os.time()
+end
+
+-- Ready-at time for a cooldown chest, straight from the game data.
+-- Cooldowns[name] holds the ready-at time in game-clock seconds
+-- (PhysicalItem.Chest reads it the same way). nil = not cooling.
+local function chestReadyAt(name)
+    local d = playerData()
+    if type(d) ~= "table" or type(d.Cooldowns) ~= "table" then return nil end
+    local v = d.Cooldowns[name]
+    if type(v) == "number" then return v end
+    return nil
+end
+
 local function chestCdDiag(d)
     if type(d) ~= "table" then return end
-    local function scan(tbl, prefix, depth)
-        if depth > 3 or type(tbl) ~= "table" then return {} end
+    if type(d.Cooldowns) == "table" then
         local hits = {}
-        for k, v in pairs(tbl) do
-            if type(k) == "string" then
-                local kl = k:lower()
-                local full = prefix .. k
-                if kl:find("chest") or kl:find("cooldown") or kl:find("cooldowns") then
-                    if type(v) == "number" or type(v) == "boolean" or type(v) == "string" then
-                        hits[#hits + 1] = full .. "=" .. tostring(v)
-                    elseif type(v) == "table" then
-                        local sub = {}
-                        for k2, v2 in pairs(v) do
-                            if type(v2) == "number" or type(v2) == "boolean" or type(v2) == "string" then
-                                sub[#sub + 1] = full .. "." .. tostring(k2) .. "=" .. tostring(v2)
-                            end
-                        end
-                        table.sort(sub)
-                        for _, s in ipairs(sub) do hits[#hits + 1] = s end
-                    end
-                elseif type(v) == "table" then
-                    for _, s in ipairs(scan(v, full .. ".", depth + 1)) do
-                        hits[#hits + 1] = s
-                    end
-                end
+        for k, v in pairs(d.Cooldowns) do
+            if type(k) == "string" and type(v) == "number" then
+                hits[#hits + 1] = ("Cooldowns[%s]=%s"):format(k, tostring(v))
             end
         end
-        return hits
-    end
-    local hits = scan(d, "", 0)
-    table.sort(hits)
-    if #hits > 60 then
-        local cut = {}
-        for i = 1, 60 do cut[i] = hits[i] end
-        hits = cut
-    end
-    if #hits > 0 then
-        log("chest diag: LocalData chest/cooldown fields: " .. table.concat(hits, ", "))
+        table.sort(hits)
+        if #hits > 60 then
+            local cut = {}
+            for i = 1, 60 do cut[i] = hits[i] end
+            hits = cut
+        end
+        if #hits > 0 then
+            log("chest diag: Cooldowns table: " .. table.concat(hits, ", "))
+        else
+            log("chest diag: Cooldowns table empty")
+        end
+        log(("chest diag: game now=%s os.time=%s"):format(tostring(chestNow()), tostring(os.time())))
     else
-        log("chest diag: no chest/cooldown fields in LocalData")
+        log("chest diag: no Cooldowns table in LocalData")
     end
 end
+
+-- Key counts live in LocalData.Powerups[powerup name], e.g.
+-- Powerups["Golden Key"]. The game reads them the same way
+-- (ItemUtil GetAmount: p101.Powerups[p102.Name] or 0). Pinned in
+-- v43 from Shared.Data.Rifts (each key chest's Cost) + ItemUtil.
+-- A missing entry means 0 keys (the game nils spent-to-zero entries).
+local CHEST_KEYNAME = {
+    Golden = "Golden Key",
+    Royal = "Royal Key",
+    Super = "Super Key",
+    Dice = "Dice Key",
+    Season = "Season Key",
+    Obby = "Obby Key",
+}
 
 local function chestKeyCount(c)
     local d = playerData()
     if type(d) ~= "table" then return nil end
-    local fields = {
-        Golden = { "GoldenKeys", "GoldenKey", "GoldenKeyCount" },
-        Royal = { "RoyalKeys", "RoyalKey", "RoyalKeyCount" },
-        Super = { "SuperKeys", "SuperKey", "SuperKeyCount" },
-        Dice = { "DiceKeys", "DiceKey", "DiceKeyCount" },
-        Season = { "SeasonKeys", "SeasonKey", "SeasonKeyCount" },
-        Obby = { "ObbyKeys", "ObbyKey", "EasyObbyKeys", "EasyObbyKey" },
-    }
     local tag = nil
     if c.cfg == "KeyGolden" then tag = "Golden"
     elseif c.cfg == "KeyRoyal" then tag = "Royal"
@@ -3886,46 +3898,35 @@ local function chestKeyCount(c)
     elseif c.cfg == "KeySeason" then tag = "Season"
     elseif c.cfg == "KeyObby" then tag = "Obby" end
     if not tag then return nil end
-    for _, f in ipairs(fields[tag]) do
-        local v = d[f]
-        if type(v) == "number" then return v, f end
-        if type(v) == "table" then
-            for kk, vv in pairs(v) do
-                if type(vv) == "number" and tostring(kk):lower():find(tag:lower()) then return vv, f .. "." .. tostring(kk) end
-            end
-        end
+    local kname = CHEST_KEYNAME[tag]
+    if type(d.Powerups) == "table" and type(d.Powerups[kname]) == "number" then
+        return d.Powerups[kname], "Powerups[" .. kname .. "]"
     end
-    -- Fallback: any top-level LocalData field that contains both the
-    -- tag and "key" and holds a number. Unconfirmed field shapes are
-    -- reported once in the log, never spent from blindly: v40 logs the
-    -- closest matches so the field can be pinned on the next version.
-    return nil
+    -- Pinned shape: absent entry means zero. A flat junk field from
+    -- the old guesses must never be read as the count.
+    return 0, "Powerups[" .. kname .. "]"
 end
 
 local function chestKeyDiag(d)
     if type(d) ~= "table" then return end
     local hits = {}
-    for k, v in pairs(d) do
-        if type(k) == "string" and k:lower():find("key") and type(v) == "number" then
-            hits[#hits + 1] = k .. "=" .. tostring(v)
+    if type(d.Powerups) == "table" then
+        for k, v in pairs(d.Powerups) do
+            if type(k) == "string" and k:lower():find("key") and type(v) == "number" then
+                hits[#hits + 1] = "Powerups[" .. k .. "]=" .. tostring(v)
+            end
         end
     end
     table.sort(hits)
     if #hits > 0 then
-        log("chest diag: LocalData key fields: " .. table.concat(hits, ", "))
-    else
-        log("chest diag: no key fields in LocalData (scanning nested tables)")
-        for k, v in pairs(d) do
-            if type(v) == "table" then
-                for k2, v2 in pairs(v) do
-                    if type(k2) == "string" and k2:lower():find("key") and type(v2) == "number" then
-                        hits[#hits + 1] = k .. "." .. k2 .. "=" .. tostring(v2)
-                    end
-                end
-            end
+        if #hits > 40 then
+            local cut = {}
+            for i = 1, 40 do cut[i] = hits[i] end
+            hits = cut
         end
-        table.sort(hits)
-        if #hits > 0 then log("chest diag: nested key fields: " .. table.concat(hits, ", ")) end
+        log("chest diag: key powerups: " .. table.concat(hits, ", "))
+    else
+        log("chest diag: no key powerups in LocalData.Powerups")
     end
 end
 
@@ -4008,6 +4009,8 @@ local function chestChange(before, after)
         if b ~= a then
             if type(a) == "number" and type(b) == "number" then
                 if a > b then
+                    -- Cooldowns values are ready-at times: a rise is
+                    -- the server starting the cooldown = claimed.
                     parts[#parts + 1] = path .. " " .. tostring(b) .. "->" .. tostring(a)
                 end
             else
@@ -4043,10 +4046,16 @@ local function chestConfirmBg(c, label, before, isKey, spend)
             end
             if dead() then return end
             if proved then
+                -- Re-sync the local timer from the game ready-at
+                -- time so the UI countdown is the game's, not local.
+                local ra = chestReadyAt(c.name)
+                if ra ~= nil then
+                    Bot.chests.nextAt[c.name] = os.clock() + math.max(0, ra - chestNow())
+                end
                 if isKey then
                     log(("key chest claimed %s x%d | %s"):format(c.name, spend or 1, proved))
                 else
-                    log(("%s chest claimed %s | %s"):format(label or "chest", c.name, proved))
+                    log(("%s chest claimed %s | ready at %s | %s"):format(label or "chest", c.name, ra ~= nil and tostring(ra) or "?", proved))
                 end
             else
                 if isKey then
@@ -4065,6 +4074,18 @@ end
 
 function Bot.chestSendWorld(c, label)
     local now = os.clock()
+    -- Game gate first: Cooldowns[name] is the ready-at time. While it
+    -- is in the future the chest is cooling and the send is skipped
+    -- (the server ignores it anyway). Keep the local timer in sync
+    -- so the UI countdown matches the game, not a guessed duration.
+    local readyAt = chestReadyAt(c.name)
+    if readyAt ~= nil then
+        local left = readyAt - chestNow()
+        if left > 0 then
+            Bot.chests.nextAt[c.name] = os.clock() + left
+            return
+        end
+    end
     if (Bot.chests.nextAt[c.name] or 0) > now then return end
     Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + 1
     local before = chestFieldSnap(c)
@@ -4077,6 +4098,8 @@ function Bot.chestSendWorld(c, label)
     -- way, so a cold chest gets no repeat send. Confirm runs in the
     -- background (chestFieldSnap/chestChange) so this loop can send
     -- the next chest at once instead of waiting ~3s here.
+    -- Local timer is only a fallback until fresh data lands; the
+    -- background confirm re-syncs it from Cooldowns when it proves.
     Bot.chests.nextAt[c.name] = os.clock() + c.cd
     log(("chest sent %s via ClaimChest(%s, true) | try %d | confirm in background (chest fields only)"):format(c.name, c.name, Bot.chests.tries[c.name]))
     chestConfirmBg(c, label, before, false, nil)
@@ -4092,9 +4115,9 @@ function Bot.claimChests()
     if CFG.AutoPeppermint and (Bot.chests.nextAt[CHEST_PEP.name] or 0) <= now then
         Bot.chestSendWorld(CHEST_PEP, "event chest")
     end
-    -- Key chests: gated by CFG counts and a fresh key-count read.
-    -- chestKeyCount returns nil until the LocalData field is pinned;
-    -- then the chest is skipped quietly (no send, no repeat log).
+    -- Key chests: gated by CFG caps and a fresh Powerups key read.
+    -- chestKeyCount is pinned to LocalData.Powerups[key name];
+    -- nil means the data table is missing, so skip quietly.
     if not Bot.chests.diag then
         Bot.chests.diag = true
         local d = playerData()
