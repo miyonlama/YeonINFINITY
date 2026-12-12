@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v67 - admin panel
+--[[ BGSI | YeonINFINITY v68 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -172,6 +172,13 @@ each new id gets logged with its fall time, the player is
 teleported onto the falling box track (Origin->Target) and
 CollectPresentRain(id) is sent, then the local counter rises.
 No marker = no action. Boxes that land are left to expire.
+v68 (user pre-test fix): failed markers are NOT marked seen.
+rainSeen is set only after the send fires AND the marker is
+gone 0.4s later; a failed or unconfirmed send retries on the
+next loop pass. The teleport now intercepts the falling box:
+predicted Origin->Target position matched to the nearest live
+model in Rendered.PresentRain. The move lock is released
+after every try (rainRelease in all paths, incl. pcall catch).
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -188,7 +195,7 @@ No marker = no action. Boxes that land are left to expire.
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v67): sectioned plain file; run-token guard, saved
+     Structure (v68): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -265,11 +272,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v67/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v68/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 67
+local YEON_VERSION = 68
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -4799,13 +4806,17 @@ function Bot.chestCheck()
     setFooter("chests checked")
 end
 
--- Present Rain collector (v67). Markers in workspace.Markers.PresentRain
--- carry Origin/Target/Index/Scale/FallDuration attrs; the game frame
--- shows the popup from the "PresentRain" event key. We read markers
--- directly, teleport onto each falling box, and send the same
--- CollectPresentRain(id) the Touched handler sends.
+-- Present Rain collector (v67; retry + intercept fix v68). Markers in
+-- workspace.Markers.PresentRain carry Origin/Target/Index/Scale/
+-- FallDuration attrs; the game frame shows the popup from the
+-- "PresentRain" event key. We read markers directly, teleport onto
+-- the falling box, and send the same CollectPresentRain(id) the
+-- Touched handler sends. A marker counts as done only when the send
+-- fired AND the marker is gone shortly after; otherwise it retries.
 Bot.rainSeen = Bot.rainSeen or {}
-Bot.rainGot = 0
+Bot.rainFirst = Bot.rainFirst or {}
+Bot.rainTries = Bot.rainTries or {}
+Bot.rainGot = Bot.rainGot or 0
 local function rainFolder()
     return WS:FindFirstChild("Markers") and WS.Markers:FindFirstChild("PresentRain") or nil
 end
@@ -4816,6 +4827,85 @@ local function rainUntilNext()
 end
 local function rainStatus(txt)
     pcall(function() if rainLbl then rainLbl.Text = txt end end)
+end
+local function rainRelease()
+    pcall(function()
+        if Bot.moveOwner == "rain" then Bot.moveUntil = 0 Bot.moveOwner = nil Bot.moveWhy = nil end
+        Bot.moveBypass = false
+    end)
+end
+local function rainPredicted(mk)
+    local origin = mk:GetAttribute("Origin")
+    local target = mk:GetAttribute("Target")
+    if typeof(target) ~= "Vector3" then return nil end
+    if typeof(origin) ~= "Vector3" then return target end
+    local firstAt = Bot.rainFirst[mk.Name]
+    local dur = tonumber(mk:GetAttribute("FallDuration")) or 3
+    local n = chestNow()
+    if type(firstAt) ~= "number" or type(n) ~= "number" or dur <= 0 then return target end
+    local a = math.clamp((n - firstAt) / dur, 0, 1)
+    return origin:Lerp(target, a)
+end
+local function rainBoxNear(pos)
+    if typeof(pos) ~= "Vector3" then return nil, nil end
+    local rendered = WS:FindFirstChild("Rendered")
+    local holder = rendered and rendered:FindFirstChild("PresentRain") or nil
+    if not holder then return nil, nil end
+    local bestPos, bestD = nil, nil
+    for _, c in ipairs(holder:GetChildren()) do
+        local p = nil
+        pcall(function() p = c:GetPivot().Position end)
+        if p then
+            local d = (p - pos).Magnitude
+            if bestD == nil or d < bestD then bestPos, bestD = p, d end
+        end
+    end
+    if bestPos and bestD and bestD <= 30 then return bestPos, bestD end
+    return nil, bestD
+end
+local function rainTry(mk)
+    local id = mk.Name
+    local tries = Bot.rainTries[id] or 1
+    local predicted = rainPredicted(mk)
+    local boxPos, boxD = rainBoxNear(predicted)
+    local intercept = boxPos or predicted
+    log(("present rain try %s #%d | intercept=%s | boxDist=%s"):format(
+        tostring(id), tries, intercept and tostring(intercept) or "?",
+        boxD ~= nil and tostring(math.floor(boxD)) or "?"))
+    local sent = false
+    if typeof(intercept) == "Vector3" then
+        Bot.moveUntil = os.clock() + 10
+        Bot.moveOwner = "rain"
+        Bot.moveWhy = "present rain"
+        Bot.moveBypass = true
+        pcall(function()
+            local char = LP.Character
+            if char then char:PivotTo(CFrame.new(intercept + Vector3.new(0, 2, 0))) end
+        end)
+        Bot.moveBypass = false
+        task.wait(0.15)
+        sent = fire("CollectPresentRain", id)
+    else
+        sent = fire("CollectPresentRain", id)
+    end
+    rainRelease()
+    if not sent then
+        log(("present rain FAILED %s | send failed | will retry"):format(tostring(id)))
+        return false
+    end
+    task.wait(0.4)
+    local folder = rainFolder()
+    local still = folder and folder:FindFirstChild(id) or nil
+    if still then
+        log(("present rain SENT unconfirmed %s | marker still present | will retry"):format(tostring(id)))
+        return false
+    end
+    Bot.rainSeen[id] = true
+    Bot.rainFirst[id] = nil
+    Bot.rainTries[id] = nil
+    Bot.rainGot = (Bot.rainGot or 0) + 1
+    log(("present rain collected %s | total %d"):format(tostring(id), Bot.rainGot))
+    return true
 end
 function Bot.claimPresentRain()
     if not CFG.AutoPresentRain then
@@ -4833,44 +4923,23 @@ function Bot.claimPresentRain()
     if not folder then return end
     local kids = folder:GetChildren()
     if #kids == 0 then return end
-    -- One rain burst per hour, logged once per marker id.
     for _, mk in ipairs(kids) do
         local id = mk.Name
         if not Bot.rainSeen[id] then
-            Bot.rainSeen[id] = true
-            local origin = mk:GetAttribute("Origin")
-            local target = mk:GetAttribute("Target")
-            local dur = tonumber(mk:GetAttribute("FallDuration")) or 3
-            local idx = mk:GetAttribute("Index")
-            log(("present rain marker %s | index=%s fall=%.1fs origin=%s target=%s"):format(
-                tostring(id), tostring(idx), dur,
-                origin and tostring(origin) or "?", target and tostring(target) or "?"))
-            -- Teleport onto the falling track, then collect. The box
-            -- falls Origin -> Target over FallDuration seconds.
-            local sent = false
-            if typeof(target) == "Vector3" then
-                Bot.moveUntil = os.clock() + 10
-                Bot.moveOwner = "rain"
-                Bot.moveWhy = "present rain"
-                Bot.moveBypass = true
-                pcall(function()
-                    local char = LP.Character
-                    if char then char:PivotTo(CFrame.new(target + Vector3.new(0, 2, 0))) end
-                end)
-                Bot.moveBypass = false
-                task.wait(0.25)
-                sent = fire("CollectPresentRain", id)
-                task.wait(0.25)
-                if Bot.moveOwner == "rain" then Bot.moveUntil = 0 Bot.moveOwner = nil end
-            else
-                sent = fire("CollectPresentRain", id)
+            if Bot.rainFirst[id] == nil then Bot.rainFirst[id] = chestNow() end
+            Bot.rainTries[id] = (Bot.rainTries[id] or 0) + 1
+            if Bot.rainTries[id] == 1 then
+                log(("present rain marker %s | index=%s fall=%ss origin=%s target=%s"):format(
+                    tostring(id), tostring(mk:GetAttribute("Index")),
+                    tostring(mk:GetAttribute("FallDuration")),
+                    tostring(mk:GetAttribute("Origin")), tostring(mk:GetAttribute("Target"))))
             end
-            if sent then
-                Bot.rainGot = (Bot.rainGot or 0) + 1
-                log(("present rain collected %s | total %d"):format(tostring(id), Bot.rainGot))
-            else
-                log(("present rain COLLECT FAILED %s | fireOk=false"):format(tostring(id)))
+            local ok, err = pcall(rainTry, mk)
+            rainRelease()
+            if not ok then
+                log(("present rain try %s error: %s | lock released, will retry"):format(tostring(id), tostring(err):sub(1, 120)))
             end
+            if dead() then rainRelease() return end
         end
     end
 end
