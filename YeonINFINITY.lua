@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v62 - admin panel
+--[[ BGSI | YeonINFINITY v63 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -127,7 +127,18 @@ the chest pass may clear, and only while it still owns the lock. chestGoTo
 sets owner=chest; end-of-walk and pre-send clears check owner; the wrapper
 clears only when the running fn is the chest loop and it owns the lock. Proof
 waits in the key loop renew the deadline each read (os.clock()+10), so the lock
-holds through the whole proof.
+holds through the whole proof. v63 (v62 live log + Studio probe 63): the lock
+HELD during the walk (gift fails show move locked) but the Golden walk landed
+64 studs off twice: the spawned rift model renames its Prompt part to the
+rift key (Chest.golden-chest), so FindFirstChild("Prompt") missed and the walk
+aimed at the model pivot inside the island mesh; park() raycast-lifted the
+player ~64 studs clear. Rift aim now also accepts a part named like the rift
+key (golden-chest etc.) or the inner Chest model. Key proof now RE-ACQUIRES
+the lock right after each send (deadline +10, owner chest) instead of only
+renewing inside the read loop. Forge note: sent-claims work only for
+Peppermint/Icy (Cooldowns entries exist); Giant/Void also have entries and
+claim; Infinity/Ticket have no field at all (probe 61/63), so they can never
+prove client-side - sends stand, REJECT stays honest.
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -144,7 +155,7 @@ holds through the whole proof.
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v62): sectioned plain file; run-token guard, saved
+     Structure (v63): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -220,11 +231,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v62/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v63/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 62
+local YEON_VERSION = 63
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -4256,6 +4267,28 @@ local function chestGoTo(inst)
         local pr = inst:FindFirstChild("Prompt", true)
         if pr and pr:IsA("BasePart") then aim = pr end
     end)
+    -- Spawned rift models rename the prompt part to the rift key
+    -- (Chest.golden-chest, probe 63). Aim at that part, else the
+    -- inner Chest model - never the whole-model pivot (inside the
+    -- island mesh; park() lift then lands ~64 studs off).
+    if aim == inst then
+        -- Rift keys are the part names (probe 63). CHEST_RIFTKEY is
+        -- defined below this helper, so test names directly here.
+        local isRift = (inst.Name == "golden-chest" or inst.Name == "royal-chest"
+            or inst.Name == "super-chest" or inst.Name == "dice-rift")
+        if isRift then
+            pcall(function()
+                local pr2 = inst:FindFirstChild(inst.Name, true)
+                if pr2 and pr2:IsA("BasePart") then aim = pr2 end
+            end)
+        end
+    end
+    if aim == inst then
+        pcall(function()
+            local inner = inst:FindFirstChild("Chest", true)
+            if inner and inner:IsA("Model") then aim = inner end
+        end)
+    end
     local target = nil
     pcall(function() target = aim:GetPivot().Position end)
     if not target then Bot.moveUntil = 0 Bot.moveOwner = nil; return nil end
@@ -4566,6 +4599,7 @@ function Bot.claimChests()
                         sentOne = fire("ClaimChest", callArg)
                     end
                     if Bot.moveOwner == "chest" then Bot.moveUntil = 0 Bot.moveOwner = nil end
+                    Bot.moveUntil = os.clock() + 10 Bot.moveOwner = "chest"
                     log(("key chest proof %s step %d SENT via %s | fireOk=%s"):format(c.name, step, callDesc, tostring(sentOne)))
                     if not sentOne then
                         log(("key chest REJECT %s | local send failed (no remote)"):format(c.name))
@@ -4589,6 +4623,7 @@ function Bot.claimChests()
                         callArg = c.name
                         callDesc = ("ClaimChest(%s)"):format(callArg)
                         local sentTwo = fire("ClaimChest", callArg)
+                        Bot.moveUntil = os.clock() + 10 Bot.moveOwner = "chest"
                         log(("key chest proof %s step %d SENT via %s (fallback) | fireOk=%s"):format(c.name, step, callDesc, tostring(sentTwo)))
                         if sentTwo then
                             for _ = 1, 8 do
