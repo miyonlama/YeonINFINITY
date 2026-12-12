@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v44 - admin panel
+--[[ BGSI | YeonINFINITY v45 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -36,6 +36,10 @@
              LocalData.Powerups[powerup name]. Send only when ready.
              Season Chest costs Season Key (EventChests). Each obby
              chest has its own key (Easy/Medium/Hard Obby Key, Obbys).
+             Halloween Chest is an event chest (3h, changelog 76) - it
+             sits under the Peppermint event toggle, not world chests.
+             Rift chests spawn per world in workspace.Rendered.Rifts;
+             key sends fire only for a rift actually present there.
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -52,7 +56,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v44): sectioned plain file; run-token guard, saved
+     Structure (v45): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -105,6 +109,7 @@ local CFG = {
     AutoChal    = true,
     AutoChests  = true,
     AutoPeppermint = true,
+    AutoHalloween = true,
     -- key chests: spend at most this many stored keys. 0 = never.
     KeyGolden   = 0,
     KeyRoyal    = 0,
@@ -127,11 +132,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v44/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v45/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 44
+local YEON_VERSION = 45
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -174,6 +179,7 @@ function Bot.saveSettings()
             AutoChal = CFG.AutoChal, WebhookURL = CFG.WebhookURL,
             AutoChests = CFG.AutoChests,
             AutoPeppermint = CFG.AutoPeppermint,
+            AutoHalloween = CFG.AutoHalloween,
             KeyCounts = { Golden = CFG.KeyGolden, Royal = CFG.KeyRoyal,
                           Super = CFG.KeySuper, Dice = CFG.KeyDice,
                           Season = CFG.KeySeason,
@@ -207,7 +213,7 @@ function Bot.loadSettings()
     end
     for _, k in ipairs({ "Onboarding", "AutoPickups", "BlockAFK", "AutoPrizes",
                          "AutoMiles", "AutoDaily", "AutoPlay", "AutoPass", "AutoChal",
-                         "AutoChests", "AutoPeppermint" }) do
+                         "AutoChests", "AutoPeppermint", "AutoHalloween" }) do
         local b = bool(d[k]) if b ~= nil then CFG[k] = b end
     end
     if type(d.KeyCounts) == "table" then
@@ -376,7 +382,7 @@ do
     if ok2 and type(q) == "table" then QuestUtil = q end
 end
 
-local PrizesDef, PrizesUtil, TutorialUtil, PlayDef, netModule, PassDef, ChalDef, StatsUtil, TimeUtilNow
+local PrizesDef, PrizesUtil, TutorialUtil, PlayDef, netModule, PassDef, ChalDef, StatsUtil, TimeUtilNow, RiftsDef
 do
     local ok, d = pcall(function() return require(RS.Shared.Data.Prizes) end)
     if ok and type(d) == "table" then PrizesDef = d end
@@ -394,6 +400,8 @@ do
     if ok8 and type(st) == "table" then StatsUtil = st end
     local ok9, tu = pcall(function() return require(RS.Shared.Framework.Utilities.Math.Time) end)
     if ok9 and type(tu) == "table" and type(tu.now) == "function" then TimeUtilNow = tu.now end
+    local okR, rd = pcall(function() return require(RS.Shared.Data.Rifts) end)
+    if okR and type(rd) == "table" then RiftsDef = rd end
     if remoteNet then
         local ok5, n = pcall(function() return require(remoteNet) end)
         if ok5 and type(n) == "table" then netModule = n end
@@ -1055,12 +1063,14 @@ addTab("Chests")
 local chestPage = Tab.Chests.page
 chestToggle = row(chestPage, "Auto claim all chests", CFG.AutoChests, function(v) CFG.AutoChests = v; Bot.saveSettings() end)
 caption(chestPage, "WORLD CHESTS")
-local chestWorldLbl = infoLabel(chestPage, "world chests: reading data", 74)
+local chestWorldLbl = infoLabel(chestPage, "world chests: reading data", 62)
 caption(chestPage, "RIFT + KEY CHESTS (need keys)")
 local chestKeyLbl = infoLabel(chestPage, "key chests: reading data", 92)
 caption(chestPage, "EVENT - CHRISTMAS")
 pepToggle = row(chestPage, "Auto claim Peppermint chest", CFG.AutoPeppermint, function(v) CFG.AutoPeppermint = v; Bot.saveSettings() end)
 local chestPepLbl = infoLabel(chestPage, "peppermint: reading data", 32)
+local chestHalLbl = infoLabel(chestPage, "halloween: reading data", 32)
+halToggle = row(chestPage, "Auto claim Halloween chest (event)", CFG.AutoHalloween, function(v) CFG.AutoHalloween = v; Bot.saveSettings() end)
 spacer(chestPage, 2)
 caption(chestPage, "KEYS TO SPEND (0 = never)")
 field(chestPage, "Golden keys", CFG.KeyGolden, function(s) local n = tonumber(s); if n then CFG.KeyGolden = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
@@ -3821,9 +3831,13 @@ local CHEST_WORLD = {
     { name = "Infinity Chest",  cd = 600 },
     { name = "Ticket Chest",    cd = 1800 },
     { name = "Icy Chest",       cd = 1800 },
-    { name = "Halloween Chest", cd = 5400 },
 }
 local CHEST_PEP = { name = "Peppermint Chest", cd = 1800 }
+-- Halloween Chest is an event chest (changelog: claimed every 3 hours
+-- in the Halloween Event). It is not in Shared.Data.Chests, so its
+-- Cooldowns entry may be absent outside the event; the local fallback
+-- is 3h. Gated by the same event toggle area as Peppermint below.
+local CHEST_HAL = { name = "Halloween Chest", cd = 10800 }
 local CHEST_KEY = {
     { name = "Golden Chest", cfg = "KeyGolden", burst = 5 },
     { name = "Royal Chest",  cfg = "KeyRoyal",  burst = 3 },
@@ -4131,6 +4145,48 @@ function Bot.chestSendWorld(c, label)
     chestConfirmBg(c, label, before, false, nil)
 end
 
+-- Rift chest presence: the game spawns rift chests as children of
+-- workspace.Rendered.Rifts, each tagged with a World attribute
+-- (HUD updateRifts reads exactly this). DisplayNames come from
+-- Shared.Data.Rifts: golden-chest -> "Golden Chest" (Golden Key),
+-- royal-chest -> "Royal Chest" (Royal Key), super-chest ->
+-- "Super Chest" (Super Key), dice-rift -> "Dice Chest" (Dice Key).
+-- Key sends fire only for a rift that is actually present, so a
+-- golden rift in Twilight never wastes a send in another world.
+local CHEST_RIFTKEY = {
+    ["golden-chest"] = { name = "Golden Chest", tag = "Golden" },
+    ["royal-chest"] = { name = "Royal Chest", tag = "Royal" },
+    ["super-chest"] = { name = "Super Chest", tag = "Super" },
+    ["dice-rift"] = { name = "Dice Chest", tag = "Dice" },
+}
+
+local function chestRiftPresent()
+    local rendered = WS:FindFirstChild("Rendered")
+    if not rendered then return nil end
+    local rifts = rendered:FindFirstChild("Rifts")
+    if not rifts then return nil end
+    local have = {}
+    if RiftsDef then
+        for key, def in pairs(RiftsDef) do
+            if type(def) == "table" and def.Type == "Chest" then
+                local info = CHEST_RIFTKEY[key]
+                if info and type(def.DisplayName) == "string" then
+                    info = { name = def.DisplayName, tag = info.tag }
+                end
+                if info then have[info.name] = true end
+            end
+        end
+    end
+    if next(have) == nil then
+        -- Fallback without RiftsDef: model names in Rendered.Rifts.
+        for _, ch in ipairs(rifts:GetChildren()) do
+            local info = CHEST_RIFTKEY[ch.Name]
+            if info then have[info.name] = true end
+        end
+    end
+    return have
+end
+
 function Bot.claimChests()
     if not CFG.AutoChests then return end
     if dead() then return end
@@ -4140,6 +4196,9 @@ function Bot.claimChests()
     end
     if CFG.AutoPeppermint and (Bot.chests.nextAt[CHEST_PEP.name] or 0) <= now then
         Bot.chestSendWorld(CHEST_PEP, "event chest")
+    end
+    if CFG.AutoHalloween and (Bot.chests.nextAt[CHEST_HAL.name] or 0) <= now then
+        Bot.chestSendWorld(CHEST_HAL, "event chest")
     end
     -- Key chests: gated by CFG caps and a fresh Powerups key read.
     -- chestKeyCount is pinned to LocalData.Powerups[key name];
@@ -4166,9 +4225,16 @@ function Bot.claimChests()
             log("chest diag: no chest models found in world (rift chests spawn later)")
         end
     end
+    local riftHere = chestRiftPresent()
     for _, c in ipairs(CHEST_KEY) do
         local limit = CFG[c.cfg] or 0
-        if limit > 0 and (Bot.chests.nextAt[c.name] or 0) <= now then
+        -- Rift chests (Golden/Royal/Super/Dice) send only when that
+        -- rift is actually spawned in this world. Season/Obby
+        -- chests are not rift spawns and are not gated by this.
+        local riftGated = (c.cfg == "KeyGolden" or c.cfg == "KeyRoyal"
+            or c.cfg == "KeySuper" or c.cfg == "KeyDice")
+        if limit > 0 and (Bot.chests.nextAt[c.name] or 0) <= now
+            and (not riftGated or (riftHere and riftHere[c.name])) then
             local have, fname = chestKeyCount(c)
             if have == nil then
                 if not Bot.chests.keySeen[c.cfg] then
@@ -4214,6 +4280,9 @@ function Bot.chestLine()
     chestPepLbl.Text = CFG.AutoPeppermint
         and (chestLeft(CHEST_PEP.name) > 0 and ("ready in " .. chestDur(chestLeft(CHEST_PEP.name))) or "ready")
         or "peppermint: off (EVENT toggle)"
+    chestHalLbl.Text = CFG.AutoHalloween
+        and (chestLeft(CHEST_HAL.name) > 0 and ("ready in " .. chestDur(chestLeft(CHEST_HAL.name))) or "ready")
+        or "halloween: off (EVENT toggle)"
 end
 
 function Bot.chestCheck()
@@ -4224,6 +4293,7 @@ function Bot.chestCheck()
         bits[#bits + 1] = c.name .. " t-" .. chestDur(chestLeft(c.name))
     end
     bits[#bits + 1] = "Peppermint t-" .. chestDur(chestLeft(CHEST_PEP.name))
+    bits[#bits + 1] = "Halloween t-" .. chestDur(chestLeft(CHEST_HAL.name))
     log("CHECK CHESTS | " .. table.concat(bits, " | ") .. " | diag " .. tostring(Bot.chests.diag))
     setFooter("chests checked")
 end
