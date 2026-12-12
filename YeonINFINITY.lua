@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v58 - admin panel
+--[[ BGSI | YeonINFINITY v59 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -105,7 +105,17 @@
              key, arg = (keybind == 3)). The chestGoTo aim now
              resolves to the Prompt part when present, and the
              dist gate stays 20 to that part. Name still tried
-             key-then-display; the proof re-check decides. AFTER WALK dist now measures to that part.
+             key-then-display; the proof re-check decides. AFTER WALK dist now measures to that part. v59
+             (Studio probe 60): the real click path is pinned.
+             The prompt helper (LootPoolViewer Attach) only
+             tracks a target part; UserInput fires Activated on
+             MouseButton1/Touch/KeyCode; only three modules in
+             the place attach it (PhysicalItem, Obbys,
+             LootPoolViewer) and NONE handles rift chests, so
+             no client code opens a rift chest by name at all.
+             chestGoTo is simplified to the single Prompt-part
+             aim. Spent-key proof unchanged (key, then display
+             name fallback, honest SENT/REJECT with dist).
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -122,7 +132,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v58): sectioned plain file; run-token guard, saved
+     Structure (v59): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -198,11 +208,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v58/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v59/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 58
+local YEON_VERSION = 59
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -4210,19 +4220,13 @@ end
 -- the model is not found or the player has no root part).
 local function chestGoTo(inst)
     if not inst then return nil end
-    -- Rift models carry the open target inside: an inner
-    -- "Chest" model whose subtree holds the Prompt part. Aim
-    -- there, not at the whole-model pivot (7-21 studs off).
+    -- Single aim (v59): the Prompt part when one exists in
+    -- the subtree, else the instance itself. The prompt rule
+    -- measures root to the chest pivot; obby measures to the
+    -- Prompt part. No client code resolves rift targets.
     local aim = inst
     pcall(function()
-        local inner = inst:FindFirstChild("Chest", true)
-        if inner and inner:IsA("Model") then aim = inner end
-    end)
-    -- Pin (v58): the prompt rule measures to the chest the
-    -- prompt attaches to. If a Prompt part exists inside, aim
-    -- at the part itself; the gate distance is to that part.
-    pcall(function()
-        local pr = aim:FindFirstChild("Prompt", true)
+        local pr = inst:FindFirstChild("Prompt", true)
         if pr and pr:IsA("BasePart") then aim = pr end
     end)
     local target = nil
@@ -4459,15 +4463,7 @@ function Bot.claimChests()
                                 for _, ch in ipairs(riftsFolder:GetChildren()) do
                                     local info = CHEST_RIFTKEY[ch.Name]
                                     if info and info.name == c.name then
-                                        -- Aim at the inner Chest
-                                        -- model (carries Prompt),
-                                        -- not the model pivot.
-                                        local inner = ch:FindFirstChild("Chest", true)
-                                        if inner and inner:IsA("Model") then
-                                            x = inner
-                                        else
-                                            x = ch
-                                        end
+                                        x = ch
                                         break
                                     end
                                 end
