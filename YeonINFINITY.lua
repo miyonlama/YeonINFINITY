@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v45 - admin panel
+--[[ BGSI | YeonINFINITY v46 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -39,7 +39,8 @@
              Halloween Chest is an event chest (3h, changelog 76) - it
              sits under the Peppermint event toggle, not world chests.
              Rift chests spawn per world in workspace.Rendered.Rifts;
-             key sends fire only for a rift actually present there.
+             key sends fire only for a rift actually present there
+             (children read live, World attribute vs player world).
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -56,7 +57,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v45): sectioned plain file; run-token guard, saved
+     Structure (v46): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -132,11 +133,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v45/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v46/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 45
+local YEON_VERSION = 46
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -382,7 +383,7 @@ do
     if ok2 and type(q) == "table" then QuestUtil = q end
 end
 
-local PrizesDef, PrizesUtil, TutorialUtil, PlayDef, netModule, PassDef, ChalDef, StatsUtil, TimeUtilNow, RiftsDef
+local PrizesDef, PrizesUtil, TutorialUtil, PlayDef, netModule, PassDef, ChalDef, StatsUtil, TimeUtilNow, RiftsDef, WorldUtil
 do
     local ok, d = pcall(function() return require(RS.Shared.Data.Prizes) end)
     if ok and type(d) == "table" then PrizesDef = d end
@@ -402,6 +403,8 @@ do
     if ok9 and type(tu) == "table" and type(tu.now) == "function" then TimeUtilNow = tu.now end
     local okR, rd = pcall(function() return require(RS.Shared.Data.Rifts) end)
     if okR and type(rd) == "table" then RiftsDef = rd end
+    local okW, wu = pcall(function() return require(RS.Shared.Utils.WorldUtil) end)
+    if okW and type(wu) == "table" and wu.GetPlayerWorld then WorldUtil = wu end
     if remoteNet then
         local ok5, n = pcall(function() return require(remoteNet) end)
         if ok5 and type(n) == "table" then netModule = n end
@@ -4165,26 +4168,35 @@ local function chestRiftPresent()
     if not rendered then return nil end
     local rifts = rendered:FindFirstChild("Rifts")
     if not rifts then return nil end
+    -- Player world, the same helper the HUD uses (nearest portal).
+    local myWorld = nil
+    if WorldUtil then
+        local okW, w = pcall(function() return WorldUtil.GetPlayerWorld(LP) end)
+        if okW and type(w) == "string" then myWorld = w end
+    end
+    -- Read the ACTUAL spawned children, exactly like HUD updateRifts:
+    -- skip other worlds via the World attribute. RiftsDef only maps
+    -- a spawned rift key to its display name; it never marks a
+    -- chest present on its own (v45 bug: data-file entries counted
+    -- as present, so the gate never blocked).
     local have = {}
-    if RiftsDef then
-        for key, def in pairs(RiftsDef) do
-            if type(def) == "table" and def.Type == "Chest" then
-                local info = CHEST_RIFTKEY[key]
-                if info and type(def.DisplayName) == "string" then
-                    info = { name = def.DisplayName, tag = info.tag }
+    for _, ch in ipairs(rifts:GetChildren()) do
+        local info = CHEST_RIFTKEY[ch.Name]
+        if info then
+            local w = nil
+            pcall(function() w = ch:GetAttribute("World") end)
+            if myWorld == nil or w == myWorld then
+                local nm = info.name
+                if RiftsDef and type(RiftsDef[ch.Name]) == "table"
+                    and type(RiftsDef[ch.Name].DisplayName) == "string" then
+                    nm = RiftsDef[ch.Name].DisplayName
                 end
-                if info then have[info.name] = true end
+                have[nm] = true
             end
         end
     end
-    if next(have) == nil then
-        -- Fallback without RiftsDef: model names in Rendered.Rifts.
-        for _, ch in ipairs(rifts:GetChildren()) do
-            local info = CHEST_RIFTKEY[ch.Name]
-            if info then have[info.name] = true end
-        end
-    end
     return have
+
 end
 
 function Bot.claimChests()
