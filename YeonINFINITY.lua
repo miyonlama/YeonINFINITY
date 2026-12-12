@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v63 - admin panel
+--[[ BGSI | YeonINFINITY v64 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -138,7 +138,11 @@ the lock right after each send (deadline +10, owner chest) instead of only
 renewing inside the read loop. Forge note: sent-claims work only for
 Peppermint/Icy (Cooldowns entries exist); Giant/Void also have entries and
 claim; Infinity/Ticket have no field at all (probe 61/63), so they can never
-prove client-side - sends stand, REJECT stays honest.
+prove client-side - sends stand, REJECT stays honest. v64 (user request):
+third rift attempt ClaimChest(name, true) after rift key and display name
+(WorldMap mastery form), same spent-key proof and lock re-acquire.
+Infinity/Ticket stop the one-minute retry loop: with no Cooldowns entry they
+park on the full guessed cooldown after a REJECT instead of +60s.
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -155,7 +159,7 @@ prove client-side - sends stand, REJECT stays honest.
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v63): sectioned plain file; run-token guard, saved
+     Structure (v64): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -231,11 +235,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v63/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v64/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 63
+local YEON_VERSION = 64
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -4194,6 +4198,10 @@ end
 
 -- Background confirm: waits in its own thread so the chest loop can
 -- send the next chest at once. One confirm per chest at a time.
+local function chestNoProof(c)
+    return c.name == "Infinity Chest" or c.name == "Ticket Chest"
+end
+
 local function chestConfirmBg(c, label, before, isKey, spend)
     if Bot.chests.confirming[c.name] then return end
     Bot.chests.confirming[c.name] = true
@@ -4232,7 +4240,7 @@ local function chestConfirmBg(c, label, before, isKey, spend)
                     if ra2 ~= nil and ra2 > chestNow() then
                         Bot.chests.nextAt[c.name] = os.clock() + (ra2 - chestNow())
                     else
-                        Bot.chests.nextAt[c.name] = os.clock() + 60
+                        Bot.chests.nextAt[c.name] = os.clock() + (chestNoProof(c) and c.cd or 60)
                     end
                     local cd3 = ra2 ~= nil and ("cdLeft=" .. math.max(0, math.floor(ra2 - chestNow()))) or "cd=none"
                     log(("world chest REJECT %s | no THIS-chest field change after send | %s | try %d"):format(c.name, cd3, Bot.chests.tries[c.name] or 0))
@@ -4372,7 +4380,7 @@ function Bot.chestSendWorld(c, label)
     log(("world chest proof %s AFTER WALK | dist=%s"):format(c.name, dist ~= nil and tostring(math.floor(dist)) or "?"))
     if dist == nil or dist > 20 then
         log(("world chest REJECT %s | dist %s > 20 (prompt range) - not sent"):format(c.name, dist ~= nil and tostring(math.floor(dist)) or "?"))
-        Bot.chests.nextAt[c.name] = os.clock() + 60
+        Bot.chests.nextAt[c.name] = os.clock() + (chestNoProof(c) and c.cd or 60)
         return
     end
     local before = chestFieldSnap(c)
@@ -4382,7 +4390,7 @@ function Bot.chestSendWorld(c, label)
     task.wait(0.1)
     log(("world chest proof %s SENT via ClaimChest(%s) | fireOk=%s"):format(c.name, c.name, tostring(sentOne)))
     if not sentOne then
-        Bot.chests.nextAt[c.name] = now + 60
+        Bot.chests.nextAt[c.name] = now + (chestNoProof(c) and c.cd or 60)
         log(("world chest REJECT %s | local send failed (no remote)"):format(c.name))
         return
     end
@@ -4639,10 +4647,30 @@ function Bot.claimChests()
                             end
                         end
                     end
+                    if spentIn == nil and not isObby then
+                        log(("key chest proof %s step %d NO SPEND with key and display name - third attempt ClaimChest(%s, true)"):format(c.name, step, c.name))
+                        Bot.moveUntil = os.clock() + 10 Bot.moveOwner = "chest"
+                        local sentThree = fire("ClaimChest", c.name, true)
+                        Bot.moveUntil = os.clock() + 10 Bot.moveOwner = "chest"
+                        log(("key chest proof %s step %d SENT via ClaimChest(%s, true) | fireOk=%s"):format(c.name, step, c.name, tostring(sentThree)))
+                        if sentThree then
+                            for _ = 1, 8 do
+                                task.wait(0.4)
+                                if dead() then break end
+                                if Bot.moveOwner == "chest" then Bot.moveUntil = os.clock() + 10 end
+                                local nowK = chestKeyCount(c)
+                                if type(nowK) == "number" and nowK < keysBefore then
+                                    spentIn = keysBefore - nowK
+                                    keysBefore = nowK
+                                    break
+                                end
+                            end
+                        end
+                    end
                     if spentIn == nil then
                         local ra2 = chestReadyAt(c.name)
                         local cd2 = ra2 ~= nil and ("cdLeft=" .. math.max(0, math.floor(ra2 - chestNow()))) or "cd=none"
-                        log(("key chest REJECT %s | no key spent | keys still %s | %s | tried %s%s at dist %s"):format(c.name, tostring(keysBefore), cd2, tostring(c.riftkey), c.riftkey and (" then " .. c.name) or "", tostring(math.floor(dist))))
+                        log(("key chest REJECT %s | no key spent | keys still %s | %s | tried %s%s%s at dist %s"):format(c.name, tostring(keysBefore), cd2, tostring(c.riftkey), c.riftkey and (" then " .. c.name) or "", (not isObby) and (" then " .. c.name .. " with true") or "", tostring(math.floor(dist))))
                         break
                     end
                     opened = opened + 1
