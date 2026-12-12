@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v59 - admin panel
+--[[ BGSI | YeonINFINITY v60 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -115,7 +115,7 @@
              no client code opens a rift chest by name at all.
              chestGoTo is simplified to the single Prompt-part
              aim. Spent-key proof unchanged (key, then display
-             name fallback, honest SENT/REJECT with dist).
+             """name fallback, honest SENT/REJECT with dist). v60 (v59 live log): all loops moved the player at once. The chest walk teleported once, then gifts/hatches teleported away during the 0.35s wait + travel lag, so AFTER WALK read 5279/5208 studs. A move lock (Bot.moveUntil) is now set by the chest walk; park() refuses moves while it runs and the main tick skips move jobs. chestGoTo re-teleports once after the wait; if still far it logs TRAVEL FAILED. Infinity/Ticket have no Cooldowns entry, so timers now read no cooldown data instead of a fake countdown, and REJECT logs say so."""
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -132,7 +132,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v59): sectioned plain file; run-token guard, saved
+     Structure (v60): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -208,13 +208,13 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v59/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v60/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 59
+local YEON_VERSION = 60
 
-local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
+local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
               blows = 0, hatches = 0, gums = 0, climbs = 0, climbBlows = 0, stall = 0,
               lastProg = nil, progress = nil, unlocked = false, buyAt = 0,
@@ -1388,6 +1388,11 @@ refreshWebStatus()
 ------------------------------------------------------------------ world scan
 local function park(pos)
     Bot.parkWhy = nil
+    -- Move lock (v60): a chest claim holds the lock while it walks and waits.
+    if not Bot.moveBypass and (Bot.moveUntil or 0) > os.clock() then
+        Bot.parkWhy = "move locked (" .. tostring(Bot.moveWhy or "?") .. ")"
+        return nil
+    end
     local char = LP.Character
     -- Root part: any BasePart child works. This rig has no part
     -- named HumanoidRootPart (v35 log: teleport failed). PivotTo
@@ -3637,6 +3642,12 @@ local function tick(my)
         return -1, -1
     end
 
+    -- Move lock (v60): chest claim is walking/waiting. Skip move jobs this tick.
+    if (Bot.moveUntil or 0) > os.clock() then
+        if Rw.labelAt < os.clock() then Rw.labelAt = os.clock() + 3 if Bot.chestLine then pcall(Bot.chestLine) end end
+        return -1, -1
+    end
+
     -- 2. egg first: one hatch, then gifts run while the egg cooldown plays
     local hatched = false
     if CFG.Hatch and hatchReady() then
@@ -3952,7 +3963,8 @@ local function chestLeft(name)
     if ra ~= nil then
         return math.max(0, math.floor((ra - chestNow()) + 0.5))
     end
-    return math.max(0, math.floor((Bot.chests.nextAt[name] or 0) - os.clock() + 0.5))
+    -- No entry = no game data (v60). Infinity/Ticket never get one.
+    return -1
 end
 
 local function chestDur(sec)
@@ -4200,7 +4212,7 @@ local function chestConfirmBg(c, label, before, isKey, spend)
                         Bot.chests.nextAt[c.name] = os.clock() + 60
                     end
                     local cd3 = ra2 ~= nil and ("cdLeft=" .. math.max(0, math.floor(ra2 - chestNow()))) or "cd=none"
-                    log(("world chest REJECT %s | no Cooldowns rise for THIS chest after send | %s | try %d"):format(c.name, cd3, Bot.chests.tries[c.name] or 0))
+                    log(("world chest REJECT %s | no THIS-chest field change after send | %s | try %d"):format(c.name, cd3, Bot.chests.tries[c.name] or 0))
                 end
             end
         end)
@@ -4220,6 +4232,8 @@ end
 -- the model is not found or the player has no root part).
 local function chestGoTo(inst)
     if not inst then return nil end
+    Bot.moveUntil = os.clock() + 6
+    Bot.moveWhy = "chest claim"
     -- Single aim (v59): the Prompt part when one exists in
     -- the subtree, else the instance itself. The prompt rule
     -- measures root to the chest pivot; obby measures to the
@@ -4231,14 +4245,27 @@ local function chestGoTo(inst)
     end)
     local target = nil
     pcall(function() target = aim:GetPivot().Position end)
-    if not target then return nil end
-    goTo(target)
+    if not target then Bot.moveUntil = 0; return nil end
+    Bot.moveBypass = true goTo(target) Bot.moveBypass = false
     task.wait(0.35)
+    -- Re-teleport once (v60) if another loop won the race.
+    local d1 = nil
+    pcall(function() local h0 = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart") if h0 then d1 = (h0.Position - target).Magnitude end end)
+    if d1 == nil or d1 > 20 then
+        log(("chest walk %s: dist %s after first teleport - retry once"):format(tostring(inst.Name), d1 ~= nil and tostring(math.floor(d1)) or "?"))
+        Bot.moveUntil = os.clock() + 6
+        Bot.moveBypass = true goTo(target) Bot.moveBypass = false
+        task.wait(0.35)
+    end
     local dist = nil
     pcall(function()
         local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
         if hrp then dist = (hrp.Position - target).Magnitude end
     end)
+    if dist ~= nil and dist > 20 then
+        log(("chest walk %s: TRAVEL FAILED - still %d studs away, send skipped"):format(tostring(inst.Name), math.floor(dist)))
+    end
+    Bot.moveUntil = 0
     return dist
 end
 
@@ -4302,7 +4329,9 @@ function Bot.chestSendWorld(c, label)
     end
     local before = chestFieldSnap(c)
     Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + 1
+    Bot.moveUntil = 0
     local sentOne = fire("ClaimChest", c.name)
+    task.wait(0.1)
     log(("world chest proof %s SENT via ClaimChest(%s) | fireOk=%s"):format(c.name, c.name, tostring(sentOne)))
     if not sentOne then
         Bot.chests.nextAt[c.name] = now + 60
@@ -4406,6 +4435,19 @@ function Bot.claimChests()
         else
             log("chest diag: no chest models found in world (rift chests spawn later)")
         end
+        local function listFolder(fname)
+            local rendered = WS:FindFirstChild("Rendered")
+            local folder = rendered and rendered:FindFirstChild(fname)
+            if not folder then return fname .. " folder missing" end
+            local bits = {}
+            for _, ch in ipairs(folder:GetChildren()) do
+                local pp = nil pcall(function() pp = ch:GetPivot().Position end)
+                bits[#bits + 1] = ch.Name .. "(" .. ch.ClassName .. ")" .. (pp and (" @" .. tostring(pp)) or "")
+            end
+            return fname .. ": " .. (#bits > 0 and table.concat(bits, ", ") or "empty")
+        end
+        log("chest diag: " .. listFolder("Chests"))
+        log("chest diag: " .. listFolder("Rifts"))
     end
     local riftHere = chestRiftPresent()
     for _, c in ipairs(CHEST_KEY) do
@@ -4505,6 +4547,7 @@ function Bot.claimChests()
                         -- only ends after a re-check).
                         sentOne = fire("ClaimChest", callArg)
                     end
+                    Bot.moveUntil = 0
                     log(("key chest proof %s step %d SENT via %s | fireOk=%s"):format(c.name, step, callDesc, tostring(sentOne)))
                     if not sentOne then
                         log(("key chest REJECT %s | local send failed (no remote)"):format(c.name))
@@ -4566,7 +4609,8 @@ end
 function Bot.chestLine()
     local rows = {}
     for _, c in ipairs(CHEST_WORLD) do
-        rows[#rows + 1] = ("%s: %s"):format(c.name, chestLeft(c.name) > 0 and ("ready in " .. chestDur(chestLeft(c.name))) or "ready")
+        local lft = chestLeft(c.name)
+        rows[#rows + 1] = ("%s: %s"):format(c.name, lft < 0 and "no cooldown data" or (lft > 0 and ("ready in " .. chestDur(lft)) or "ready"))
     end
     chestWorldLbl.Text = table.concat(rows, "\n")
     local krows = {}
@@ -4576,7 +4620,7 @@ function Bot.chestLine()
     end
     chestKeyLbl.Text = table.concat(krows, "\n")
     chestPepLbl.Text = CFG.AutoPeppermint
-        and ("peppermint: " .. (chestLeft(CHEST_PEP.name) > 0 and ("ready in " .. chestDur(chestLeft(CHEST_PEP.name))) or "ready"))
+        and ("peppermint: " .. (function() local l = chestLeft(CHEST_PEP.name) return l < 0 and "no cooldown data" or (l > 0 and ("ready in " .. chestDur(l)) or "ready") end)())
         or "peppermint: off (EVENT toggle)"
 end
 
@@ -4585,9 +4629,11 @@ function Bot.chestCheck()
     Bot.chestLine()
     local bits = {}
     for _, c in ipairs(CHEST_WORLD) do
-        bits[#bits + 1] = c.name .. " t-" .. chestDur(chestLeft(c.name))
+        local cl = chestLeft(c.name)
+        bits[#bits + 1] = c.name .. (cl < 0 and " t-unknown" or (" t-" .. chestDur(cl)))
     end
-    bits[#bits + 1] = "Peppermint t-" .. chestDur(chestLeft(CHEST_PEP.name))
+    local pl = chestLeft(CHEST_PEP.name)
+    bits[#bits + 1] = "Peppermint" .. (pl < 0 and " t-unknown" or (" t-" .. chestDur(pl)))
     local riftBits = {}
     local riftNow = chestRiftPresent()
     if riftNow then
