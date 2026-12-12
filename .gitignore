@@ -1,0 +1,22 @@
+__pycache__/
+*.pyc
+.freebuff/
+.cloud-attachments/
+.env
+*.log
+
+# Local tooling and agent files. Keep on this computer only.
+.agents/
+models/
+AGENTS.md
+system.md
+HANDOFF.txt
+studio_mcp.py
+prompt.txt
+site/
+
+# Temp patch scripts.
+patch*.py
+append*.py
+
+GITHUB_MIGRATION.md

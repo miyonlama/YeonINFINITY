@@ -1,0 +1,3740 @@
+--[[ BGSI | YeonINFINITY v34 - admin panel
+     Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
+     Hatch, Rewards, Webhook. The panel scales up on small screens.
+
+     Gifts:  Remote "GiveGifts", house name. Cooldown from the pad label.
+     Eggs:   Remote "HatchEgg", eggName, count. Cooldown = LocalPlayer
+             attribute "NextEggOpenAt".
+     Onb.:   Quests "tutorial-1".."tutorial-7". Progress lives in LocalData
+             (Quests / QuestsCompleted). Steps are done by real actions:
+             BlowBubble, SellBubble, HatchEgg, GumShopPurchase, and a walk
+             onto the island of an AreaUnlock task.
+             A gum or flavor costs more than d.Coins? Blow and sell bubbles
+             until the balance covers it, then buy once.
+             When tutorial-7 is complete the engine stops by itself.
+     Pickups: Rendered.Pickups holds coin and gem models. The game's own
+             client collects them when you stand within 7.5 studs, so the bot
+             walks to the nearest one and lets the game fire CollectPickup.
+     Rwds:   Prizes tab of Quests. Remote "ClaimPrize", row number. Milestone
+             rewards arrive on rank up by themselves; the tab only watches.
+             Daily:    remote "DailyRewardClaimStars" (one login gift per day).
+             Playtime: function "ClaimPlaytime", gift index; ready when
+                       now - d.PlaytimeRewards.Start >= Gifts[i].Time.
+     Pass:   Season (the big pass this button opens). It reads Season.Points
+             and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
+             ChallengePass (small Bubble Pass) stays as a fallback only.
+             Points: ChallengePass.Points (20,000 total = tier 15).
+             Tier comes from the game module GetTier, with the same
+             formula as a fallback. Rewards: FireServer("ChallengePassClaimAll")
+             when a tier is due. If fresh data shows no gain, one
+             single-tier claim (ChallengePassClaimReward), and a log
+             line naming the call that landed or failed.
+             Premium Bubble Pass (Robux) is a paid add-on. The free
+             claim path has no premium gate in the game screen.
+             Challenges: quests whose id holds "challenge" (hourly-challenge-N,
+             daily-challenge-N, bubble-challenge-N). They are random per hour
+             and day, so the bot reads the live quest list, never a fixed set,
+             and does the matching action: blow, hatch, or sell for coins.
+     Order:  egg first, then gifts while the egg cooldown runs.
+     Structure (v34): sectioned plain file; run-token guard, saved
+     settings, shared move/sell helpers, self-restarting claim loops,
+     fresh-data claim confirm. Tail wraps in __tail() so the chunk
+     stays under the 200-local limit. ]]
+
+local Players = game:GetService("Players")
+local UIS     = game:GetService("UserInputService")
+local RS      = game:GetService("ReplicatedStorage")
+local WS      = game:GetService("Workspace")
+local Http    = game:GetService("HttpService")
+local Coll    = game:GetService("CollectionService")
+local LP      = Players.LocalPlayer
+
+--------------------------------------------------------------------- settings
+local CFG = {
+    -- gifts
+    Gifts       = true,
+    StandOffset = 3,
+    Confirm     = 2.0,
+    RetryGap    = 0.4,
+    FailCD      = 6,
+    DefaultCD   = 15,
+    MinCD       = 3,
+    Between     = 0.25,
+    IdleCycles  = 15,
+    ScanEvery   = 0.75,
+    Hotkey      = Enum.KeyCode.G,
+
+    -- eggs
+    Hatch       = true,
+    EggName     = "Hollygala Egg",
+    HatchCount  = 3,
+    HatchStand  = 4,
+    HatchWait   = 2.0,
+
+    -- onboarding
+    Onboarding  = true,
+    OnbGap      = 0.45,
+
+    -- ground pickups (Coin, Coin Pile, Gem, ...)
+    AutoPickups = true,
+    PickupRange = 30,
+    PickupEvery = 1.2,
+
+    -- rewards
+    AutoPrizes  = true,
+    AutoMiles   = true,
+    AutoDaily   = true,
+    AutoPlay    = true,
+    AutoPass    = true,
+    AutoChal    = true,
+    PrizeEvery  = 3,
+    SaveSettings = true,
+
+    -- game AFK script: it rejoins after 12 minutes idle
+    BlockAFK    = true,
+
+    -- webhook
+    WebhookURL  = "",
+    Rarities    = { Common = false, Unique = false, Rare = false, Epic = true, Legendary = true, Secret = true },
+}
+
+local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
+
+local SCRIPT_URL = "https://yeoninfinity-loader-m43ta9-preview.freebuff.site/raw"
+-- Version marker. The Debug check reads this value out of the
+-- fetched hosted file and compares it with the running copy. Raise
+-- it by 1 for every deploy.
+local YEON_VERSION = 34
+
+local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0 }
+local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
+              blows = 0, hatches = 0, gums = 0, climbs = 0, climbBlows = 0, stall = 0,
+              lastProg = nil, progress = nil, unlocked = false, buyAt = 0,
+              hop = nil, hopAt = 0, hopTry = 0, hopY = 0, hopTried = 0,
+              portalArea = nil, portalAt = 0, firstBounce = false,
+              portalDone = {}, zenStall = 0, zenAt = 0 }
+local Pick = { near = {}, got = 0, moved = 0, sold = 0, at = 0 }
+
+-- The Debug tab update button re-runs this whole file in place. Set a
+-- fresh run token first: every background loop checks it and exits, so
+-- the old load cannot keep running next to the new one. The prize loop
+-- already used its own token; YeonRun now covers them all.
+local runToken = tostring(os.clock() * 1000) .. ":" .. tostring(math.random(100000, 999999))
+pcall(function() LP:SetAttribute("YeonRun", runToken) end)
+
+-- Saved settings (Atlas pattern: config and cooldowns survive a restart).
+-- Best-effort executor file IO. If the functions are absent or fail,
+-- the built-in defaults above stay in use and nothing breaks.
+local SAVE_PATH = "YeonINFINITY_settings.json"
+-- Gift-house cooldowns saved across restarts (Atlas pattern).
+-- Bot.busy at runtime holds os.clock() deadlines; the file holds
+-- wall-clock deadlines (nowStamp based) so a restart keeps them.
+Bot.giftCDs = {}
+local function hasFileIO()
+    return type(writefile) == "function" and type(readfile) == "function"
+end
+function Bot.saveSettings()
+    if not CFG.SaveSettings or not hasFileIO() then return end
+    local ok, data = pcall(function()
+        return Http:JSONEncode({
+            Eggs = { EggName = CFG.EggName, HatchCount = CFG.HatchCount,
+                     HatchStand = CFG.HatchStand, Hatch = CFG.Hatch },
+            Gifts = { StandOffset = CFG.StandOffset, IdleCycles = CFG.IdleCycles },
+            Onboarding = CFG.Onboarding, AutoPickups = CFG.AutoPickups,
+            BlockAFK = CFG.BlockAFK, AutoPrizes = CFG.AutoPrizes,
+            AutoMiles = CFG.AutoMiles, AutoDaily = CFG.AutoDaily,
+            AutoPlay = CFG.AutoPlay, AutoPass = CFG.AutoPass,
+            AutoChal = CFG.AutoChal, WebhookURL = CFG.WebhookURL,
+            Rarities = CFG.Rarities,
+            GiftCDs = Bot.giftCDs,
+        })
+    end)
+    if ok and type(data) == "string" then
+        pcall(function() writefile(SAVE_PATH, data) end)
+    end
+end
+function Bot.loadSettings()
+    if not hasFileIO() then return end
+    local ok, raw = pcall(function() return readfile(SAVE_PATH) end)
+    if not ok or type(raw) ~= "string" or raw == "" then return end
+    local ok2, d = pcall(function() return Http:JSONDecode(raw) end)
+    if not ok2 or type(d) ~= "table" then return end
+    local function num(v) local n = tonumber(v) if n then return n end end
+    local function bool(v) if type(v) == "boolean" then return v end end
+    if type(d.Eggs) == "table" then
+        if type(d.Eggs.EggName) == "string" and d.Eggs.EggName ~= "" then CFG.EggName = d.Eggs.EggName end
+        local hc = num(d.Eggs.HatchCount) if hc then CFG.HatchCount = math.clamp(math.floor(hc), 1, 10) end
+        local hs = num(d.Eggs.HatchStand) if hs then CFG.HatchStand = hs end
+        local hb = bool(d.Eggs.Hatch) if hb ~= nil then CFG.Hatch = hb end
+    end
+    if type(d.Gifts) == "table" then
+        local so = num(d.Gifts.StandOffset) if so then CFG.StandOffset = so end
+        local ic = num(d.Gifts.IdleCycles) if ic and ic >= 1 then CFG.IdleCycles = math.floor(ic) end
+    end
+    for _, k in ipairs({ "Onboarding", "AutoPickups", "BlockAFK", "AutoPrizes",
+                         "AutoMiles", "AutoDaily", "AutoPlay", "AutoPass", "AutoChal" }) do
+        local b = bool(d[k]) if b ~= nil then CFG[k] = b end
+    end
+    if type(d.WebhookURL) == "string" then CFG.WebhookURL = d.WebhookURL end
+    if type(d.Rarities) == "table" then
+        for r, v in pairs(d.Rarities) do
+            if type(v) == "boolean" and CFG.Rarities[r] ~= nil then CFG.Rarities[r] = v end
+        end
+    end
+    if type(d.GiftCDs) == "table" then
+        -- Keep only unexpired deadlines. nowStamp is defined below,
+        -- so expiry uses os.time(); the tick converts to os.clock().
+        local nowW = os.time()
+        for name, untilAt in pairs(d.GiftCDs) do
+            local t = tonumber(untilAt)
+            if t and t > nowW and t <= nowW + 86400 and type(name) == "string" and name ~= "" then
+                Bot.giftCDs[name] = t
+            end
+        end
+    end
+end
+
+-- Stamp a house cooldown in Bot.busy (os.clock) and in the saved
+-- table (wall clock). Called right where Bot.busy is set.
+function Bot.setGiftCD(name, cd)
+    Bot.busy[name] = os.clock() + cd
+    -- Wall-clock deadline. os.time() here: nowStamp() is not
+    -- defined yet at this point of the chunk (v33 bug).
+    Bot.giftCDs[name] = os.time() + cd
+    Bot.saveSettings()
+end
+-- Convert saved wall-clock deadlines back to os.clock deadlines.
+-- Call once per load after nowStamp exists; expired ones drop.
+function Bot.restoreGiftCDs()
+    -- Same wall-clock units as setGiftCD (os.time).
+    local nowW, nowC = os.time(), os.clock()
+    for name, untilAt in pairs(Bot.giftCDs) do
+        local left = (tonumber(untilAt) or 0) - nowW
+        if left > 0 then
+            Bot.busy[name] = nowC + left
+        else
+            Bot.giftCDs[name] = nil
+        end
+    end
+end
+Bot.loadSettings()
+
+local FetchSeq = 0
+-- Fetch diagnostic (v19): log response length and first/last bytes on
+-- EVERY fetch, so a stale-file report can be proved from the log.
+-- We cannot call log() here: fetchScript is defined far above log().
+-- So the diagnostic is stored in FetchDiag and flushed by the first
+-- log() call after it runs (the Debug check and updateSelf both log
+-- right after a fetch). Format:
+--   fetch#N ok=true len=244633 first="--[[ BGSI" last="...tail" marker=19
+-- Compare len with the hosted byte count in HANDOFF.txt. A smaller
+-- len, or marker <= loaded version, proves the executor read an old
+-- cached copy -- not a bad version read.
+local FetchDiag = nil
+local function diagFetch(tag, body, err)
+    if type(body) == "string" and body ~= "" then
+        local first = body:sub(1, 24):gsub("[\r\n\t]", " ")
+        local last = body:sub(-24):gsub("[\r\n\t]", " ")
+        local marker = body:match("local YEON_VERSION%s*=%s*(%d+)") or "?"
+        FetchDiag = ("fetch %s len=%d first=%q last=%q marker=%s err=%s"):format(
+            tag, #body, first, last, tostring(marker), tostring(err or ""))
+    else
+        FetchDiag = ("fetch %s EMPTY err=%s"):format(tag, tostring(err or "?"))
+    end
+end
+local function fetchScript()
+    FetchSeq += 1
+    local tag = "#" .. tostring(FetchSeq)
+    -- Plain URL first. The host sends Cache-Control: no-store
+    -- (checked with curl), so the plain URL returns the current
+    -- deploy. The old unique ?v= query is kept only as a retry.
+    local ok, body = pcall(function() return game:HttpGet(SCRIPT_URL) end)
+    diagFetch("plain" .. tag, ok and body or nil, ok and "" or body)
+    if (not ok or type(body) ~= "string" or body == "") and FetchSeq > 1 then
+        local u2 = SCRIPT_URL .. "?v=" .. tostring(os.clock())
+        local ok2, body2 = pcall(function() return game:HttpGet(u2) end)
+        diagFetch("query" .. tag, ok2 and body2 or nil, ok2 and "" or body2)
+        if ok2 and type(body2) == "string" and body2 ~= "" then return body2 end
+    end
+    if not ok or type(body) ~= "string" or body == "" then return nil end
+    return body
+end
+
+-- Read the version marker out of a fetched hosted file.
+-- The hosted file is plain (v27+). Only accept a version line at
+-- line start (the real declaration), never a pattern inside
+-- code or comments. Returns nil when no marker exists, which the
+-- check treats as "update ready" so an old load can still move up.
+local function hostedVersion(body)
+    if type(body) ~= "string" then return nil end
+    for line in (body .. "\n"):gmatch("([^\n]*)\n") do
+        local n = line:match("^%s*local YEON_VERSION%s*=%s*(%d+)")
+        if n then return tonumber(n) end
+    end
+    return nil
+end
+
+local function nowStamp()
+    local ok, t = pcall(function() return workspace:GetServerTimeNow() end)
+    if ok and type(t) == "number" then return t end
+    return os.time()
+end
+
+local TimeUtil
+do
+    local ok, mod = pcall(function()
+        return require(RS.Shared.Framework.Utilities.Math.Time)
+    end)
+    if ok and mod then
+        TimeUtil = mod
+        if type(mod.now) == "function" then
+            local ok2, t = pcall(mod.now)
+            if ok2 and type(t) == "number" then
+                nowStamp = function() return mod.now() end
+            end
+        end
+    end
+end
+
+local function fmtNum(n)
+    n = tonumber(n) or 0
+    if n >= 1e12 then return ("%.1fT"):format(n / 1e12) end
+    if n >= 1e9 then return ("%.1fB"):format(n / 1e9) end
+    if n >= 1e6 then return ("%.1fM"):format(n / 1e6) end
+    if n >= 1e3 then return ("%.1fK"):format(n / 1e3) end
+    return tostring(math.floor(n))
+end
+
+local remoteEvent, remoteNet
+do
+    local shared = RS:FindFirstChild("Shared")
+    local fw = shared and shared:FindFirstChild("Framework")
+    local net = fw and fw:FindFirstChild("Network")
+    local holder = net and net:FindFirstChild("Remote")
+    remoteEvent = holder and holder:FindFirstChild("RemoteEvent")
+    remoteNet = holder
+end
+
+local LD, QuestUtil
+do
+    local ok, m = pcall(function() return require(RS.Client.Framework.Services.LocalData) end)
+    if ok and type(m) == "table" then LD = m end
+    local ok2, q = pcall(function() return require(RS.Shared.Utils.Stats.QuestUtil) end)
+    if ok2 and type(q) == "table" then QuestUtil = q end
+end
+
+local PrizesDef, PrizesUtil, TutorialUtil, PlayDef, netModule, PassDef, ChalDef, StatsUtil
+do
+    local ok, d = pcall(function() return require(RS.Shared.Data.Prizes) end)
+    if ok and type(d) == "table" then PrizesDef = d end
+    local ok2, u = pcall(function() return require(RS.Shared.Utils.PrizesUtil) end)
+    if ok2 and type(u) == "table" then PrizesUtil = u end
+    local ok3, t = pcall(function() return require(RS.Shared.Utils.Stats.TutorialUtil) end)
+    if ok3 and type(t) == "table" then TutorialUtil = t end
+    local ok4, p = pcall(function() return require(RS.Shared.Data.Playtime) end)
+    if ok4 and type(p) == "table" then PlayDef = p end
+    local ok6, pass = pcall(function() return require(RS.Shared.Data.ChallengePass) end)
+    if ok6 and type(pass) == "table" then PassDef = pass end
+    local ok7, chal = pcall(function() return require(RS.Shared.Data.Quests.SeasonChallenges) end)
+    if ok7 and type(chal) == "table" then ChalDef = chal end
+    local ok8, st = pcall(function() return require(RS.Shared.Utils.Stats.StatsUtil) end)
+    if ok8 and type(st) == "table" then StatsUtil = st end
+    if remoteNet then
+        local ok5, n = pcall(function() return require(remoteNet) end)
+        if ok5 and type(n) == "table" then netModule = n end
+    end
+end
+
+local function playerData()
+    if not LD then return nil end
+    local ok, d = pcall(function() return LD:Get() end)
+    if ok and type(d) == "table" then return d end
+    return nil
+end
+
+local function petRarity(entry)
+    if type(entry) ~= "table" then return nil end
+    local pet = entry.Pet or entry
+    if type(pet) == "table" and type(pet.Rarity) == "string" then return pet.Rarity end
+    local name = type(pet) == "string" and pet or (type(pet) == "table" and pet.Name)
+    if not name then return nil end
+    local ok, defs = pcall(function() return require(RS.Shared.Data.Pets) end)
+    if ok and type(defs) == "table" and type(defs[name]) == "table" then
+        local r = defs[name].Rarity
+        if type(r) == "string" then return r end
+    end
+    return nil
+end
+
+---------------------------------------------------------------------------- UI
+local COL = {
+    bg      = Color3.fromRGB(24, 24, 30),
+    panel   = Color3.fromRGB(32, 33, 42),
+    line    = Color3.fromRGB(58, 60, 74),
+    text    = Color3.fromRGB(235, 236, 245),
+    dim     = Color3.fromRGB(150, 154, 170),
+    accent  = Color3.fromRGB(120, 200, 255),
+    good    = Color3.fromRGB(120, 230, 150),
+    bad     = Color3.fromRGB(255, 130, 130),
+    btn     = Color3.fromRGB(46, 48, 62),
+}
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "YeonINFINITYUI"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 9999
+local playerGui = LP:FindFirstChild("PlayerGui") or LP:WaitForChild("PlayerGui", 10)
+-- Remove the previous load's panel BEFORE building ours. UIS connections
+-- from the old load stay live until the run check inside each handler
+-- sees the new YeonRun token (they guard on it, see dead() below).
+
+--------------------------------------------------------------------- reload
+-- Update-safe shutdown: the Debug UPDATE SCRIPT button loads the newest
+-- hosted file and runs it in place. The new load sets a fresh YeonRun
+-- attribute token. Every task.spawn loop and every event connection
+-- checks that token: loops break, handlers return at once. Roblox does
+-- not kill a task.spawn thread or a :Connect handler when the loadstring
+-- chunk returns, so token checks are the only way the old copy stops.
+-- dead() must be checked at the TOP of every handler and loop body.
+-- Disconnecting is not enough on its own: the UIS drag handlers and the
+-- network event tap were created inside draggable()/the tap spawn and
+-- their RBXScriptConnection handles were never kept. Guards cover them.
+local function dead()
+    return LP:GetAttribute("YeonRun") ~= runToken
+end
+
+local Conns = {}
+local function link(conn)
+    if conn then table.insert(Conns, conn) end
+    return conn
+end
+
+if playerGui then
+    for _, old in ipairs(playerGui:GetChildren()) do
+        if old.Name == gui.Name then pcall(function() old:Destroy() end) end
+    end
+end
+if playerGui then
+    gui.Parent = playerGui
+else
+    gui.Parent = game:GetService("CoreGui")
+end
+-- Kill the previous load's UI. Without this every update click leaves one
+-- more panel stacked on the screen, all of them live.
+for _, old in ipairs(playerGui and playerGui:GetChildren() or {}) do
+    if old.Name == "YeonINFINITYUI" and old ~= gui then pcall(function() old:Destroy() end) end
+end
+
+local uiScale = Instance.new("UIScale")
+uiScale.Parent = gui
+
+local PANEL_W, PANEL_H = 400, 430
+
+local function applyScale()
+    local cam = WS.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+    if vp.X < 50 or vp.Y < 50 then vp = Vector2.new(1280, 720) end
+    local touch = UIS.TouchEnabled and not UIS.KeyboardEnabled
+    local wantedW
+    if touch then
+        wantedW = math.min(vp.X * 0.92, 620)
+    else
+        wantedW = math.min(vp.X * 0.55, 470)
+    end
+    local s = wantedW / PANEL_W
+    s = math.min(s, (vp.Y - 20) / PANEL_H)
+    uiScale.Scale = math.clamp(s, 0.55, 2.4)
+end
+applyScale()
+
+local function new(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props or {}) do o[k] = v end
+    if parent then o.Parent = parent end
+    return o
+end
+
+local function corner(o, r)
+    new("UICorner", { CornerRadius = UDim.new(0, r or 6) }, o)
+    return o
+end
+
+local function stroke(o, c, px)
+    new("UIStroke", { Color = c or COL.line, Thickness = px or 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, o)
+    return o
+end
+
+local function draggable(handle, target, onClick)
+    local dragging, moved, startPos, startMouse = false, false, nil, nil
+    link(handle.InputBegan:Connect(function(i)
+        if dead() then return end
+        if i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch then return end
+        dragging, moved = true, false
+        startPos = target.Position
+        startMouse = Vector2.new(i.Position.X, i.Position.Y)
+    end))
+    link(UIS.InputChanged:Connect(function(i)
+        if dead() then return end
+        if not dragging then return end
+        if i.UserInputType ~= Enum.UserInputType.MouseMovement and i.UserInputType ~= Enum.UserInputType.Touch then return end
+        local d = Vector2.new(i.Position.X, i.Position.Y) - startMouse
+        if math.abs(d.X) > 4 or math.abs(d.Y) > 4 then moved = true end
+        local s = uiScale.Scale ~= 0 and uiScale.Scale or 1
+        target.Position = UDim2.new(
+            startPos.X.Scale, startPos.X.Offset + d.X / s,
+            startPos.Y.Scale, startPos.Y.Offset + d.Y / s)
+    end))
+    link(UIS.InputEnded:Connect(function(i)
+        if dead() then return end
+        if i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch then return end
+        if dragging and not moved and onClick then onClick() end
+        dragging = false
+    end))
+end
+
+local fab = new("TextButton", {
+    Size = UDim2.fromOffset(52, 52),
+    Position = UDim2.new(0, 20, 0.5, -26),
+    BackgroundColor3 = COL.panel,
+    Text = "GB",
+    TextColor3 = COL.accent,
+    Font = Enum.Font.GothamBold,
+    TextSize = 16,
+    AutoButtonColor = false,
+    BorderSizePixel = 0,
+    ZIndex = 20,
+}, gui)
+corner(fab, 26)
+stroke(fab, COL.accent, 2)
+
+local panel = new("Frame", {
+    Size = UDim2.fromOffset(PANEL_W, PANEL_H),
+    Position = UDim2.new(0.5, -PANEL_W / 2, 0.5, -PANEL_H / 2),
+    BackgroundColor3 = COL.bg,
+    BorderSizePixel = 0,
+    Visible = false,
+    ZIndex = 10,
+}, gui)
+corner(panel, 10)
+stroke(panel, COL.line, 1)
+panel.ClipsDescendants = true
+
+local title = new("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 34),
+    BackgroundColor3 = COL.panel,
+    Text = "  YeonINFINITY  |  BGSI",
+    TextColor3 = COL.text,
+    Font = Enum.Font.GothamBold,
+    TextSize = 13,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    BorderSizePixel = 0,
+    ZIndex = 12,
+}, panel)
+
+local closeBtn = new("TextButton", {
+    Size = UDim2.fromOffset(30, 26),
+    Position = UDim2.new(1, -34, 0, 4),
+    BackgroundColor3 = COL.bad,
+    Text = "X",
+    TextColor3 = Color3.new(0, 0, 0),
+    Font = Enum.Font.GothamBold,
+    TextSize = 13,
+    BorderSizePixel = 0,
+    ZIndex = 13,
+}, panel)
+corner(closeBtn, 5)
+
+local tabsBar = new("Frame", {
+    Size = UDim2.new(1, 0, 0, 30),
+    Position = UDim2.fromOffset(0, 34),
+    BackgroundColor3 = COL.bg,
+    BorderSizePixel = 0,
+    ZIndex = 11,
+}, panel)
+
+local pages = new("Frame", {
+    Size = UDim2.new(1, 0, 1, -64),
+    Position = UDim2.fromOffset(0, 64),
+    BackgroundColor3 = COL.bg,
+    BorderSizePixel = 0,
+    ZIndex = 11,
+}, panel)
+
+local footer = new("TextLabel", {
+    Size = UDim2.new(1, -16, 0, 20),
+    Position = UDim2.new(0, 8, 1, -24),
+    BackgroundTransparency = 1,
+    Text = "ready",
+    TextColor3 = COL.dim,
+    Font = Enum.Font.Code,
+    TextSize = 12,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 12,
+}, panel)
+
+local function setFooter(s, ok)
+    footer.Text = s
+    footer.TextColor3 = ok == nil and COL.dim or (ok and COL.good or COL.bad)
+end
+
+-- log ring
+local logLines = {}
+local logLabel
+local function log(s)
+    if FetchDiag then
+        local d = FetchDiag
+        FetchDiag = nil
+        table.insert(logLines, 1, d)
+        if #logLines > 200 then table.remove(logLines) end
+    end
+    table.insert(logLines, 1, s)
+    while #logLines > 200 do table.remove(logLines) end
+    if logLabel then logLabel.Text = table.concat(logLines, "\n") end
+    print("[YeonINFINITY] " .. s)
+end
+
+-- pages
+local Tab = {}
+local tabOrder = {}
+local selectRunToken = 0
+local activeName
+
+local Rw = { claimed = 0, sent = {}, tries = {}, miles = {}, mileCount = 0, check = nil,
+             dailyAt = 0, playAt = 0, playGave = 0,
+             passAt = 0, chalAt = 0, passGave = 0, chalDone = 0, labelAt = 0,
+             passBlock = nil, passBlockAt = 0 }
+
+local function makePage()
+    local page = new("ScrollingFrame", {
+        Size = UDim2.new(1, -16, 1, -16),
+        Position = UDim2.fromOffset(8, 8),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 4,
+        CanvasSize = UDim2.new(0, 0, 0, 0),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        Visible = false,
+        ZIndex = 11,
+    }, pages)
+    new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, page)
+    new("UIPadding", { PaddingBottom = UDim.new(0, 12) }, page)
+    return page
+end
+
+local function select(name)
+    selectRunToken += 1
+    local mySelect = selectRunToken
+    activeName = name
+    for n, t in pairs(Tab) do
+        if type(t) == "table" and t.page and t.button then
+            t.page.Visible = (n == name and mySelect == selectRunToken)
+            t.button.BackgroundColor3 = COL.btn
+            t.button.TextColor3 = (n == name) and COL.accent or COL.dim
+        end
+    end
+end
+
+local function addTab(name)
+    Tab[name] = { page = makePage(), order = #tabOrder + 1 }
+    tabOrder[#tabOrder + 1] = name
+    local btn = new("TextButton", {
+        Size = UDim2.new(1 / #tabOrder, -4, 1, -4),
+        Position = UDim2.new((#tabOrder - 1) / #tabOrder, 2, 0, 2),
+        BackgroundColor3 = COL.btn,
+        Text = name,
+        TextColor3 = COL.dim,
+        Font = Enum.Font.GothamSemibold,
+        TextSize = 11,
+        TextScaled = true,
+        BorderSizePixel = 0,
+        ZIndex = 12,
+    }, tabsBar)
+    corner(btn, 5)
+    new("UITextSizeConstraint", { MaxTextSize = 11, MinTextSize = 6 }, btn)
+    Tab[name].button = btn
+    btn.MouseButton1Click:Connect(function()
+        if dead() then return end
+        local mySelect = selectRunToken
+        panel.Visible = true
+        if mySelect ~= selectRunToken then return end
+        select(name)
+    end)
+    local w = 1 / #tabOrder
+    for i, n in ipairs(tabOrder) do
+        local b = Tab[n].button
+        b.Size = UDim2.new(w, -4, 1, -4)
+        b.Position = UDim2.new((i - 1) * w, 2, 0, 2)
+    end
+    return Tab[name]
+end
+
+-- widgets
+local function card(parent, height)
+    local f = new("Frame", {
+        Size = UDim2.new(1, -4, 0, height or 34),
+        BackgroundColor3 = COL.panel,
+        BorderSizePixel = 0,
+        ZIndex = 11,
+    }, parent)
+    corner(f, 6)
+    return f
+end
+
+local function caption(parent, text, height)
+    return new("TextLabel", {
+        Size = UDim2.new(1, -20, 0, height or 18),
+        Position = UDim2.fromOffset(4, 2),
+        BackgroundTransparency = 1,
+        Text = text,
+        TextColor3 = COL.dim,
+        Font = Enum.Font.GothamSemibold,
+        TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 12,
+    }, parent)
+end
+
+local function row(parent, text, init, onChange)
+    local f = card(parent, 34)
+    new("TextLabel", {
+        Size = UDim2.new(1, -70, 1, 0),
+        Position = UDim2.fromOffset(10, 0),
+        BackgroundTransparency = 1,
+        Text = text,
+        TextColor3 = COL.text,
+        Font = Enum.Font.Gotham,
+        TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 12,
+    }, f)
+    local on = init
+    local b = new("TextButton", {
+        Size = UDim2.fromOffset(48, 22),
+        Position = UDim2.new(1, -58, 0.5, -11),
+        BackgroundColor3 = init and COL.good or COL.btn,
+        Text = init and "ON" or "OFF",
+        TextColor3 = init and Color3.new(0, 0, 0) or COL.dim,
+        Font = Enum.Font.GothamBold,
+        TextSize = 11,
+        BorderSizePixel = 0,
+        ZIndex = 12,
+    }, f)
+    corner(b, 5)
+    local function set(v)
+        on = v
+        b.BackgroundColor3 = v and COL.good or COL.btn
+        b.Text = v and "ON" or "OFF"
+        b.TextColor3 = v and Color3.new(0, 0, 0) or COL.dim
+    end
+    b.MouseButton1Click:Connect(function()
+        if dead() then return end
+        set(not on)
+        if onChange then onChange(on) end
+    end)
+    return { frame = f, set = set, get = function() return on end }
+end
+
+local function field(parent, text, init, onCommit)
+    local f = card(parent, 46)
+    new("TextLabel", {
+        Size = UDim2.new(1, -20, 0, 16),
+        Position = UDim2.fromOffset(10, 3),
+        BackgroundTransparency = 1,
+        Text = text,
+        TextColor3 = COL.dim,
+        Font = Enum.Font.GothamSemibold,
+        TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 12,
+    }, f)
+    local box = new("TextBox", {
+        Size = UDim2.new(1, -20, 0, 20),
+        Position = UDim2.fromOffset(10, 21),
+        BackgroundColor3 = COL.bg,
+        Text = tostring(init or ""),
+        TextColor3 = COL.text,
+        PlaceholderText = "empty",
+        PlaceholderColor3 = COL.dim,
+        Font = Enum.Font.Code,
+        TextSize = 12,
+        ClearTextOnFocus = false,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 12,
+    }, f)
+    corner(box, 4)
+    new("UIPadding", { PaddingLeft = UDim.new(0, 6) }, box)
+    box.FocusLost:Connect(function()
+        if dead() then return end
+        if onCommit then onCommit(box.Text) Bot.saveSettings() end
+    end)
+    return box
+end
+
+local function button(parent, text, color, onClick)
+    local b = new("TextButton", {
+        Size = UDim2.new(1, -4, 0, 32),
+        BackgroundColor3 = color or COL.btn,
+        Text = text,
+        TextColor3 = COL.text,
+        Font = Enum.Font.GothamBold,
+        TextSize = 12,
+        BorderSizePixel = 0,
+        ZIndex = 12,
+    }, parent)
+    corner(b, 6)
+    b.MouseButton1Click:Connect(function(...)
+        if dead() then return end
+        onClick(...)
+    end)
+    return b
+end
+
+local function spacer(parent, h)
+    new("Frame", {
+        Size = UDim2.new(1, 0, 0, h or 4),
+        BackgroundTransparency = 1,
+        ZIndex = 11,
+    }, parent)
+end
+
+local function infoLabel(parent, text, height)
+    return new("TextLabel", {
+        Size = UDim2.new(1, -8, 0, height or 18),
+        BackgroundTransparency = 1,
+        Text = text,
+        TextColor3 = COL.dim,
+        Font = Enum.Font.Code,
+        TextSize = 11,
+        TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        ZIndex = 12,
+    }, parent)
+end
+
+------------------------------------------------------------------ AFK guard
+-- The game runs a LocalScript named "AFK" in PlayerScripts. After 12 minutes
+-- idle it fires "AutoRejoinTeleport" and teleports the player out. We stop it
+-- before it starts, and a watchdog keeps it off while BlockAFK is on.
+local afkLabel
+local function afkNode()
+    local ps = LP:FindFirstChild("PlayerScripts")
+    return ps and ps:FindFirstChild("AFK")
+end
+
+local function afkState()
+    local node = afkNode()
+    if not node then return "afk script: not here (live game only)" end
+    if CFG.BlockAFK then return "afk auto-rejoin: blocked" end
+    return "afk auto-rejoin: game default"
+end
+
+local function applyAFK()
+    local node = afkNode()
+    if node and node:IsA("LocalScript") then
+        node.Disabled = CFG.BlockAFK == true
+    end
+    if afkLabel then afkLabel.Text = afkState() end
+end
+
+task.spawn(function()
+    while true do
+        if dead() then break end
+        -- PlayerScripts fills up after start, so look again every pass
+        if CFG.BlockAFK then
+            local node = afkNode()
+            if node and node:IsA("LocalScript") and not node.Disabled then
+                node.Disabled = true
+            end
+        end
+        local text = afkState()
+        if afkLabel and afkLabel.Text ~= text then afkLabel.Text = text end
+        task.wait(2)
+    end
+end)
+
+--------------------------------------------------------------------- pages
+-- Onboarding (highest priority)
+addTab("Onboarding")
+local onbPage = Tab.Onboarding.page
+onbToggle = row(onbPage, "Auto complete onboarding (top priority)", CFG.Onboarding, function(v) CFG.Onboarding = v; Bot.saveSettings() end)
+spacer(onbPage, 2)
+caption(onbPage, "STEP")
+local onbStepLbl = infoLabel(onbPage, "reading data", 34)
+caption(onbPage, "PROGRESS")
+local onbProgLbl = infoLabel(onbPage, "-", 34)
+spacer(onbPage, 2)
+resyncBtn = button(onbPage, "RESYNC DATA", COL.btn, function() end)
+local onbLogBtn = button(onbPage, "SHOW STATE IN LOG", COL.btn, function() end)
+
+-- Main
+addTab("Main")
+local mainPage = Tab.Main.page
+local startBtn = button(mainPage, "START", COL.good, function() end)
+local statsLbl = new("TextLabel", {
+    Size = UDim2.new(1, -4, 0, 22),
+    BackgroundTransparency = 1,
+    Text = "gifts 0 | hatches 0",
+    TextColor3 = COL.accent,
+    Font = Enum.Font.Code,
+    TextSize = 12,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 12,
+}, mainPage)
+local pickLabel
+pickToggle = row(mainPage, "Collect ground pickups", CFG.AutoPickups, function(v)
+    CFG.AutoPickups = v
+    Bot.saveSettings()
+    if pickLabel then pickLabel.Text = v and "pickups: scanning" or "pickups: off" end
+end)
+pickLabel = infoLabel(mainPage, "pickups: scanning", 16)
+afkToggle = row(mainPage, "Block AFK auto-rejoin", CFG.BlockAFK, function(v)
+    CFG.BlockAFK = v
+    Bot.saveSettings()
+    applyAFK()
+end)
+afkLabel = infoLabel(mainPage, "afk script: scanning", 16)
+applyAFK()
+spacer(mainPage, 2)
+caption(mainPage, "LOG")
+local logFrame = new("ScrollingFrame", {
+    Size = UDim2.new(1, -4, 0, 150),
+    BackgroundColor3 = COL.panel,
+    BorderSizePixel = 0,
+    ScrollBarThickness = 4,
+    CanvasSize = UDim2.new(0, 0, 0, 0),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    ZIndex = 11,
+}, mainPage)
+corner(logFrame, 6)
+logLabel = new("TextLabel", {
+    Size = UDim2.new(1, -18, 0, 0),
+    Position = UDim2.fromOffset(6, 6),
+    BackgroundTransparency = 1,
+    AutomaticSize = Enum.AutomaticSize.Y,
+    Text = "",
+    TextColor3 = COL.dim,
+    Font = Enum.Font.Code,
+    TextSize = 11,
+    TextWrapped = true,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    ZIndex = 12,
+}, logFrame)
+
+-- Event
+addTab("Event")
+local eventPage = Tab.Event.page
+giftToggle = row(eventPage, "Claim give gifts", CFG.Gifts, function(v) CFG.Gifts = v; Bot.saveSettings() end)
+spacer(eventPage, 4)
+field(eventPage, "Default cooldown (seconds, when pad text is unreadable)", CFG.DefaultCD, function(s)
+    local n = tonumber(s)
+    if n and n >= 1 then CFG.DefaultCD = n Bot.saveSettings() end
+end)
+field(eventPage, "Stand height above pad (studs)", CFG.StandOffset, function(s)
+    local n = tonumber(s)
+    if n then CFG.StandOffset = n Bot.saveSettings() end
+end)
+field(eventPage, "Idle stop after N scans", CFG.IdleCycles, function(s)
+    local n = tonumber(s)
+    if n and n >= 1 then CFG.IdleCycles = math.floor(n) Bot.saveSettings() end
+end)
+
+-- Hatch
+addTab("Hatch")
+local hatchPage = Tab.Hatch.page
+hatchToggle = row(hatchPage, "Hatch eggs", CFG.Hatch, function(v) CFG.Hatch = v; Bot.saveSettings() end)
+spacer(hatchPage, 4)
+field(hatchPage, "Egg name", CFG.EggName, function(s)
+    if #s > 0 then CFG.EggName = s Bot.saveSettings() end
+end)
+field(hatchPage, "Hatch count (tries this first, then 1)", CFG.HatchCount, function(s)
+    local n = tonumber(s)
+    if n and n >= 1 then CFG.HatchCount = math.clamp(math.floor(n), 1, 10) Bot.saveSettings() end
+end)
+field(hatchPage, "Stand height above egg (studs)", CFG.HatchStand, function(s)
+    local n = tonumber(s)
+    if n then CFG.HatchStand = n Bot.saveSettings() end
+end)
+local eggLbl = infoLabel(hatchPage, "egg: scanning", 18)
+
+-- Rewards
+addTab("Rewards")
+local rewPage = Tab.Rewards.page
+prizeToggle = row(rewPage, "Auto claim Prizes", CFG.AutoPrizes, function(v) CFG.AutoPrizes = v; Bot.saveSettings() end)
+milesToggle = row(rewPage, "Auto claim Milestones", CFG.AutoMiles, function(v) CFG.AutoMiles = v; Bot.saveSettings() end)
+dailyToggle = row(rewPage, "Auto claim Daily gift", CFG.AutoDaily, function(v) CFG.AutoDaily = v; Bot.saveSettings() end)
+playToggle = row(rewPage, "Auto claim Playtime gifts", CFG.AutoPlay, function(v) CFG.AutoPlay = v; Bot.saveSettings() end)
+spacer(rewPage, 2)
+caption(rewPage, "PRIZES")
+local prizeLbl = infoLabel(rewPage, "prizes: reading data", 32)
+caption(rewPage, "MILESTONES")
+local milesLbl = infoLabel(rewPage, "milestones: reading data", 46)
+caption(rewPage, "DAILY + PLAYTIME")
+local dailyLbl = infoLabel(rewPage, "daily: reading data", 48)
+rewardNowBtn = button(rewPage, "CHECK REWARDS NOW", COL.btn, function()
+    if Rw.check then Rw.check() end
+end)
+
+-- Pass
+addTab("Pass")
+local passPage = Tab.Pass.page
+passToggle = row(passPage, "Auto claim pass rewards", CFG.AutoPass, function(v) CFG.AutoPass = v; Bot.saveSettings() end)
+chalToggle = row(passPage, "Auto do hourly/daily challenges", CFG.AutoChal, function(v) CFG.AutoChal = v; Bot.saveSettings() end)
+spacer(passPage, 2)
+caption(passPage, "PASS")
+local passLbl = infoLabel(passPage, "pass: reading data", 18)
+caption(passPage, "CHALLENGES (live list)")
+local chalLbl = infoLabel(passPage, "challenges: reading data", 64)
+local passNowBtn = button(passPage, "CHECK PASS NOW", COL.btn, function() end)
+
+-- Webhook
+addTab("Webhook")
+local webPage = Tab.Webhook.page
+field(webPage, "Discord webhook URL", CFG.WebhookURL, function(s)
+    CFG.WebhookURL = s:gsub("%s+$", "")
+    Bot.saveSettings()
+    setFooter("url saved")
+end)
+caption(webPage, "RARITIES TO SEND")
+local rarityRow = new("Frame", {
+    Size = UDim2.new(1, -4, 0, 92),
+    BackgroundColor3 = COL.panel,
+    BorderSizePixel = 0,
+    ZIndex = 11,
+}, webPage)
+corner(rarityRow, 6)
+local function refreshRarityStyle()
+    for _, b in ipairs(rarityRow:GetChildren()) do
+        if b:IsA("TextButton") then
+            local on = CFG.Rarities[b.Name] == true
+            b.BackgroundColor3 = on and COL.accent or COL.btn
+            b.TextColor3 = on and Color3.new(0, 0, 0) or COL.dim
+        end
+    end
+end
+for i, r in ipairs(RARITY_ORDER) do
+    local b = new("TextButton", {
+        Name = r,
+        Size = UDim2.new(0.5, -14, 0, 24),
+        Position = UDim2.new((i - 1) % 2 * 0.5, 8, 0, 8 + math.floor((i - 1) / 2) * 28),
+        BackgroundColor3 = COL.btn,
+        Text = r,
+        TextColor3 = COL.dim,
+        Font = Enum.Font.GothamSemibold,
+        TextSize = 11,
+        BorderSizePixel = 0,
+        ZIndex = 12,
+    }, rarityRow)
+    corner(b, 5)
+    b.MouseButton1Click:Connect(function()
+        if dead() then return end
+        CFG.Rarities[r] = not (CFG.Rarities[r] == true)
+        Bot.saveSettings()
+        refreshRarityStyle()
+    end)
+end
+refreshRarityStyle()
+spacer(webPage, 2)
+local webStatus = new("TextLabel", {
+    Size = UDim2.new(1, -4, 0, 40),
+    BackgroundTransparency = 1,
+    Text = "queue 0",
+    TextColor3 = COL.dim,
+    Font = Enum.Font.Code,
+    TextSize = 11,
+    TextWrapped = true,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 12,
+}, webPage)
+local debugPage
+local debugLbl
+local updateBtn
+addTab("Debug")
+debugPage = Tab.Debug.page
+local function updateSelf(force)
+    local body = fetchScript()
+    if not body then return false, "could not load the hosted file" end
+    local hv = hostedVersion(body)
+    log(("update check: loaded %s, hosted %s, bytes %d"):format(tostring(YEON_VERSION), tostring(hv or "?"), #body))
+    local same = hv ~= nil and hv <= YEON_VERSION
+    if same and not force then
+        return false, ("already the newest version (loaded %s, hosted %s)"):format(tostring(YEON_VERSION), tostring(hv))
+    end
+    if same and force then
+        log(("force reload anyway: version %s (hosted %s)"):format(tostring(YEON_VERSION), tostring(hv)))
+    end
+    local fn, err = loadstring(body)
+    if not fn then return false, "syntax: " .. tostring(err):sub(1, 120) end
+    -- Run the new load FIRST. It sets a fresh YeonRun token, which
+    -- stops the old loops by itself. Disconnecting all connections
+    -- before running it (old code) killed the very handler that
+    -- called us and could leave a broken half state on failure.
+    log(("updating: version %s -> %s (running new load)"):format(tostring(YEON_VERSION), tostring(hv or "?")))
+    local ok, runErr = pcall(fn)
+    if not ok then return false, "run: " .. tostring(runErr):sub(1, 160) end
+    -- New load is live. Now stop the old bot generation here so no
+    -- old loop keeps firing beside the new panel.
+    Bot.gen += 1
+    Bot.running = false
+    return true
+end
+local function updateCheckText(ok, msg)
+    if ok then return "UPDATED" end
+    if type(msg) == "string" and msg:find("newest version", 1, true) then return "UP TO DATE" end
+    return "FAILED: " .. tostring(msg):sub(1, 40)
+end
+local updateBtn = button(debugPage, "UPDATE SCRIPT", COL.btn, function()
+    updateBtn.Text = "CHECKING..."
+    task.spawn(function()
+        local ok, msg = updateSelf(false)
+        if LP:GetAttribute("YeonRun") ~= runToken then return end
+        updateBtn.Text = updateCheckText(ok, msg)
+        log("update check: " .. tostring(msg or (ok and "updated" or "?")))
+        if debugLbl then
+            task.spawn(function()
+                local body2 = fetchScript()
+                local hv2 = body2 and hostedVersion(body2) or nil
+                if LP:GetAttribute("YeonRun") ~= runToken then return end
+                debugLbl.Text = ("loaded version %s | hosted version %s\n%s"):format(
+                    tostring(YEON_VERSION), tostring(hv2 or "?"),
+                    hv2 ~= nil and hv2 > YEON_VERSION and "update ready"
+                        or (body2 and "up to date" or "could not load (tap UPDATE SCRIPT)"))
+            end)
+        end
+    end)
+end)
+forceBtn = button(debugPage, "RELOAD HOSTED ANYWAY", COL.btn, function()
+    forceBtn.Text = "RELOADING..."
+    task.spawn(function()
+        local ok, msg = updateSelf(true)
+        if LP:GetAttribute("YeonRun") ~= runToken then return end
+        forceBtn.Text = updateCheckText(ok, msg)
+        log("force reload: " .. tostring(msg or (ok and "updated" or "?")))
+    end)
+end)
+debugLbl = infoLabel(debugPage, "hosted: checking", 48)
+spacer(debugPage, 2)
+spacer(debugPage, 2)
+caption(debugPage, "LOGS")
+copyLogsBtn = button(debugPage, "COPY LOGS", COL.btn, function()
+    -- Oldest first, with a header line. Paste this into chat.
+    local header = ("YeonINFINITY v%s logs | %s"):format(tostring(YEON_VERSION), os.date("%Y-%m-%d %H:%M:%S"))
+    local rev = {}
+    for i = #logLines, 1, -1 do rev[#rev + 1] = logLines[i] end
+    local text = header .. "\n" .. table.concat(rev, "\n")
+    local copied = false
+    if typeof(setclipboard) == "function" then copied = (pcall(function() setclipboard(text) end)) end
+    if copied then
+        log("logs copied to clipboard (" .. #text .. " chars) - paste them here")
+    else
+        log("COPY FAILED: setclipboard not available - open Debug, select log text, or send a screenshot")
+    end
+end)
+spacer(debugPage, 2)
+caption(debugPage, "SCRIPT SOURCE")
+sourceBtn = button(debugPage, "COPY SCRIPT SOURCE", COL.btn, function()
+    local bodyNow = fetchScript()
+    local ok = bodyNow and pcall(function() return setclipboard(bodyNow) end)
+    log(ok and "script source copied to clipboard" or "could not copy: setclipboard is not available in this executor")
+end)
+spacer(debugPage, 2)
+caption(debugPage, "ABOUT")
+aboutLbl = infoLabel(debugPage, "Update Script loads the newest hosted file in place. It stops the old loops and replaces the panel. Your settings save to a file when the executor allows it, and load back on start.", 64)
+
+task.spawn(function()
+    local body = fetchScript()
+    if LP:GetAttribute("YeonRun") ~= runToken then return end
+    if debugLbl then
+        local hv = body and hostedVersion(body) or nil
+        local state = "could not load (tap UPDATE SCRIPT)"
+        if hv ~= nil then
+            state = hv > YEON_VERSION and "update ready" or "up to date"
+        elseif body then
+            state = "update ready (no version marker)"
+        end
+        debugLbl.Text = ("loaded version %s | hosted version %s\n%s"):format(
+            tostring(YEON_VERSION), tostring(hv or "?"), state)
+    end
+end)
+
+local testBtn = button(webPage, "SEND TEST MESSAGE", COL.btn, function() end)
+local flushBtn = button(webPage, "CLEAR QUEUE", COL.btn, function() end)
+
+--------------------------------------------------------------------- webhook
+local queue = {}
+local function refreshWebStatus(msg)
+    webStatus.Text = ("queue %d%s"):format(#queue, msg and ("  |  " .. msg) or "")
+end
+
+local function post(content)
+    if CFG.WebhookURL == "" then return false, "no url" end
+    local ok, res = pcall(function()
+        return Http:RequestAsync({
+            Url = CFG.WebhookURL,
+            Method = "POST",
+            Headers = { ["Content-Type"] = "application/json" },
+            Body = Http:JSONEncode({ content = content, username = "YeonINFINITY" }),
+        })
+    end)
+    if not ok then return false, tostring(res):sub(1, 90) end
+    if res and res.Success then return true end
+    return false, ("http %s"):format(res and res.StatusCode or "?")
+end
+
+local function flush()
+    if #queue == 0 then return end
+    local ok, err = post(table.concat(queue, "\n"))
+    if ok then
+        queue = {}
+        refreshWebStatus("sent")
+        setFooter("webhook sent", true)
+    else
+        refreshWebStatus("failed: " .. (err or "?"))
+        setFooter("webhook failed: " .. (err or "?"), false)
+    end
+end
+
+testBtn.MouseButton1Click:Connect(function()
+    if dead() then return end
+    queue = { ("YeonINFINITY test at %s"):format(os.date("%H:%M:%S")) }
+    flush()
+end)
+flushBtn.MouseButton1Click:Connect(function()
+    if dead() then return end
+    queue = {}
+    refreshWebStatus()
+end)
+refreshWebStatus()
+
+------------------------------------------------------------------ world scan
+local function park(pos)
+    local char = LP.Character
+    if not char or not char.Parent or not char:FindFirstChild("HumanoidRootPart") then return nil end
+    -- Lift out of solid geometry: if the target point sits inside a solid
+    -- part, PivotTo puts the character inside that part and it falls or
+    -- gets stuck under the island (Void: Input at Y 10066, deck top at
+    -- Y ~10143). Raise the target to the top of whatever solid part
+    -- contains it before teleporting.
+    local ok = pcall(function()
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = { char }
+        local hit = WS:Raycast(Vector3.new(pos.X, pos.Y + 80, pos.Z), Vector3.new(0, -160, 0), params)
+        if hit and hit.Instance.CanCollide and hit.Position.Y > pos.Y + 0.5 then
+            pos = Vector3.new(pos.X, hit.Position.Y + 3, pos.Z)
+        end
+    end)
+    local ok2 = pcall(function() char:PivotTo(CFrame.new(pos)) end)
+    return ok2 and char or nil
+end
+
+-- One movement entry point (Atlas pattern). All travel goes through
+-- this helper; modes sit here so a walk/path mode can be added in
+-- one place later, instead of inside each feature.
+-- up = studs above pos. up == nil means use pos as-is: exact-spot
+-- landings (trampoline drop) keep their own Y and get no offset.
+local function goTo(pos, up)
+    if type(pos) ~= "Vector3" then return nil end
+    if up == nil then return park(pos) end
+    return park(pos + Vector3.new(0, up, 0))
+end
+local function here()
+    local char = LP.Character
+    if char and char.PrimaryPart then
+        local ok, p = pcall(function() return char:GetPivot().Position end)
+        if ok then return p end
+    end
+    return Vector3.zero
+end
+
+local function fire(key, ...)
+    if not remoteEvent then return false end
+    local args = table.pack(...)
+    return (pcall(function()
+        remoteEvent:FireServer(key, table.unpack(args, 1, args.n))
+    end))
+end
+
+-- nearest BasePart under a node with the given name
+local function findPad(modelName, partName)
+    local best, bestD = nil, math.huge
+    local me = here()
+    for _, d in ipairs(WS:GetDescendants()) do
+        if d.Name == modelName and (d:IsA("Model") or d:IsA("Folder")) then
+            local part = d:FindFirstChild(partName or "Root", true)
+            if part and part:IsA("BasePart") then
+                local dist = (part.Position - me).Magnitude
+                if dist < bestD then best, bestD = part, dist end
+            end
+        end
+    end
+    return best
+end
+
+-- Sell zones carry a Multiplier attribute (hub Coins x2, Twilight x5;
+-- Minigame Paradise pays Tickets, not Coins). ONE decision, used by
+-- every selling path (onboarding sell, farmCoins, challenge coin
+-- tasks): pick the highest Coins multiplier the player can reach.
+-- AreasUnlocked[area] ~= nil is the same test the game client uses.
+-- Bug fixed in v13: the area walk took the PARENT of the Islands
+-- folder ("The Overworld") as the area, so unlocked["The Overworld"]
+-- was nil and Twilight x5 never won -- the hub pad won instead.
+-- The area is the folder UNDER Islands ("...Islands.Twilight.Island").
+-- A Sell directly under The Overworld is the hub (always open).
+local SellBest = { pad = nil, mult = nil, cur = nil, area = nil, sig = nil, at = 0 }
+function Bot.sellAreaOf(s)
+    local node = s.Parent
+    local guard = 0
+    while node and node.Parent and guard < 16 do
+        guard += 1
+        if node.Parent.Name == "Islands" then return node.Name, false end
+        if node.Name == "The Overworld" then return nil, true end
+        if node.Name == "Worlds" then break end
+        node = node.Parent
+    end
+    return nil, false
+end
+function Bot.sellUnlockSig(unlocked)
+    local keys = {}
+    if type(unlocked) == "table" then
+        for k in pairs(unlocked) do table.insert(keys, tostring(k)) end
+    end
+    table.sort(keys)
+    return table.concat(keys, ",")
+end
+function Bot.bestSellPad()
+    local d = playerData()
+    local unlocked = d and d.AreasUnlocked or {}
+    local sig = Bot.sellUnlockSig(unlocked)
+    local now = os.clock()
+    if SellBest.pad and SellBest.sig == sig and now - SellBest.at < 5 then
+        return SellBest.pad, SellBest.mult, SellBest.cur, SellBest.area
+    end
+    local bestPart, bestMult, bestCur, bestArea
+    for _, s in ipairs(WS:GetDescendants()) do
+        if s.Name == "Sell" and (s:IsA("Model") or s:IsA("Folder")) then
+            local mult = tonumber(s:GetAttribute("Multiplier"))
+            local cur = s:GetAttribute("Currency") or "Coins"
+            if mult and cur == "Coins" then
+                local area, isHub = Bot.sellAreaOf(s)
+                local okArea = isHub or (area ~= nil and unlocked[area] ~= nil)
+                if okArea and (not bestMult or mult > bestMult) then
+                    local root = s:FindFirstChild("Root", true)
+                    if root and root:IsA("BasePart") then
+                        bestPart, bestMult, bestCur = root, mult, cur
+                        bestArea = isHub and "hub" or area
+                    end
+                end
+            end
+        end
+    end
+    -- No nearest-pad fallback: that could pick a locked island or a
+    -- Tickets pad. The hub pad always resolves above when it exists.
+    SellBest.pad, SellBest.mult, SellBest.cur, SellBest.area = bestPart, bestMult, bestCur, bestArea
+    SellBest.sig, SellBest.at = sig, now
+    return bestPart, bestMult, bestCur, bestArea
+end
+
+local function sellAtBest()
+    local pad, mult, cur, area = Bot.bestSellPad()
+    if pad then goTo(pad.Position, CFG.StandOffset) end
+    fire("SellBubble")
+    return mult, area
+end
+
+local function sellWhereText(mult, area)
+    -- e.g. "Twilight x5" / "hub x2" / "? x?"
+    return ("%s x%s"):format(area or "?", mult and fmtNum(mult) or "?")
+end
+
+local function findEggByName(name)
+    if type(name) ~= "string" or name == "" then return nil end
+    local want = name:lower()
+    -- tagged egg spawns first: exact name wins over substring lookalikes
+    -- (e.g. "Lunar Egg" must not match the "Lunar Egg Golden" asset)
+    local taggedBest, taggedScore = nil, -1
+    for _, d in ipairs(Coll:GetTagged("Egg")) do
+        if d:IsA("Model") or d:IsA("BasePart") or d:IsA("Folder") then
+            local dn = d.Name:lower()
+            if dn == want or dn:find(want, 1, true) then
+                local score = (dn == want) and 10 or 0
+                if d:FindFirstChild("Prompt", true) then score += 2 end
+                if d:GetAttribute("Unlocked") ~= nil then score += 1 end
+                if score > taggedScore then taggedBest, taggedScore = d, score end
+            end
+        end
+    end
+    if taggedBest then return taggedBest end
+    local best, bestScore = nil, -1
+    for _, d in ipairs(WS:GetDescendants()) do
+        if (d:IsA("Model") or d:IsA("BasePart")) and d.Name:lower():find(want, 1, true) then
+            local score = (d.Name:lower() == want) and 10 or 0
+            if d:IsA("Model") then score += 1 end
+            if d:FindFirstChild("Prompt", true) then score += 2 end
+            if d:GetAttribute("Unlocked") ~= nil then score += 1 end
+            if score > bestScore then best, bestScore = d, score end
+        end
+    end
+    return best
+end
+
+local function eggPosition(egg)
+    if not egg then return nil end
+    local ok, p = pcall(function() return egg:GetPivot().Position end)
+    return ok and p or nil
+end
+
+------------------------------------------------------------------ onboarding
+local ONB_ACTION = {
+    ["tutorial-1"] = "blow",
+    ["tutorial-2"] = "sell",
+    ["tutorial-3"] = "hatch",
+    ["tutorial-4"] = "gum",
+    ["tutorial-5"] = "blow",
+    ["tutorial-6"] = "hatch",
+    ["tutorial-7"] = "climb",
+}
+
+-- bubbles the tutorial asks for before a climb (TutorialUtil.Climbs)
+-- TutorialUtil.Climbs: bubbles needed for the climb TO that island
+-- (Floating Island is the first launch, needs 550; see IsReadyToLaunch).
+local ONB_CLIMB = {
+    ["Floating Island"] = 550,
+    ["Outer Space"] = 550,
+    ["Twilight"] = 1750,
+    ["The Void"] = 12500,
+    ["Zen"] = 25000,
+}
+
+local function tutorialState(d)
+    local done = d.QuestsCompleted or {}
+    local live = {}
+    for _, q in ipairs(d.Quests or {}) do
+        if type(q) == "table" and q.Id then live[q.Id] = q end
+    end
+    for i = 1, 30 do
+        local id = "tutorial-" .. i
+        if done[id] == nil then
+            if live[id] then
+                return i, id, live[id]
+            end
+            return nil, nil, nil
+        end
+    end
+    return nil, nil, nil
+end
+
+local function requirement(task)
+    if type(task) ~= "table" then return nil end
+    if QuestUtil and type(QuestUtil.GetRequirement) == "function" then
+        local ok, n = pcall(function() return QuestUtil:GetRequirement(task) end)
+        if ok and type(n) == "number" then return n end
+    end
+    return task.Amount
+end
+
+-- One-line task text for logs and labels. Mirrors the fields the game
+-- UI uses (QuestUtil FormatTask): Type, Egg, Name, Rarity, Shiny, Mythic.
+-- e.g. "Hatch 10 Hollygala Egg" or "Hatch 1 Epic Pet".
+local function taskDetail(task)
+    if type(task) ~= "table" then return "?" end
+    local t = task.Type or "?"
+    local amt = tonumber(task.Amount)
+    local amtStr = amt and (" " .. fmtNum(amt)) or ""
+    if t == "Hatch" then
+        if task.Egg then return ("Hatch%s %s"):format(amtStr, task.Egg) end
+        local bits = {}
+        if task.Mythic then bits[#bits + 1] = "Mythic" end
+        if task.Shiny then bits[#bits + 1] = "Shiny" end
+        if task.Rarity then bits[#bits + 1] = tostring(task.Rarity) end
+        bits[#bits + 1] = task.Name and tostring(task.Name) or "Pet"
+        return ("Hatch%s %s"):format(amtStr, table.concat(bits, " "))
+    elseif t == "Bubbles" then
+        return "Bubbles" .. amtStr
+    elseif t == "Sell" then
+        local area = task.Area and (" on " .. tostring(task.Area)) or ""
+        return "Sell" .. amtStr .. area
+    elseif t == "Collect" then
+        local nm = "?"
+        if type(task.Item) == "table" then
+            nm = tostring(task.Item.Name or task.Item.Currency or task.Item.Type or "?")
+        end
+        return "Collect " .. nm .. amtStr
+    elseif t == "Purchase" then
+        local nm = type(task.Purchased) == "table" and (task.Purchased.Name or "?") or "?"
+        return "Buy " .. tostring(nm)
+    end
+    return t .. amtStr
+end
+
+local function itemCost(path, name)
+    if type(name) ~= "string" or name == "" then return nil, nil end
+    local ok, defs = pcall(function() return require(path) end)
+    if not ok or type(defs) ~= "table" then return nil, nil end
+    local def = defs[name]
+    if type(def) ~= "table" then return nil, nil end
+    local c = def.Cost
+    if type(c) == "table" and c.Type == "Currency" then
+        return tonumber(c.Amount), (c.Currency or "Coins")
+    end
+    if type(c) == "number" then
+        return c, "Coins"
+    end
+    return nil, nil
+end
+
+local function balanceOf(cur)
+    local d = playerData()
+    if not d then return nil end
+    local v = d[cur or "Coins"]
+    if type(v) == "table" then v = v.Amount end
+    return tonumber(v)
+end
+
+local function bubbleCap()
+    local d = playerData()
+    local name = d and type(d.Bubble) == "table" and d.Bubble.Gum or nil
+    if type(name) ~= "string" then return nil end
+    local ok, defs = pcall(function() return require(RS.Shared.Data.Gum) end)
+    if not ok or type(defs) ~= "table" or type(defs[name]) ~= "table" then return nil end
+    return tonumber(defs[name].Storage)
+end
+
+-- Too poor for the next item: blow bubbles, sell them, repeat until affordable.
+local function farmCoins(need, have, what)
+    local d = playerData()
+    if not d then return false end
+    local bubbles = tonumber(d.Bubble and d.Bubble.Amount) or 0
+    local cap = bubbleCap() or 100
+    local full = bubbles >= math.max(1, cap * 0.85)
+    if full and bubbles > 0 then
+        local mult, sarea = sellAtBest()
+        Pick.sold += 1
+        Onb.detail = ("selling at %s to buy %s | %s / %s"):format(
+            sellWhereText(mult, sarea), what or "item", fmtNum(have), fmtNum(need))
+    else
+        fire("BlowBubble")
+        Onb.blows += 1
+        Onb.detail = ("farming coins for %s | %s / %s (blow %d)"):format(
+            what or "item", fmtNum(have), fmtNum(need), Onb.blows)
+    end
+    return true
+end
+
+local function cheapestGum()
+    local ok, mod = pcall(function() return require(RS.Shared.Data.Gum) end)
+    if not ok or type(mod) ~= "table" then return nil end
+    local bestName, bestCost
+    for name, def in pairs(mod) do
+        if type(name) == "string" and type(def) == "table" then
+            local cost = def.Cost
+            local amount
+            if type(cost) == "table" then amount = tonumber(cost.Amount) end
+            amount = amount or tonumber(def.Price)
+            if amount and (not bestCost or amount < bestCost) then
+                bestName, bestCost = name, amount
+            end
+        end
+    end
+    return bestName, bestCost
+end
+
+areaInput = function(area)
+    if type(area) ~= "string" then return nil end
+    local worlds = WS:FindFirstChild("Worlds")
+    local ow = worlds and worlds:FindFirstChild("The Overworld")
+    local islands = ow and ow:FindFirstChild("Islands")
+    local node = islands and islands:FindFirstChild(area)
+    local island = node and node:FindFirstChild("Island")
+    if not island then return nil end
+    local direct = island:FindFirstChild("Input")
+    if direct and direct:IsA("BasePart") then return direct end
+    for _, d in ipairs(island:GetDescendants()) do
+        if d:IsA("BasePart") and d.Name == "Input" then return d end
+    end
+    return nil
+end
+
+local function climbNeed(area)
+    if TutorialUtil and type(TutorialUtil.Climbs) == "table" then
+        local c = TutorialUtil.Climbs[area]
+        if type(c) == "table" then return tonumber(c.Bubbles) end
+    end
+    return nil
+end
+
+local function eggIslandName(eggName)
+    local ok, defs = pcall(function() return require(RS.Shared.Data.Eggs) end)
+    if ok and type(defs) == "table" then
+        local def = defs[eggName]
+        if type(def) == "table" then
+            if type(def.Island) == "string" and def.Island ~= "" then return def.Island end
+            if type(def.Area) == "string" and def.Area ~= "" then return def.Area end
+            if type(def.World) == "string" and def.World ~= "" and def.World ~= "The Overworld" then return def.World end
+        end
+    end
+    -- tagged spawn points carry the island on an attribute or an ancestor
+    for _, d in ipairs(Coll:GetTagged("Egg")) do
+        if d.Name:lower() == eggName:lower() then
+            local isl = d:GetAttribute("Island") or d:GetAttribute("Area")
+            if type(isl) == "string" and isl ~= "" then return isl end
+            local node = d
+            while node and node ~= WS do
+                if node.Name == "The Overworld" then break end
+                if node:IsA("Model") or node:IsA("Folder") then
+                    for _, sib in ipairs(node:GetChildren()) do
+                        if sib.Name == "EggPlatformSpawn" or sib.Name == "Ei" then return node.Name end
+                    end
+                end
+                node = node.Parent
+            end
+        end
+    end
+    return nil
+end
+
+-- Island Input/Output pads are teleport pads, not floors: CanCollide is
+-- false, and they can sit below or beside the real island ground. Landing
+-- on the pad puts the character in mid-air and the fall starts (Outer
+-- Space: the Input pad sits at the island edge, its ground is ~30 studs
+-- away). Worse, the nearest solid ground to that pad can be a machine top
+-- (the Rebirth Machine), which also fails the area check for a flavor buy.
+-- So travel resolves to a real stand point instead: the island Shop Root
+-- for flavors (the pad the shop UI opens at), the EggPlatformSpawn floor
+-- for eggs, and only then the nearest solid ground by raycast. All of
+-- these are cached per island. The raw marker position is the last
+-- fallback and must never be parked on directly for a buy or hatch.
+local TravelGround = {}
+local function solidGroundNear(island, anchor, cacheKey)
+    if cacheKey and TravelGround[cacheKey] then return TravelGround[cacheKey] end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Include
+    params.FilterDescendantsInstances = { island }
+    -- Scan a grid around the anchor and collect every solid top. The
+    -- Void Input (Y 10066) sits ~77 studs BELOW its walkable deck
+    -- (top ~10143), and climb stages float above the deck, so "nearest
+    -- column" can land on a stage or under the island. Pick the most
+    -- common height band (the deck), then the nearest point in it.
+    local tops = {}
+    for dx = -120, 120, 10 do
+        for dz = -120, 120, 10 do
+            local d2 = dx * dx + dz * dz
+            if d2 <= 14400 then
+                local hit = WS:Raycast(Vector3.new(anchor.X + dx, anchor.Y + 400, anchor.Z + dz), Vector3.new(0, -800, 0), params)
+                if hit and hit.Instance.CanCollide and hit.Normal.Y > 0.6 then
+                    table.insert(tops, { pos = hit.Position, d2 = d2 })
+                end
+            end
+        end
+    end
+    if #tops == 0 then return nil end
+    local bands = {}
+    for _, t in ipairs(tops) do
+        local k = math.floor(t.pos.Y / 5) * 5
+        bands[k] = (bands[k] or 0) + 1
+    end
+    local deckY, deckN = nil, 0
+    for k, n in pairs(bands) do
+        if n > deckN then deckY, deckN = k, n end
+    end
+    local best, bestD = nil, math.huge
+    for _, t in ipairs(tops) do
+        if math.abs(t.pos.Y - deckY) < 5 and t.d2 < bestD then
+            best, bestD = t.pos, t.d2
+        end
+    end
+    if best and cacheKey then TravelGround[cacheKey] = best end
+    return best
+end
+
+local function islandTravelPos(node, islandName, kind)
+    local island = node:FindFirstChild("Island", true) or node
+    local cacheKey = islandName .. ":" .. tostring(kind)
+    if TravelGround[cacheKey] then return TravelGround[cacheKey] end
+    local function remember(p)
+        if p then TravelGround[cacheKey] = p end
+        return p
+    end
+    -- Flavors are bought at the shop: stand on the Shop Root. Its floor is
+    -- solid decoration ground on every island that has a shop.
+    if kind == "flavor" then
+        local shop = island:FindFirstChild("Shop", true)
+        local root = shop and shop:FindFirstChild("Root", true)
+        if root and root:IsA("BasePart") then return remember(root.Position) end
+    end
+    -- Eggs hatch at their platform spawn: stand on its floor part.
+    if kind == "egg" then
+        local spawn = island:FindFirstChild("EggPlatformSpawn", true)
+        if spawn then
+            local floor = spawn:FindFirstChild("Part", true)
+            if floor and floor:IsA("BasePart") then return remember(floor.Position) end
+            local ok, p = pcall(function() return spawn:GetPivot().Position end)
+            if ok and type(p) == "Vector3" then return remember(solidGroundNear(island, p, cacheKey..":ground") or p) end
+        end
+    end
+    local anchor
+    for _, n in ipairs({ "EggPlatformSpawn", "EggPlatform", "PlatformSpawn", "Spawn", "Input" }) do
+        local hit = island:FindFirstChild(n, true)
+        if hit and hit:IsA("BasePart") then
+            anchor = hit.Position
+            break
+        elseif hit and hit:IsA("Model") then
+            local ok, p = pcall(function() return hit:GetPivot().Position end)
+            if ok and type(p) == "Vector3" then
+                anchor = p
+                break
+            end
+        end
+    end
+    if anchor then return remember(solidGroundNear(island, anchor, cacheKey..":ground") or anchor) end
+    local ok, p = pcall(function() return island:GetPivot().Position end)
+    if ok and type(p) == "Vector3" then return remember(solidGroundNear(island, p, cacheKey..":ground") or p) end
+    return nil
+end
+
+-- Where to stand so the client spawns the egg: its own stand if we have one,
+-- else the island's EggPlatformSpawn, else the island Input pad. Parking on
+-- the hub Shop pad never loads a higher-island egg.
+local function eggTravelPos(eggName)
+    local islandName = eggIslandName(eggName)
+    if not islandName then return nil, nil end
+    local worlds = WS:FindFirstChild("Worlds")
+    local ow = worlds and worlds:FindFirstChild("The Overworld")
+    local islands = ow and ow:FindFirstChild("Islands")
+    local node = islands and islands:FindFirstChild(islandName)
+    if not node then return nil, islandName end
+    local pos = islandTravelPos(node, islandName, "egg")
+    if pos then return pos, islandName end
+    return nil, islandName
+end
+
+-- Flavors belong to an island (Gold = Outer Space) and the server checks
+-- the area, so travelling there comes first. The hub shop pad never counts.
+local function flavorTravelPos(flavorName)
+    local ok, defs = pcall(function() return require(RS.Shared.Data.Flavors) end)
+    if not ok or type(defs) ~= "table" then return nil, nil end
+    local def = defs[flavorName]
+    if type(def) ~= "table" then return nil, nil end
+    local areaName = (type(def.Area) == "string" and def.Area ~= "") and def.Area or nil
+    if not areaName then return nil, nil end
+    local worlds = WS:FindFirstChild("Worlds")
+    local ow = worlds and worlds:FindFirstChild("The Overworld")
+    local islands = ow and ow:FindFirstChild("Islands")
+    local node = islands and islands:FindFirstChild(areaName)
+    if not node then return nil, areaName end
+    local pos = islandTravelPos(node, areaName, "flavor")
+    if pos then return pos, areaName end
+    return nil, areaName
+end
+
+-- Onboarding hatch: coins first (Lunar costs 100k), then travel to the egg's
+-- own island so the client chunker spawns the egg model, then hatch by name.
+local function onbHatch(eggName)
+    if not eggName then return false end
+    local amount, cur = itemCost(RS.Shared.Data.Eggs, eggName)
+    local have = balanceOf(cur or "Coins")
+    if amount and have and have < amount then
+        return farmCoins(amount, have, "egg " .. eggName)
+    end
+    local now = os.clock()
+    if Onb.buyAt > now then return false end
+    local egg = findEggByName(eggName)
+    if egg then
+        local pos = eggPosition(egg)
+        if pos then
+            if not goTo(pos, CFG.HatchStand) then return false end
+            task.wait(0.2)
+            if not Onb.unlocked and egg:GetAttribute("Unlocked") == false and Onb.hatches >= 4 then
+                fire("UnlockHatchingZone")
+                Onb.unlocked = true
+                log("unlock hatching zone sent")
+            end
+        end
+    else
+        Onb.buyAt = now + 1.5
+        local dest, islandName = eggTravelPos(eggName)
+        if dest then
+            goTo(dest, CFG.HatchStand)
+            Onb.detail = ("travelling to %s egg on %s"):format(eggName, islandName or "?")
+            return true
+        end
+        Onb.detail = ("egg missing, firing by name: %s"):format(eggName)
+    end
+    Onb.buyAt = now + 1.5
+    fire("HatchEgg", eggName, 1)
+    Onb.hatches += 1
+    Onb.detail = ("hatching %s (%d)"):format(eggName, Onb.hatches)
+    return true
+end
+
+-- Shop stands work like the game's Activation check: the client opens
+-- the GumShop only when the character root is near the Shop Root in XZ
+-- (within Root.Size.Y/2 studs) and within 10 studs in Y of it. Parking
+-- 3 studs above the Root centre passes that check. The server then
+-- accepts GumShopPurchase only from that area, so travel+park must
+-- finish before we fire. shopStand returns the Root part for an area
+-- name ("The Overworld" = hub shop, else the island's own Shop).
+local function shopStand(areaName)
+    local worlds = WS:FindFirstChild("Worlds")
+    local ow = worlds and worlds:FindFirstChild("The Overworld")
+    if not ow then return nil end
+    local shop
+    if areaName == "The Overworld" or areaName == nil then
+        shop = ow:FindFirstChild("Shop")
+    else
+        local islands = ow:FindFirstChild("Islands")
+        local node = islands and islands:FindFirstChild(areaName)
+        local island = node and node:FindFirstChild("Island", true)
+        shop = island and island:FindFirstChild("Shop", true)
+    end
+    local root = shop and shop:FindFirstChild("Root", true)
+    if root and root:IsA("BasePart") then return root end
+    return nil
+end
+
+-- Park on a shop stand and wait for the game client to register the
+-- area (its Activation loop runs every 0.2s). Returns true when parked.
+local function parkAtShop(root)
+    if not root then return false end
+    if not goTo(root.Position, CFG.StandOffset) then return false end
+    task.wait(0.6)
+    return true
+end
+
+local function onbGum(want)
+    local name, cost = nil, nil
+    if type(want) == "string" and want ~= "" then
+        name = want
+    else
+        name, cost = cheapestGum()
+    end
+    if not name then
+        Onb.detail = "gum list unreadable"
+        return false
+    end
+    local amount, cur = itemCost(RS.Shared.Data.Gum, name)
+    cost = amount or cost or 0
+    local have = balanceOf(cur or "Coins")
+    if amount and have and have < amount then
+        return farmCoins(amount, have, "gum " .. name)
+    end
+    local now = os.clock()
+    if Onb.buyAt > now then return false end
+    Onb.buyAt = now + 1.5
+    local okGumDefs, gumDefs = pcall(function() return require(RS.Shared.Data.Gum) end)
+    local gumArea = okGumDefs and type(gumDefs) == "table" and type(gumDefs[name]) == "table" and gumDefs[name].Area or nil
+    parkAtShop(shopStand(gumArea) or findPad("Shop", "Root"))
+    fire("GumShopPurchase", name)
+    Onb.gums += 1
+    Onb.detail = ("gum %s (%d)"):format(name, cost or 0)
+    return true
+end
+
+local function onbClimb(area)
+    if type(area) ~= "string" or area == "" then
+        Onb.detail = "step has no island name"
+        return false
+    end
+    local d = playerData()
+    local need = climbNeed(area) or ONB_CLIMB[area]
+    local have = d and d.Bubble and tonumber(d.Bubble.Amount) or 0
+    -- Hold the full climb amount before parking in the unlock box.
+    -- v19 parked centre with too few bubbles (cap 400 blown) and the
+    -- server could not unlock. No cap now: blow until held. If the
+    -- bubble is at gum storage cap and still short, sell is wrong
+    -- (selling drops the amount) -- log it once and keep trying.
+    if need and have < need then
+        local gumName = d and d.Bubble and d.Bubble.Gum
+        fire("BlowBubble")
+        Onb.blows += 1
+        Onb.climbBlows += 1
+        Onb.detail = ("keep bubbles for %s: %s / %s (gum %s)"):format(area, fmtNum(have), fmtNum(need), tostring(gumName))
+        if Onb.climbBlows % 200 == 0 then
+            log(("climb to %s: holding %s / %s bubbles - keep blowing"):format(area, fmtNum(have), fmtNum(need)))
+        end
+        return true
+    end
+    -- A climb is a bounce, not a teleport to the target island. The game
+    -- client (Client.Effects.Physics, hookTrampoline) triggers a bounce
+    -- when the local player's character touches the trampoline "Bounce"
+    -- part: it then sets the root's AssemblyLinearVelocity straight up
+    -- to 75 + JumpPower * max(1, Power), Power from the Trampoline model
+    -- (1.5 on islands and stages, 2 on the hub). There is no remote.
+    -- Older code parked the character on the From island's Input pad
+    -- while it was still below the target island. The character there
+    -- is far below the target, so the portal branch fired every tick,
+    -- forever, and the bounce never ran. The user saw the character
+    -- spam-teleport to a spot offset from the trampoline pad: the From
+    -- island's travel ground is picked near its Input/egg anchor, and
+    -- that anchor lines up with the Return portal, the trampoline and
+    -- the pad, hence the straight line.
+    --
+    -- New order, checked top to bottom each tick:
+    --   1. If the target island Input is the island we are already on
+    --      or just below its height band, we are at the top: park on
+    --      its Input to finish (park lifts out of solid geometry, so
+    --      The Void's low Input pad cannot bury the character).
+    --   2. Else take the next stage trampoline above us toward the
+    --      target Input and bounce on it (see below). Only when the
+    --      character is still at the hub / below every stage band do
+    --      we ride the From island's portal Input pad instead -- and
+    --      only ONCE per 4 seconds, guarded by Onb.portalAt, so the
+    --      character cannot spam-teleport to the pad.
+    --   3. The hub trampoline is the entry hop for Floating Island.
+    --      With a full bubble the client itself flies the character
+    --      to the Floating Island Input (launchToFirstIsland), so one
+    --      hub bounce can complete that step.
+    -- Bounce method per hop (same as v11 for the first hop, now also
+    -- for every stage hop): park ABOVE the Bounce part, zero the fall
+    -- speed, then let gravity carry the character down through the
+    -- Bounce volume so the client's Touched handler fires exactly as
+    -- for a real falling player. Park without zeroing first would
+    -- keep the old fall speed and could blow straight past, or the
+    -- 0.5s client debounce could eat the touch. We watch for a rise
+    -- for up to 1.2s. No rise = no touch registered (teleport-in miss):
+    -- fall back at THIS hop to the client's own launch velocity
+    -- formula, applied directly at the Bounce. Each hop has its own
+    -- try/fallback, so one bad hop cannot stall the whole climb.
+    -- Areas chain in TutorialUtil.Climbs: hub -> Floating -> Outer
+    -- Space -> Twilight -> The Void -> Zen, each "From" the previous.
+    local fromArea = nil
+    if TutorialUtil and type(TutorialUtil.Climbs) == "table" and type(TutorialUtil.Climbs[area]) == "table" then
+        fromArea = TutorialUtil.Climbs[area].From
+    end
+    if not fromArea then
+        local chain = { ["Outer Space"] = "Floating Island", ["Twilight"] = "Outer Space", ["The Void"] = "Twilight", ["Zen"] = "The Void" }
+        fromArea = chain[area]
+    end
+    local worlds = WS:FindFirstChild("Worlds")
+    local ow = worlds and worlds:FindFirstChild("The Overworld")
+    local islands = ow and ow:FindFirstChild("Islands")
+    local function islandNode(name)
+        return islands and islands:FindFirstChild(name)
+    end
+    local function islandOf(node)
+        return node and node:FindFirstChild("Island", true)
+    end
+    local function trampOf(node)
+        local island = islandOf(node)
+        return island and island:FindFirstChild("Trampoline", true)
+    end
+    local function bounceOf(tramp)
+        local bounce = tramp and tramp:FindFirstChild("Bounce", true)
+        if bounce and bounce:IsA("BasePart") then return bounce end
+        local root = tramp and tramp:FindFirstChild("Root", true)
+        if root and root:IsA("BasePart") then return root end
+        return nil
+    end
+    local function inputPart(node)
+        local island = islandOf(node)
+        local inp = island and island:FindFirstChild("Input")
+        if inp and inp:IsA("BasePart") then return inp end
+        if island then
+            for _, x in ipairs(island:GetDescendants()) do
+                if x:IsA("BasePart") and x.Name == "Input" then return x end
+            end
+        end
+        return nil
+    end
+    local function rootPart()
+        local char = LP.Character
+        if char then return char:FindFirstChild("HumanoidRootPart") end
+        return nil
+    end
+    local me = here()
+    -- Trigger one bounce exactly like the client expects: fall through
+    -- the Bounce volume from above. Returns true when the character
+    -- rose (upward velocity or height gained), false when nothing
+    -- happened within the wait window.
+    local function tryBounce(tramp, label)
+        local bounce = bounceOf(tramp)
+        if not bounce then return false end
+        local root = rootPart()
+        if not root then return false end
+        local power = tonumber(tramp:GetAttribute("Power")) or 1.5
+        local dropY = bounce.Position.Y + bounce.Size.Y / 2 + 12
+        -- Straight drop: same X/Z as the Bounce centre, clearly above
+        -- its top face, so the fall passes through the whole volume.
+        -- No horizontal offset, no raycast lift tricks from park() can
+        -- move us beside the pad: park() only lifts Y when a solid top
+        -- is above the target, and above a trampoline the first solid
+        -- below is the stage/island deck under it, not above dropY.
+        goTo(Vector3.new(bounce.Position.X, dropY, bounce.Position.Z))
+        pcall(function() root.AssemblyLinearVelocity = Vector3.zero end)
+        -- Rise is measured from the DROP point, not from where we were
+        -- before the park. The park itself puts us above the old
+        -- position, so comparing with the pre-park height would fake
+        -- a rise before the Bounce is even touched. A real bounce
+        -- launches us back up past the drop point.
+        local baseY = dropY
+        do
+            local r0 = rootPart()
+            if r0 then baseY = r0.Position.Y end
+        end
+        local t0 = os.clock()
+        local rose = false
+        while os.clock() - t0 < 1.2 do
+            task.wait(0.05)
+            local r = rootPart()
+            if not r then break end
+            if r.AssemblyLinearVelocity.Y > 10 then rose = true; break end
+            if r.Position.Y > baseY + 8 then rose = true; break end
+        end
+        Onb.climbs += 1
+        if rose then
+            Onb.detail = ("bounced to %s (%s, power %s)"):format(area, label, tostring(power))
+        else
+            Onb.detail = ("bounce no rise to %s (%s)"):format(area, label)
+        end
+        return rose
+    end
+    -- Per-hop fallback when Touched never fires (teleport-in registered
+    -- no touch, or the client debounce ate it): apply the client's own
+    -- launch velocity directly. Same formula hookTrampoline uses.
+    local function directLaunch(tramp)
+        local root = rootPart()
+        local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+        if not root then return false end
+        local jumpPower = (hum and tonumber(hum.JumpPower)) or 50
+        local power = math.max(1, tonumber(tramp and tramp:GetAttribute("Power")) or 1.5)
+        local vel = 75 + jumpPower * power
+        pcall(function() root.AssemblyLinearVelocity = Vector3.new(0, vel, 0) end)
+        return true
+    end
+    local function bounceOn(tramp, label)
+        if tryBounce(tramp, label) then return true end
+        -- No rise seen. Give the bounce a short grace window first:
+        -- the Touched launch can land just after our first check if
+        -- the drop took longer than expected (frame hitch, slow fall).
+        -- Re-check height/speed before the fallback, so we never cut a
+        -- good bounce short with our own launch.
+        local root2 = rootPart()
+        if root2 then
+            local y0 = root2.Position.Y
+            local t1 = os.clock()
+            while os.clock() - t1 < 0.6 do
+                task.wait(0.05)
+                local r = rootPart()
+                if not r then break end
+                if r.AssemblyLinearVelocity.Y > 10 or r.Position.Y > y0 + 8 then
+                    Onb.detail = ("bounced to %s (%s)"):format(area, label)
+                    return true
+                end
+            end
+        end
+        local ok = directLaunch(tramp)
+        if ok then
+            Onb.detail = ("bounce fallback launch to %s (%s)"):format(area, label)
+        end
+        return ok
+    end
+    -- Stage trampolines: every CollectionService "Trampoline"-tagged
+    -- model under Workspace.Stages has a Bounce part and Power 1.5.
+    -- The stages form overlapping bands from the hub up past every
+    -- island Input, so from any height there is a stage trampoline
+    -- above us, and hopping up them one bounce at a time climbs to
+    -- the next island exactly like a player does. Skip the island
+    -- trampolines themselves: they are not under Stages. Pick the
+    -- bounce with the smallest centre height that is still above the
+    -- character's root (strictly higher centre, and not already
+    -- passed). Among near-ties prefer the closest X/Z so we do not
+    -- zig-zag across the map between two stages at similar heights.
+    local function nextHop()
+        local stages = WS:FindFirstChild("Stages")
+        if not stages then return nil end
+        local best, bestBounce, bestTramp = nil, nil, nil
+        for _, d in ipairs(stages:GetDescendants()) do
+            if d:IsA("Model") and d.Name == "Trampoline" then
+                local b = bounceOf(d)
+                if b and b.Position.Y > me.Y + 2 then
+                    local dy = b.Position.Y - me.Y
+                    local dz2 = (b.Position.X - me.X) ^ 2 + (b.Position.Z - me.Z) ^ 2
+                    local score = dy + math.sqrt(dz2) * 0.25
+                    if not best or score < best then
+                        best, bestBounce, bestTramp = score, b, d
+                    end
+                end
+            end
+        end
+        return bestTramp, bestBounce
+    end
+    local targetNode = islandNode(area)
+    local targetInput = inputPart(targetNode)
+    -- At the top: already on/just below the target Input height band.
+    -- Land on the Input pad to finish the step. Guarded by height so
+    -- this never runs while we are still far below (that was the
+    -- spam-teleport loop in v11).
+    if targetInput and me.Y >= targetInput.Position.Y - 40 then
+        -- Registration is not the Input pad. The server unlocks an
+        -- area when the character is inside its UnlockHitbox volume
+        -- (Zen: 512x30x512 at 16,15954,-35) with the climb bubble
+        -- amount. The Input pad is at the island edge (3,15938,88),
+        -- below the deck and outside the centre. Parking there
+        -- loops "arrived" forever with no unlock (Step 21, Zen).
+        -- Land on the real deck centre instead: GemGenie pivot
+        -- (5,15974,-1) for Zen, island pivot otherwise, lifted by
+        -- park(). Then verify in data: if AreasUnlocked[area] is
+        -- still nil after parking, keep bouncing toward centre --
+        -- never claim arrival from height alone.
+        -- Resolve each candidate separately. v19 chained
+        -- islandOf(node) and ...FindFirstChild: when the first call
+        -- returned nil the whole chain short-circuited, centre stayed
+        -- nil, and dest silently fell back to the edge Input pad
+        -- (live log: dest=3.1,15938,88). Log proves it. Now: try
+        -- GemGenie, then UnlockHitbox centre, then island pivot --
+        -- any one that yields a Vector3 wins.
+        local centre = nil
+        local isl2 = islandOf(targetNode)
+        if isl2 then
+            local genie = isl2:FindFirstChild("GemGenie", true)
+            if genie then
+                local ok, p = pcall(function() return genie:GetPivot().Position end)
+                if ok and type(p) == "Vector3" then centre = p end
+            end
+            if not centre then
+                local uh = isl2:FindFirstChild("UnlockHitbox", true)
+                if uh and uh:IsA("BasePart") then centre = uh.Position end
+            end
+            if not centre then
+                local ok, p = pcall(function() return isl2:GetPivot().Position end)
+                if ok and type(p) == "Vector3" then centre = p end
+            end
+        end
+        local dest = centre or targetInput.Position
+        goTo(dest, 6)
+        task.wait(0.4)
+        local dd = playerData()
+        local unlocked = dd and dd.AreasUnlocked and dd.AreasUnlocked[area] ~= nil
+        Onb.climbs += 1
+        if unlocked then
+            Onb.detail = ("arrived at %s centre - unlocked (%d)"):format(area, Onb.climbs)
+            Onb.hop, Onb.hopTry, Onb.hopTried = nil, 0, 0
+            return true
+        end
+        local rp = rootPart()
+        Onb.detail = ("at %s centre, unlock not registered Y=%s need=%s (%d)"):format(
+            area, rp and math.floor(rp.Position.Y) or "?", fmtNum(need or 0), Onb.climbs)
+        if Onb.climbs <= 3 or Onb.climbs % 10 == 0 then
+            log(("climb to %s: parked centre Y=%s dest=%s, AreasUnlocked still nil (need %s bubbles)"):format(
+                area, rp and math.floor(rp.Position.Y) or "?", tostring(dest), fmtNum(need or 0)))
+        end
+        -- stay on this step: next tick re-bounces / re-parks centre.
+        -- Do not fall through to portal code (Zen has no trampoline).
+        return true
+    end
+    -- Hop up the stages toward the target. Only when a stage bounce
+    -- sits above us. The first hop after a portal/arrival is the From
+    -- island trampoline itself when we are standing on that island:
+    -- it is the lowest bounce of the climb and under Stages? No -- it
+    -- lives on the island, so check it first when close in height.
+    local fromNode = fromArea and islandNode(fromArea) or nil
+    if fromNode and not Onb.firstBounce then
+        local tramp = trampOf(fromNode)
+        local fb = tramp and bounceOf(tramp)
+        if fb and math.abs(fb.Position.Y - me.Y) < 120 and (fb.Position - me).Magnitude < 400 then
+            bounceOn(tramp, "from " .. fromArea)
+            Onb.firstBounce = true
+            return true
+        end
+    end
+    local hopTramp, hopBounce = nextHop()
+    if hopTramp and hopBounce then
+        -- Remember the hop we are working on so the log shows progress
+        -- and a no-rise hop is retried at the same bounce once, then
+        -- the fallback launch takes over (see bounceOn).
+        Onb.hop = hopBounce.Position
+        bounceOn(hopTramp, ("stage Y %.0f"):format(hopBounce.Position.Y))
+        return true
+    end
+    -- No stage above us and not near the From trampoline: we are below
+    -- the climb start (hub, or under the From island). Ride the From
+    -- portal ONCE per step, then let the hops above take over. The old
+    -- guard was time-based (once per 4s) -- after parking, the next
+    -- tick still found no hop above and parked again, forever. That
+    -- was the "spam teleport to Shrine" report for Zen: its travel
+    -- spot is the EggPlatformSpawn deck by the BubbleShrine.
+    -- Zen has no island trampoline, so for it there is nothing to
+    -- bounce on after the park either: skip the portal entirely and
+    -- rely on stage hops from current height.
+    local nowClock = os.clock()
+    local fromTramp = fromNode and trampOf(fromNode) or nil
+    local portalAllowed = fromNode and fromTramp ~= nil and not Onb.portalDone[fromArea]
+    if portalAllowed then
+        Onb.portalDone[fromArea] = true
+        local dest = islandTravelPos(fromNode, fromArea, "travel")
+        if dest then
+            goTo(dest, 6)
+            Onb.climbs += 1
+            Onb.detail = ("portal to %s, then climb to %s (%d)"):format(fromArea, area, Onb.climbs)
+            return true
+        end
+    end
+    -- No portal (used up, or From has no trampoline): bounce the next
+    -- stage above us. nextHop already ran above and found nothing
+    -- higher than us within reach -- except the two high stages near
+    -- Zen (Y 15970, 16578). If we are below the target Input band,
+    -- bounce the lowest stage that is still above us so we rise.
+    if targetInput and me.Y < targetInput.Position.Y - 40 then
+        local st, sb = nextHop()
+        if st and sb then
+            bounceOn(st, ("stage Y %.0f"):format(sb.Position.Y))
+            return true
+        end
+    end
+    if area == "Zen" then
+        -- Zen cap: no island trampoline, top stage is at Y 16578, and
+        -- the Input we must reach sits at 15938. If every bounce is
+        -- spent and we are still short, say so once per 30s instead
+        -- of parking at the Shrine travel spot on a loop.
+        if nowClock - (Onb.zenAt or 0) >= 30 then
+            Onb.zenAt = nowClock
+            Onb.zenStall += 1
+            log(("Zen climb stalled (att %d): Y %.0f / Input %.0f - stage hops only, no portal loop"):format(
+                Onb.zenStall, me.Y, targetInput and targetInput.Position.Y or -1))
+        end
+        Onb.detail = ("climb to Zen: stage hops only (Y %.0f)"):format(me.Y)
+        return true
+    end
+    -- every climb yields here before the hub/last-resort tail below
+    Onb.detail = ("climbing to %s from %s (%d)"):format(area, fromArea or "hub", Onb.climbs)
+    -- Hub start (Floating Island): bounce on the hub trampoline
+    -- (Worlds.The Overworld.Trampoline, Power 2). With a full bubble
+    -- the client flies us to Floating Island by itself.
+    local hubTramp = ow and ow:FindFirstChild("Trampoline", true)
+    if hubTramp and targetInput and me.Y < targetInput.Position.Y - 40 then
+        bounceOn(hubTramp, "from hub")
+        return true
+    end
+    -- Last resort: stand on the target Input. park() lifts out of
+    -- solid geometry, so this no longer buries the character.
+    if targetInput then
+        goTo(targetInput.Position, 6)
+        Onb.climbs += 1
+        Onb.detail = ("climbing to %s (%d)"):format(area, Onb.climbs)
+        return true
+    end
+    Onb.detail = ("island %s not found"):format(area)
+    return false
+end
+
+local function onboardOnce()
+    if not CFG.Onboarding then
+        Onb.detail = "off"
+        return false
+    end
+    local d = playerData()
+    if not d then
+        Onb.detail = "waiting for data"
+        return false
+    end
+
+    local step, id, quest = tutorialState(d)
+    if not step then
+        if not Onb.done then
+            Onb.done = true
+            Onb.detail = "complete"
+            log("onboarding complete - engine idle")
+        end
+        onbStepLbl.Text = "onboarding complete"
+        onbProgLbl.Text = "nothing to do"
+        return false
+    end
+
+    Onb.done = false
+    if Onb.id ~= id then
+        Onb.climbBlows, Onb.stall, Onb.lastProg = 0, 0, nil
+        Onb.firstBounce, Onb.hop, Onb.hopTry, Onb.hopTried, Onb.portalArea = false, nil, 0, 0, nil
+        Onb.portalAt, Onb.zenStall, Onb.zenAt = 0, 0, 0
+        Onb.portalDone = {}
+    end
+    Onb.step, Onb.id = step, id
+
+    local task = quest and quest.Tasks and quest.Tasks[1]
+    local progress = quest and quest.Progress and quest.Progress[1] or 0
+    local goal = requirement(task)
+    Onb.progress = progress
+    local ttype = (task and task.Type) or "?"
+    local where = (task and (task.Area or task.Egg or (task.Purchased and task.Purchased.Name))) or "?"
+
+    onbStepLbl.Text = ("step %d/%s  %s %s"):format(step, id, ttype, where)
+    onbProgLbl.Text = goal
+        and ("%s / %s   %s"):format(fmtNum(progress), fmtNum(goal), Onb.detail)
+        or ("%s   %s"):format(fmtNum(progress), Onb.detail)
+
+    local now = os.clock()
+    if now - Onb.last < CFG.OnbGap then return false end
+    Onb.last = now
+
+    local kind = ONB_ACTION[id]
+    if ttype == "Bubbles" or ttype == "BlowBubbles" then
+        kind = "blow"
+    elseif ttype == "Sell" then
+        kind = "sell"
+    elseif ttype == "Hatch" then
+        kind = "hatch"
+    elseif ttype == "AreaUnlock" then
+        kind = "climb"
+    elseif ttype == "Purchase" and task.Purchased and task.Purchased.Type == "Gum" then
+        kind = "gum"
+    elseif ttype == "Purchase" and task.Purchased and task.Purchased.Type == "Flavor" then
+        kind = "flavor"
+    elseif ttype == "Playtime" then
+        kind = "wait"
+    end
+
+    if kind == "blow" then
+        if goal and progress >= goal then
+            Onb.detail = "step done, waiting"
+            return false
+        end
+        if Onb.lastProg == progress then Onb.stall += 1 else Onb.stall = 0 end
+        Onb.lastProg = progress
+        if Onb.stall >= 12 then
+            -- blowing stopped counting: make room, then keep blowing
+            sellAtBest()
+            Onb.stall = 0
+            Onb.detail = ("sold to make room (%d blows)"):format(Onb.blows)
+        else
+            fire("BlowBubble")
+            Onb.blows += 1
+            Onb.detail = ("blowing (%d)"):format(Onb.blows)
+        end
+        return true
+    elseif kind == "sell" then
+        local mult, sarea = sellAtBest()
+        Onb.detail = ("selling at %s (%s)"):format(sellWhereText(mult, sarea), fmtNum(d.Bubble and d.Bubble.Amount))
+        return true
+    elseif kind == "hatch" then
+        return onbHatch((task and task.Egg) or (id == "tutorial-3" and "Common Egg" or "Spotted Egg"))
+    elseif kind == "gum" then
+        return onbGum(task and task.Purchased and task.Purchased.Name)
+    elseif kind == "flavor" then
+        local want = task and task.Purchased and task.Purchased.Name
+        if type(want) ~= "string" or want == "" then
+            Onb.detail = "step has no flavor name"
+            return false
+        end
+        -- The game client buys a new flavor with GumShopPurchase and only
+        -- equips an owned one with UpdateFlavor (GumShop lines 607-612).
+        -- Firing UpdateFlavor for an unowned flavor buys nothing, so the
+        -- step sat at 0/1 forever. Owned/equipped comes from player data.
+        local owned = type(d.Flavors) == "table" and d.Flavors[want] ~= nil
+        if type(d.Bubble) == "table" and d.Bubble.Flavor == want then
+            Onb.detail = ("flavor %s equipped, waiting"):format(want)
+            return false
+        end
+        local amount, cur = itemCost(RS.Shared.Data.Flavors, want)
+        local have = balanceOf(cur or "Coins")
+        if amount and have and have < amount then
+            return farmCoins(amount, have, "flavor " .. want)
+        end
+        local verb = owned and "equip" or "buy"
+        local now = os.clock()
+        if Onb.buyAt > now then
+            Onb.detail = ("%s flavor %s | %s / %s"):format(verb, want,
+                fmtNum(have or 0), amount and fmtNum(amount) or "?")
+            return false
+        end
+        Onb.buyAt = now + 1.5
+        -- travel to the flavor's own island shop first (Gold = Outer Space);
+        -- the stand must register before the purchase remote is accepted.
+        local dest, areaName = flavorTravelPos(want)
+        if dest then
+            Onb.detail = ("travelling to %s for flavor %s"):format(areaName or "?", want)
+        end
+        parkAtShop(shopStand(areaName) or findPad("Shop", "Root"))
+        if owned then
+            fire("UpdateFlavor", want)
+            Onb.detail = ("equip flavor %s | %s / %s"):format(want,
+                fmtNum(have or 0), amount and fmtNum(amount) or "?")
+        else
+            fire("GumShopPurchase", want)
+            Onb.detail = ("buy flavor %s | %s / %s"):format(want,
+                fmtNum(have or 0), amount and fmtNum(amount) or "?")
+        end
+        return true
+    elseif kind == "climb" then
+        return onbClimb(task and task.Area)
+    elseif kind == "wait" then
+        Onb.detail = "waiting (playtime step)"
+        return false
+    end
+
+    Onb.detail = "no action for " .. tostring(ttype)
+    return false
+end
+
+resyncBtn.MouseButton1Click:Connect(function()
+    if dead() then return end
+    fire("RequestDataResync")
+    log("data resync sent")
+end)
+onbLogBtn.MouseButton1Click:Connect(function()
+    if dead() then return end
+    local d = playerData()
+    local done = d and d.QuestsCompleted or {}
+    local names = {}
+    for k in pairs(done) do table.insert(names, tostring(k)) end
+    table.sort(names)
+    log(("onb id=%s done=[%s] detail=%s"):format(tostring(Onb.id), table.concat(names, ","), Onb.detail))
+end)
+
+--------------------------------------------------------------------- rewards
+local function prizeLine()
+    if not PrizesDef or not PrizesUtil then
+        prizeLbl.Text = "prizes: data missing"
+        return 0
+    end
+    local d = playerData()
+    if not d then
+        prizeLbl.Text = "prizes: reading data"
+        return 0
+    end
+    local claimed = d.ClaimedPrizes or {}
+    -- claimed count comes from the data itself, not from sends: a send the
+    -- server drops must not show up as claimed.
+    local claimedCount, ready = 0, 0
+    for _, p in ipairs(PrizesDef.data) do
+        if claimed[p.Key] ~= nil then
+            claimedCount += 1
+        else
+            local ok, prog = pcall(function() return PrizesUtil:GetProgress(d, p.Type) end)
+            if ok and type(prog) == "number" and prog >= p.Requirement then ready += 1 end
+        end
+    end
+    prizeLbl.Text = ("claimed %d | ready %d | total %d"):format(claimedCount, ready, #PrizesDef.data)
+    return ready
+end
+
+-- Server echo tracker for prize sends. The network module routes
+-- server events by name (Remote module). If the server answers a
+-- ClaimPrize send, we see it here. No echo after 5s = server dropped
+-- it (anti-spam or a rule we miss). Wired once, below netModule load.
+-- Prize send (v21 fix): the Quests UI fires ClaimPrize with the row
+-- NUMBER (the ipairs index), not the key string. Studio proof:
+-- Quests makePrizeEntries loops `for v_u_62, v63 in v_u_5.data` and
+-- calls FireServer("ClaimPrize", v_u_62). A string key ("b-1") is
+-- dropped by the server with no error. Send the number.
+Bot.prizeEcho = { got = {}, wired = false, lastSend = 0 }
+
+-- Last hatch payload seen by the tap, for the hatch log line. Set on
+-- every HatchEgg event, before the rarity filter for the webhook.
+Bot.hatchLast = { at = 0, egg = nil, pets = {} }
+function Bot.wirePrizeEcho()
+    if Bot.prizeEcho.wired then return end
+    if not netModule or type(netModule.Event) ~= "function" then return end
+    Bot.prizeEcho.wired = true
+    pcall(function()
+        netModule.Event("ClaimPrize"):Connect(function(...)
+            local a = {...}
+            if #a > 0 then
+                for _, v in ipairs(a) do Bot.prizeEcho.got[tostring(v)] = os.clock() end
+                log("prize server echo: " .. tostring(a[1]) .. (a[2] ~= nil and (" | " .. tostring(a[2])) or ""))
+            end
+        end)
+    end)
+end
+
+local function claimPrizes()
+    prizeLine()
+    if not CFG.AutoPrizes or not PrizesDef or not PrizesUtil then return end
+    local d = playerData()
+    if not d then return end
+    local now = os.clock()
+    local sentAny, landed, failed = false, 0, 0
+    for rowIdx, p in ipairs(PrizesDef.data) do
+        -- Fresh data each prize: the send below updates ClaimedPrizes on
+        -- the server, and our next check must see that. Re-reading per
+        -- prize also stops one stale snapshot hiding every claim.
+        local fresh = playerData()
+        local claimed = (fresh and fresh.ClaimedPrizes) or d.ClaimedPrizes or {}
+        if claimed[p.Key] == nil and (Rw.sent[p.Key] or 0) <= now then
+            local ok, prog = pcall(function() return PrizesUtil:GetProgress(fresh or d, p.Type) end)
+            if ok and type(prog) == "number" and prog >= p.Requirement then
+                -- Send through the game network module when present
+                -- (same object the Quests UI uses). Fall back to the
+                -- raw RemoteEvent. Both send ("ClaimPrize", key).
+                Bot.wirePrizeEcho()
+                Bot.prizeEcho.lastSend = os.clock()
+                local sentOk = false
+                if netModule and type(netModule.FireServer) == "function" then
+                    sentOk = (pcall(function() netModule:FireServer("ClaimPrize", rowIdx) end))
+                end
+                if not sentOk then sentOk = fire("ClaimPrize", rowIdx) end
+                if sentOk then
+                    sentAny = true
+                    local tries = (Rw.tries[p.Key] or 0) + 1
+                    Rw.tries[p.Key] = tries
+                    Rw.sent[p.Key] = now + math.min(15, 3 * tries)
+                    -- Data sync can lag the send. Wait and re-check
+                    -- twice before calling it NOT landed, so a slow
+                    -- sync does not spam false failures.
+                    local landedThis = false
+                    for _ = 1, 3 do
+                        task.wait(0.35)
+                        local after = playerData()
+                        local afterClaimed = after and after.ClaimedPrizes or {}
+                        if afterClaimed[p.Key] ~= nil then landedThis = true break end
+                    end
+                    if landedThis then
+                        landed += 1
+                        Rw.tries[p.Key], Rw.sent[p.Key] = 0, 0
+                        -- Fresh data now has this key in ClaimedPrizes.
+                        -- Only now say claimed.
+                        log(("prize claimed %s | %s %s/%s"):format(p.Key, p.Type, fmtNum(prog), fmtNum(p.Requirement)))
+                    else
+                        failed += 1
+                        local echoAt = Bot.prizeEcho.got[tostring(rowIdx)] or Bot.prizeEcho.got[p.Key]
+                        local hadEcho = echoAt ~= nil and echoAt >= Bot.prizeEcho.lastSend - 1 and echoAt <= os.clock()
+                        if tries == 1 then
+                            log(("prize NOT landed %s | %s %s/%s - sent via %s, echo=%s"):format(
+                                p.Key, p.Type, fmtNum(prog), fmtNum(p.Requirement),
+                                (netModule and type(netModule.FireServer)=="function") and "network module" or "raw remote",
+                                hadEcho and "YES" or "none"))
+                        elseif tries == 3 then
+                            log(("prize still NOT landed %s after 3 tries | %s %s/%s echo=%s"):format(
+                                p.Key, p.Type, fmtNum(prog), fmtNum(p.Requirement), hadEcho and "YES" or "none"))
+                        end
+                    end
+                else
+                    failed += 1
+                    Rw.sent[p.Key] = now + 5
+                    log(("prize send FAILED %s"):format(p.Key))
+                end
+            end
+        end
+    end
+    if landed > 0 then setFooter(("prize claimed x%d"):format(landed)) end
+    if failed > 0 and landed == 0 then setFooter("prize claim sent, not landed (retrying)") end
+    prizeLine()
+end
+
+local function milestoneLine()
+    local d = playerData()
+    if not d then
+        milesLbl.Text = "milestones: reading data"
+        return
+    end
+    local done = d.QuestsCompleted or {}
+    local last, count = nil, 0
+    for id in pairs(done) do
+        if type(id) == "string" and id:find("^milestone%-") then
+            count += 1
+            if not last or id > last then last = id end
+        end
+    end
+    if CFG.AutoMiles and last and not Rw.miles[last] then
+        Rw.miles[last] = true
+        log("milestone reward received: " .. last)
+    end
+    Rw.mileCount = count
+    milesLbl.Text = ("done %d | last %s"):format(count, last or "-")
+end
+
+-- playtime gifts: nine slots, each unlocked by played time
+local function playtimeInfo()
+    local d = playerData()
+    if not d then return nil end
+    local pr = d.PlaytimeRewards
+    if type(pr) ~= "table" then return nil end
+    if not PlayDef or type(PlayDef.Gifts) ~= "table" then return nil end
+    local elapsed = nowStamp() - (tonumber(pr.Start) or 0)
+    local claimed = pr.Claimed or {}
+    local list = {}
+    for i, g in ipairs(PlayDef.Gifts) do
+        local need = tonumber(g.Time) or math.huge
+        list[#list + 1] = {
+            index = i,
+            ready = claimed[tostring(i)] == nil and elapsed >= need,
+            wait = math.max(0, need - elapsed),
+        }
+    end
+    return list, math.max(0, elapsed)
+end
+
+-- daily login gift: ready when not claimed and the day has not turned yet
+local function dailyLine()
+    local d = playerData()
+    if not d then
+        dailyLbl.Text = "daily: reading data"
+        return false
+    end
+    local dr = d.DailyRewards
+    if type(dr) ~= "table" then
+        dailyLbl.Text = "daily: no data field"
+        return false
+    end
+    local ready = not dr.Claimed
+    if ready and TimeUtil and type(TimeUtil.getAbsoluteDay) == "function" then
+        local ok, day = pcall(function() return TimeUtil.getAbsoluteDay() end)
+        if ok and type(day) == "number" then ready = day <= (dr.LastDay or day) end
+    end
+    local list, elapsed = playtimeInfo()
+    local playReady, playTotal = 0, 0
+    if list then
+        playTotal = #list
+        for _, slot in ipairs(list) do
+            if slot.ready then playReady += 1 end
+        end
+    end
+    dailyLbl.Text = ("daily: %s | stars %s\nplaytime: %d/%d ready | %s played"):format(
+        ready and "ready" or "claimed", fmtNum(dr.Stars or 0),
+        playReady, playTotal, fmtNum(elapsed or 0))
+    return ready
+end
+
+local function claimDaily()
+    local d = playerData()
+    if not d or type(d.DailyRewards) ~= "table" then return false end
+    local now = os.clock()
+    if (Rw.dailyAt or 0) > now then return false end
+    local dr = d.DailyRewards
+    if dr.Claimed then return false end
+    if TimeUtil and type(TimeUtil.getAbsoluteDay) == "function" then
+        local ok, day = pcall(function() return TimeUtil.getAbsoluteDay() end)
+        if ok and type(day) == "number" and day > (dr.LastDay or day) then return false end
+    end
+    fire("DailyRewardClaimStars")
+    Rw.dailyAt = now + 30
+    log("daily gift claim sent")
+    return true
+end
+
+local function claimPlaytime()
+    local list, elapsed = playtimeInfo()
+    if not list then return 0 end
+    local now = os.clock()
+    if (Rw.playAt or 0) > now then return 0 end
+    local ready = {}
+    for _, slot in ipairs(list) do
+        if slot.ready then ready[#ready + 1] = slot.index end
+    end
+    if #ready == 0 then return 0 end
+    local got = 0
+    if netModule and type(netModule.InvokeServer) == "function" then
+        for _, i in ipairs(ready) do
+            local ok = pcall(function() netModule:InvokeServer("ClaimPlaytime", i) end)
+            if ok then got += 1 else break end
+            task.wait(0.25)
+        end
+    end
+    if got == 0 then
+        fire("ClaimAllPlaytime")
+        got = #ready
+    end
+    Rw.playAt = now + 15
+    Rw.playGave += got
+    log(("playtime claim x%d | %s played"):format(got, fmtNum(elapsed)))
+    return got
+end
+
+Rw.check = function()
+    claimPrizes()
+    milestoneLine()
+    if CFG.AutoDaily then claimDaily() end
+    if CFG.AutoPlay then claimPlaytime() end
+    dailyLine()
+    -- Full state line for the log. Fresh data, read now.
+    local d = playerData()
+    local claimedN, readyN, totalN = 0, 0, 0
+    local readyKeys = {}
+    if PrizesDef and PrizesUtil and d then
+        local cl = d.ClaimedPrizes or {}
+        for _, p in ipairs(PrizesDef.data) do
+            totalN += 1
+            if cl[p.Key] ~= nil then
+                claimedN += 1
+            else
+                local ok, prog = pcall(function() return PrizesUtil:GetProgress(d, p.Type) end)
+                if ok and type(prog) == "number" and prog >= p.Requirement then
+                    readyN += 1
+                    if #readyKeys < 8 then readyKeys[#readyKeys + 1] = p.Key end
+                end
+            end
+        end
+    end
+    local milesN = (d and d.QuestsCompleted) and (function()
+        local n = 0
+        for id in pairs(d.QuestsCompleted) do
+            if type(id) == "string" and id:find("^milestone%-") then n += 1 end
+        end
+        return n
+    end)() or 0
+    log(("CHECK REWARDS | prizes claimed %d/%d ready %d [%s] | milestones %d | daily %s | playtime ready %d | tries %s"):format(
+        claimedN, totalN, readyN, table.concat(readyKeys, ","),
+        milesN,
+        (d and type(d.DailyRewards) == "table" and not d.DailyRewards.Claimed) and "ready" or "claimed/done",
+        (function()
+            local list = playtimeInfo()
+            local n = 0
+            if list then for _, s in ipairs(list) do if s.ready then n += 1 end end end
+            return n
+        end)(),
+        (function()
+            local parts = {}
+            for k, v in pairs(Rw.tries or {}) do if v and v > 0 then parts[#parts + 1] = k .. "=" .. v end end
+            table.sort(parts)
+            return #parts > 0 and table.concat(parts, ",") or "none"
+        end)()))
+    setFooter("rewards checked")
+end
+
+----------------------------------------------------------------------- tail (wrapped)
+-- Everything below runs inside one function. Its locals live in that
+-- function scope, not in the chunk. The chunk therefore holds only
+-- the head locals plus this one function, so the file stays under
+-- the 200-local register limit no matter how many helpers are added.
+-- (v30 register guarantee. Behaviour is unchanged.)
+local function __tail()
+----------------------------------------------------------------------- pass
+-- ChallengePass: points, tiers in Claimed, rewards in Rewards, one claim call
+-- The game screen reads ChallengePass.Points / .Claimed / .Rewards[t]
+-- and calls PassDef:GetTier(Points). Tier 15 needs 20,000 points.
+-- v25 fixes three silent failures seen live (tier 0 at 8k-10k points):
+-- 1. math.round may be missing in some executors, which killed
+--    pointsForTier and left tier at 0. The fallback now uses
+--    math.floor(v + 0.5), and the module GetTier is tried first.
+-- 2. Claimed may be a set table ({[1]=true}), where #Claimed is 0.
+--    Claimed tiers are now read with pairs + tonumber on key and value.
+-- 3. Points may arrive as a string ("8,430"). Commas are stripped.
+--    A failed PassDef load at startup is retried here, not fatal.
+function Bot.passClaimedList(cp)
+    local list, seen = {}, {}
+    if type(cp) ~= "table" or type(cp.Claimed) ~= "table" then return list end
+    local function add(t)
+        t = tonumber(t)
+        if t and t >= 1 and t <= 15 and not seen[t] then
+            seen[t] = true
+            list[#list + 1] = math.floor(t)
+        end
+    end
+    for k, v in pairs(cp.Claimed) do
+        add(k)
+        if type(v) == "number" or type(v) == "string" then add(v) end
+    end
+    table.sort(list)
+    return list
+end
+
+function Bot.passClaimedCount(cp)
+    return #Bot.passClaimedList(cp)
+end
+
+function Bot.passPointsOf(cp)
+    if type(cp) ~= "table" then return 0, nil end
+    local raw = cp.Points
+    if raw == nil then raw = cp.TotalPoints end
+    if raw == nil then raw = cp.EarnedPoints end
+    -- Fallback: some data shapes carry the total under a different key.
+    -- Scan cp for any key whose name contains "point", preferring the
+    -- largest number (the lifetime total). Logged in CHECK PASS.
+    if raw == nil or (tonumber(raw) or 0) == 0 then
+        local best, bestKey = nil, nil
+        for k, v in pairs(cp) do
+            if type(k) == "string" and k:lower():find("point", 1, true) then
+                local n = tonumber(v)
+                if n and (best == nil or n > best) then best, bestKey = n, k end
+            end
+        end
+        if best ~= nil then raw = best end
+    end
+    if type(raw) == "string" then
+        local n = tonumber(raw:gsub("[,%s]", ""))
+        if n then return n, raw end
+        return 0, raw
+    end
+    return tonumber(raw) or 0, raw
+end
+
+
+local SeasonUtil = nil
+
+-- Points held by finished, unclaimed challenges. The game pays these as
+-- Currency "Points" rewards (not Type "Points"), so accept both shapes.
+local function finishedChallengePoints(d)
+    local tot = 0
+    if type(d) ~= "table" or type(d.Quests) ~= "table" then return 0 end
+    for _, q in ipairs(d.Quests) do
+        if type(q) == "table" and type(q.Id) == "string"
+            and q.Id:find("challenge", 1, true) and not q.Claimed
+            and QuestUtil and type(QuestUtil.IsComplete) == "function" then
+            local okC, done = pcall(function() return QuestUtil:IsComplete(q) end)
+            if okC and done == true then
+                for _, r in ipairs(q.Rewards or {}) do
+                    if type(r) == "table"
+                        and (r.Type == "Points" or (r.Type == "Currency" and r.Currency == "Points")) then
+                        tot += tonumber(r.Amount) or 0
+                    end
+                end
+            end
+        end
+    end
+    return tot
+end
+
+-- The Season pass (Christmas button). Data: Season.Points (lifetime),
+-- Season.Level (tiers already taken), Season.Premium, Season.IsInfinite.
+-- Earned tier comes from the season track requirements. Ready tiers are
+-- the ones above Level that the points already reach.
+local function seasonPassInfo(d)
+    if type(d) ~= "table" or type(d.Season) ~= "table" then return nil end
+    local sn = d.Season
+    if not SeasonUtil then
+        local okS, su = pcall(function() return require(RS.Shared.Utils.Stats.SeasonUtil) end)
+        if okS and type(su) == "table" then SeasonUtil = su end
+    end
+    local points = tonumber(sn.Points) or 0
+    local level = math.floor(tonumber(sn.Level) or 0)
+    local cur = nil
+    if SeasonUtil and type(SeasonUtil.GetCurrentSeason) == "function" then
+        local okC, vC = pcall(function() return SeasonUtil:GetCurrentSeason() end)
+        if okC and type(vC) == "table" then cur = vC end
+    end
+    local trackLen = nil
+    if type(cur) == "table" and type(cur.Track) == "table" then trackLen = #cur.Track end
+    local finalTier = (trackLen and trackLen > 0) and trackLen or 15
+    local earned = 0
+    if trackLen and trackLen > 0 then
+        for t = 1, trackLen do
+            local req = nil
+            if SeasonUtil and type(SeasonUtil.GetRequirement) == "function" then
+                local okR, vR = pcall(function() return SeasonUtil:GetRequirement(cur, t) end)
+                if okR then req = tonumber(vR) end
+            end
+            if req == nil then
+                local v = 20000 * (t / trackLen) ^ 2 / 50
+                req = math.floor(v + 0.5) * 50
+            end
+            if points >= req then earned = t end
+        end
+    else
+        for t = finalTier, 1, -1 do
+            local v = 20000 * (t / finalTier) ^ 2 / 50
+            if points >= math.floor(v + 0.5) * 50 then earned = t break end
+        end
+    end
+    if earned < level then earned = level end
+    local ready = math.max(0, earned - level)
+    local readyList = {}
+    for t = level + 1, earned do readyList[#readyList + 1] = t end
+    local petBlocked = false
+    if type(cur) == "table" and type(cur.Track) == "table" and ready > 0 then
+        for _, t in ipairs(readyList) do
+            local row = cur.Track[t]
+            local cand = {}
+            if type(row) == "table" then
+                local fr = row.Free
+                if SeasonUtil and type(SeasonUtil.GetFreeTierReward) == "function" then
+                    local okF, vF = pcall(function() return SeasonUtil:GetFreeTierReward(d, row) end)
+                    if okF and type(vF) == "table" then fr = vF end
+                end
+                cand[#cand + 1] = fr
+                if sn.Premium then cand[#cand + 1] = row.Premium end
+            end
+            for _, r in ipairs(cand) do
+                if type(r) == "table" and r.Type == "Pet" then petBlocked = true break end
+            end
+            if petBlocked then break end
+        end
+    end
+    local claimedList = {}
+    for t = 1, level do claimedList[#claimedList + 1] = t end
+    return { season = true, points = points, tier = earned, ready = ready, final = finalTier,
+             readyList = readyList, petBlocked = petBlocked, rawPoints = sn.Points,
+             claimedList = claimedList, freeSkips = nil, premium = sn.Premium,
+             level = level, infinite = sn.IsInfinite == true,
+             earnedPoints = finishedChallengePoints(d), seasonId = sn.ID }
+end
+
+local function passInfo()
+    local d = playerData()
+    if not d then return nil end
+    -- Season is the big pass the Christmas button opens. Prefer it.
+    local si = seasonPassInfo(d)
+    if si then return si end
+    local cp = d.ChallengePass
+    if type(cp) ~= "table" then return nil end
+    if not PassDef then
+        local okR, passR = pcall(function() return require(RS.Shared.Data.ChallengePass) end)
+        if okR and type(passR) == "table" then PassDef = passR end
+    end
+    local points, rawPoints = Bot.passPointsOf(cp)
+    local finalTier = (PassDef and tonumber(PassDef.FinalTier)) or 15
+    if finalTier < 1 then finalTier = 15 end
+    -- Tier from the game module first (same call the screen makes).
+    -- The module functions take the module as first argument; a
+    -- plain dot call loses it and errors, so always use colon form.
+    local tier = nil
+    if PassDef and type(PassDef.GetTier) == "function" then
+        local okT, vT = pcall(function() return PassDef:GetTier(points) end)
+        if okT and type(vT) == "number" then tier = math.clamp(math.floor(vT), 0, finalTier) end
+    end
+    if tier == nil then
+        local function pointsForTier(t)
+            local v = 20000 * (t / finalTier) ^ 2 / 50
+            return math.floor(v + 0.5) * 50
+        end
+        tier = 0
+        for t = finalTier, 1, -1 do
+            if points >= pointsForTier(t) then tier = t break end
+        end
+    end
+    local claimed = {}
+    for _, t in ipairs(Bot.passClaimedList(cp)) do claimed[t] = true end
+    local ready, readyList = 0, {}
+    for i = 1, tier do
+        if not claimed[i] then ready += 1; readyList[#readyList + 1] = i end
+    end
+    -- Does any ready reward hold a pet? The client Claim All button
+    -- refuses to fire in that case unless pet storage has room
+    -- (CheckInventorySpace = not IsInventoryFull). Mirror that rule
+    -- exactly so we never spam a claim the client itself would block.
+    local petBlocked = false
+    -- Challenge rewards that the game has not taken yet. A finished
+    -- challenge only adds its points when the player claims it in the
+    -- pass screen. Sum them here so the log shows
+    -- earned points even while Points is still 0 on the server data.
+    local earnedPoints = 0
+    do
+        local dAll = playerData()
+        if dAll and type(dAll.Quests) == "table" then
+            for _, q in ipairs(dAll.Quests) do
+                if type(q) == "table" and type(q.Id) == "string"
+                    and q.Id:find("challenge", 1, true) and not q.Claimed
+                    and QuestUtil and type(QuestUtil.IsComplete) == "function" then
+                    local okC, done = pcall(function() return QuestUtil:IsComplete(q) end)
+                    if okC and done == true then
+                        for _, r in ipairs(q.Rewards or {}) do
+                            if type(r) == "table" then
+                                local pts = tonumber(r.Amount)
+                                if (r.Type == "Points" or (r.Type == "Currency" and r.Currency == "Points")) and pts then earnedPoints += pts end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    local rewards = cp.Rewards
+    if type(rewards) == "table" then
+        for _, t in ipairs(readyList) do
+            local r = rewards[t]
+            if type(r) == "table" and r.Type == "Pet" then petBlocked = true break end
+        end
+    end
+    return { points = points, tier = tier, ready = ready, final = finalTier,
+             readyList = readyList, petBlocked = petBlocked,
+             rawPoints = rawPoints, claimedList = Bot.passClaimedList(cp),
+             freeSkips = cp.FreeSkips, premium = cp.Premium or cp.Unlocked or cp.OwnsPass,
+             earnedPoints = earnedPoints }
+end
+
+local function inventoryFull()
+    local d = playerData()
+    if not d or not StatsUtil then return false end
+    local ok, full = pcall(function() return StatsUtil:IsInventoryFull(d) end)
+    if ok and type(full) == "boolean" then return full end
+    return false
+end
+
+-- the game rolls new hourly/daily quests, so read the live list every time
+local function challengeList()
+    local d = playerData()
+    if not d then return nil end
+    local list = {}
+    for _, q in ipairs(d.Quests or {}) do
+        local id = type(q) == "table" and q.Id or nil
+        if type(id) == "string" and string.find(id, "challenge", 1, true) and not q.Claimed then
+            local task = q.Tasks and q.Tasks[1]
+            local goal = requirement(task) or 0
+            local prog = tonumber(q.Progress and q.Progress[1]) or 0
+            if task and goal > 0 and prog < goal then
+                list[#list + 1] = { id = id, task = task, prog = prog, goal = goal }
+            end
+        end
+    end
+    return list
+end
+
+-- Finished challenges that still wait for the game to take them.
+-- challengeList() only returns open ones, so a done task looked
+-- "not detected" in the log. This reads the same live fields.
+function Bot.challengeDoneList()
+    local d = playerData()
+    if not d then return nil end
+    local list = {}
+    for _, q in ipairs(d.Quests or {}) do
+        local id = type(q) == "table" and q.Id or nil
+        if type(id) == "string" and string.find(id, "challenge", 1, true) and not q.Claimed then
+            local task = q.Tasks and q.Tasks[1]
+            local goal = requirement(task) or 0
+            local prog = tonumber(q.Progress and q.Progress[1]) or 0
+            local done = false
+            if QuestUtil and type(QuestUtil.IsComplete) == "function" then
+                local ok, v = pcall(function() return QuestUtil:IsComplete(q) end)
+                if ok and type(v) == "boolean" then done = v end
+            end
+            if not done and goal > 0 and prog >= goal then done = true end
+            if done and task then
+                list[#list + 1] = { id = id, task = task, prog = prog, goal = goal }
+            end
+        end
+    end
+    return list
+end
+
+function Bot.poolCount(kind)
+    if type(ChalDef) ~= "table" then return 0 end
+    local group = type(ChalDef.Challenges) == "table" and ChalDef.Challenges or ChalDef
+    local set = group[kind]
+    if type(set) ~= "table" then return 0 end
+    local n = 0
+    for _ in pairs(set) do n += 1 end
+    return n
+end
+
+local function passLine()
+    local info = passInfo()
+    if info and info.petBlocked and info.ready > 0 and inventoryFull() then
+        passLbl.Text = ("points %s | tier %d/%d | ready %d\nblocked: pet storage full - free space, then claim"):format(
+            fmtNum(info.points), info.tier, info.final, info.ready)
+    else
+        passLbl.Text = info
+            and (info.season and ("season points %s | level %d | earned tier %d/%d | ready %d"):format(fmtNum(info.points), info.level or 0, info.tier, info.final, info.ready) or ("points %s | tier %d/%d | ready %d"):format(fmtNum(info.points), info.tier, info.final, info.ready))
+            or "pass: reading data"
+        if info and info.earnedPoints and info.earnedPoints > 0 then
+            passLbl.Text = passLbl.Text .. ("\nready in challenges: +%s points (finished challenges, Season points)"):format(fmtNum(info.earnedPoints))
+        end
+    end
+    local hourly, daily = Bot.poolCount("Hourly"), Bot.poolCount("Daily")
+    local pool = (hourly + daily > 0) and ("pool %d/%d"):format(hourly, daily) or "pool n/a"
+    local list = challengeList()
+    if not list then
+        chalLbl.Text = "challenges: reading data\n" .. pool
+        return
+    end
+    local rows = { ("open %d | %s"):format(#list, pool) }
+    for i = 1, math.min(#list, 4) do
+        local c = list[i]
+        rows[#rows + 1] = ("%s | %s %s/%s"):format(tostring(c.id), taskDetail(c.task), fmtNum(c.prog), fmtNum(c.goal))
+    end
+    chalLbl.Text = table.concat(rows, "\n")
+end
+
+function Bot.claimPass()
+    if not CFG.AutoPass then return end
+    local info = passInfo()
+    if not info or info.ready == 0 then return end
+    local now = os.clock()
+    if Rw.passAt > now then return end
+    -- Client rule (ChallengePass Claim All): if any ready reward is a
+    -- pet and storage is full, do not fire. Say so once, then stay
+    -- quiet until storage frees up (checked every pass loop pass).
+    if info.petBlocked and inventoryFull() then
+        if Rw.passBlock ~= "full" or now - Rw.passBlockAt > 30 then
+            Rw.passBlock, Rw.passBlockAt = "full", now
+            log(("pass claim BLOCKED: pet storage full (%d tier(s) ready) - free pet space"):format(info.ready))
+        end
+        Rw.passAt = now + 10
+        return
+    end
+    if info.season then
+        local beforeLevel = info.level or 0
+        local beforeReady = info.ready
+        if not fire("ClaimSeason") then
+            log("season claim send FAILED - will retry")
+            Rw.passAt = os.clock() + 10
+            return
+        end
+        Rw.passAt = now + 8
+        log(("season claim sent (ClaimSeason, %d tier(s) ready) - waiting for data confirm"):format(beforeReady))
+        local after = nil
+        for _ = 1, 6 do
+            task.wait(0.5)
+            after = passInfo()
+            if after and after.season and (after.level or 0) > beforeLevel then break end
+        end
+        if after and after.season and (after.level or 0) > beforeLevel then
+            local got = after.level - beforeLevel
+            Rw.passGave += got
+            log(("season claimed x%d tier(s) via ClaimSeason | points %s | level %d/%d"):format(got, fmtNum(after.points), after.level, after.final))
+            if after.ready > 0 then Rw.passAt = os.clock() + 2 end
+        else
+            log(("season claim FAILED: ClaimSeason no (%d ready) - will retry"):format(beforeReady))
+            Rw.passAt = os.clock() + 10
+        end
+        return
+    end
+    Rw.passBlock = nil
+    local before = info.ready
+    local beforeClaimed = 0
+    do
+        local d0 = playerData()
+        local cp0 = d0 and d0.ChallengePass
+        if type(cp0) == "table" then beforeClaimed = Bot.passClaimedCount(cp0) end
+    end
+    local sentAll = fire("ChallengePassClaimAll")
+    if not sentAll then
+        log("pass ClaimAll send FAILED - trying single-tier claim once")
+    else
+        Rw.passAt = now + 8
+        log(("pass claim sent (ChallengePassClaimAll, %d tier(s) ready) - waiting for data confirm"):format(before))
+    end
+    -- Confirm in FRESH data. Data sync can lag the send, so re-read
+    -- for up to ~3s. Say claimed only when Claimed grew.
+    local after, afterClaimed = nil, beforeClaimed
+    if sentAll then for _ = 1, 6 do
+        task.wait(0.5)
+        after = passInfo()
+        local dA = playerData()
+        local cpA = dA and dA.ChallengePass
+        if type(cpA) == "table" then afterClaimed = Bot.passClaimedCount(cpA) end
+        if afterClaimed > beforeClaimed then break end
+    end end
+    if afterClaimed > beforeClaimed then
+        local got = afterClaimed - beforeClaimed
+        Rw.passGave += got
+        log(("pass claimed x%d tier(s) via ChallengePassClaimAll | points %s | claimed total %d"):format(got, fmtNum(after and after.points or info.points), afterClaimed))
+        if after and after.ready > 0 then Rw.passAt = os.clock() + 2 end
+        return
+    end
+    -- ChallengePassClaimAll did not grow fresh Claimed. Try the
+    -- single-tier claim once, then log exactly what landed.
+    local nextTier = info.readyList and info.readyList[1] or "?"
+    log(("pass ClaimAll NOT landed (%d ready) - trying single-tier claim once (next tier %s)"):format(before, tostring(nextTier)))
+    if not fire("ChallengePassClaimReward") then
+        log("pass single-tier claim send FAILED - will retry")
+        Rw.passAt = os.clock() + 10
+        return
+    end
+    log("pass single-tier claim sent (ChallengePassClaimReward) - waiting for data confirm")
+    for _ = 1, 6 do
+        task.wait(0.5)
+        after = passInfo()
+        local dA = playerData()
+        local cpA = dA and dA.ChallengePass
+        if type(cpA) == "table" then afterClaimed = Bot.passClaimedCount(cpA) end
+        if afterClaimed > beforeClaimed then break end
+    end
+    if afterClaimed > beforeClaimed then
+        local got = afterClaimed - beforeClaimed
+        Rw.passGave += got
+        log(("pass claimed x%d tier(s) via single-tier claim (ChallengePassClaimReward) | points %s | claimed total %d"):format(got, fmtNum(after and after.points or info.points), afterClaimed))
+        if after and after.ready > 0 then Rw.passAt = os.clock() + 2 end
+    else
+        log(("pass claim FAILED: ClaimAll no, single-tier claim no (%d tier(s) ready) - will retry"):format(before))
+        Rw.passAt = os.clock() + 10
+    end
+end
+
+local function doChallenges()
+    if not CFG.AutoChal then return end
+    local list = challengeList()
+    if not list or #list == 0 then return end
+    local now = os.clock()
+    if Rw.chalAt > now then return end
+    Rw.chalAt = now + 1.2
+
+    local pick
+    for _, c in ipairs(list) do
+        if c.task.Type == "Bubbles" then pick = c break end
+    end
+    if not pick then
+        for _, c in ipairs(list) do
+            if c.task.Type == "Hatch" and c.task.Egg then pick = c break end
+        end
+    end
+    if not pick then
+        -- No specific egg named. Hatch the configured egg anyway: it may
+        -- roll the pet, name, rarity, shiny or mythic this task wants.
+        -- Log the target so the log shows why we hatch.
+        for _, c in ipairs(list) do
+            if c.task.Type == "Hatch" then
+                log(("challenge hatch by rarity/name: %s %s/%s - hatching %s"):format(
+                    taskDetail(c.task), fmtNum(c.prog), fmtNum(c.goal), CFG.EggName))
+                pick = { task = { Type = "Hatch", Egg = CFG.EggName } }
+                break
+            end
+        end
+    end
+
+    if pick and pick.task.Type == "Bubbles" then
+        fire("BlowBubble")
+        Rw.chalDone += 1
+        return
+    elseif pick then
+        local egg = findEggByName(pick.task.Egg)
+        if egg then
+            local pos = eggPosition(egg)
+            if pos and goTo(pos, CFG.HatchStand) then
+                task.wait(0.12)
+                fire("HatchEgg", egg.Name, 1)
+                Rw.chalDone += 1
+            end
+            return
+        end
+        local dest = eggTravelPos(pick.task.Egg)
+        if dest then
+            goTo(dest, CFG.HatchStand)
+            Rw.chalDone += 1
+        end
+        return
+    end
+
+    -- A Collect Gems task does not grow by selling (selling pays Coins).
+    -- Ground pickups and the Gem Genie feed Gems; ticks run those already.
+    for _, c in ipairs(list) do
+        if c.task.Type == "Collect" and type(c.task.Item) == "table"
+            and c.task.Item.Currency == "Gems" then
+            return
+        end
+    end
+    -- a coin task: selling feeds the coin counter
+    sellAtBest()
+end
+
+function Bot.passLogState(tag)
+    local info = passInfo()
+    if not info then
+        log(tag .. " | pass: no data (ChallengePass missing)")
+        return
+    end
+    local listStr = #info.readyList > 0 and table.concat(info.readyList, ",") or "none"
+    local chals = challengeList()
+    local chalStr = "none open"
+    if chals and #chals > 0 then
+        local parts = {}
+        for i = 1, math.min(#chals, 6) do
+            local c = chals[i]
+            parts[#parts + 1] = ("%s %s %s/%s"):format(tostring(c.id), taskDetail(c.task), fmtNum(c.prog), fmtNum(c.goal))
+        end
+        chalStr = table.concat(parts, " | ")
+    end
+    local claimedStr = "none"
+    local dNow = playerData()
+    local cpNow = dNow and dNow.ChallengePass
+    if type(cpNow) == "table" then
+        local cl = Bot.passClaimedList(cpNow)
+        if #cl > 0 then claimedStr = table.concat(cl, ",") end
+    end
+    if info.season then claimedStr = ("level %d"):format(info.level or 0) end
+    local rawStr = "rawPoints=? keys=?"
+    if type(cpNow) == "table" then
+        local keys = {}
+        for k, v in pairs(cpNow) do keys[#keys + 1] = tostring(k) .. "=" .. type(v) end
+        table.sort(keys)
+        rawStr = ("rawPoints=%s(%s) claimedType=%s freeSkips=%s premium=%s cpKeys=[%s]"):format(
+            tostring(info.rawPoints), type(info.rawPoints), type(cpNow.Claimed),
+            tostring(info.freeSkips), tostring(info.premium), table.concat(keys, " "))
+    end
+    if info.season then
+        rawStr = rawStr .. (" | seasonPoints=%s level=%s premium=%s infinite=%s id=%s"):format(
+            tostring(info.rawPoints), tostring(info.level), tostring(info.premium), tostring(info.infinite), tostring(info.seasonId))
+    end
+    local doneChals = Bot.challengeDoneList()
+    local doneStr = "none done"
+    if info.points == 0 and doneChals and #doneChals > 0 then
+        -- Points stay 0 while finished challenges are not claimed in
+        -- the Season screen. Finished challenges pay Season.Points.
+        -- if the account still shows 0, claim one by hand in the game.
+        local parts = {}
+        for i = 1, math.min(#doneChals, 6) do
+            local c = doneChals[i]
+            local pts = 0
+            for _, r in ipairs(c.task and {} or {}) do pts = pts end
+            parts[#parts + 1] = ("%s %s/%s"):format(tostring(c.id), fmtNum(c.prog), fmtNum(c.goal))
+        end
+        log(("pass WARNING: points 0 but %d challenge(s) finished - they pay Season Points; check them in the Season screen | %s"):format(
+            #doneChals, table.concat(parts, " | ")))
+    end
+    if doneChals and #doneChals > 0 then
+        local parts = {}
+        for i = 1, math.min(#doneChals, 6) do
+            local c = doneChals[i]
+            parts[#parts + 1] = ("%s %s %s/%s"):format(tostring(c.id), taskDetail(c.task), fmtNum(c.prog), fmtNum(c.goal))
+        end
+        doneStr = "done: " .. table.concat(parts, " | ")
+    end
+    log(("%s | points %s tier %d/%d ready %d [%s] claimed [%s] petBlocked=%s invFull=%s earnedInChallenges=%s | %s | challenges: %s | %s"):format(
+        tag, fmtNum(info.points), info.tier, info.final, info.ready, listStr, claimedStr,
+        tostring(info.petBlocked), tostring(inventoryFull()), fmtNum(info.earnedPoints or 0), rawStr, chalStr, doneStr))
+end
+
+function Bot.passCheck()
+    Bot.claimPass()
+    passLine()
+    Bot.passLogState("CHECK PASS")
+    setFooter("pass checked")
+end
+
+passNowBtn.MouseButton1Click:Connect(function() if dead() then return end Bot.passCheck() end)
+
+----------------------------------------------------------------------- gifts
+function Bot.giveGiftsRoot()
+    local xmas = WS:FindFirstChild("Christmas26")
+    local folder = xmas and xmas:FindFirstChild("GiveGifts")
+    if folder then return folder end
+    for _, d in ipairs(WS:GetDescendants()) do
+        if d:IsA("Folder") and d.Name == "GiveGifts" then return d end
+    end
+    return nil
+end
+
+local function padState(h)
+    if not h.desc or not h.desc.Parent then return "gone", nil end
+    local txt = h.desc.Text or ""
+    local n = txt:match("[Rr]eady%s+in%s*(%d+)")
+    if (h.title and h.title.Visible == false) or n then
+        return "locked", tonumber(n)
+    end
+    return "ready", nil
+end
+
+local function houses()
+    local root = Bot.giveGiftsRoot()
+    if not root then return {} end
+    local out, me = {}, here()
+    for _, h in ipairs(root:GetChildren()) do
+        local act = h:FindFirstChild("Activation")
+        local pad = act and act:FindFirstChild("Root")
+        local bg  = pad and pad:FindFirstChildOfClass("BillboardGui")
+        if pad and pad:IsA("BasePart") and bg then
+            out[#out + 1] = {
+                name  = h.Name,
+                pad   = pad,
+                title = bg:FindFirstChild("Title"),
+                desc  = bg:FindFirstChild("Description"),
+                dist  = (pad.Position - me).Magnitude,
+            }
+        end
+    end
+    table.sort(out, function(a, b) return a.dist < b.dist end)
+    return out
+end
+
+local function refreshStats()
+    statsLbl.Text = ("gifts %d | hatches %d"):format(Bot.given, Bot.hatched)
+end
+
+local function claim(h)
+    if not remoteEvent then return false, nil, "no remote" end
+    if not goTo(h.pad.Position, CFG.StandOffset) then return false, nil, "dead" end
+    task.wait(0.15)
+    remoteEvent:FireServer("GiveGifts", h.name)
+
+    local t0 = os.clock()
+    while os.clock() - t0 < CFG.Confirm do
+        local st, n = padState(h)
+        if st == "locked" then return true, n end
+        if st == "gone" then return false, nil, "gone" end
+        task.wait(0.1)
+    end
+
+    if goTo(h.pad.Position, CFG.StandOffset) then
+        task.wait(CFG.RetryGap)
+        remoteEvent:FireServer("GiveGifts", h.name)
+    end
+    t0 = os.clock()
+    while os.clock() - t0 < CFG.Confirm do
+        local st, n = padState(h)
+        if st == "locked" then return true, n end
+        task.wait(0.1)
+    end
+    return false, nil, "no reply"
+end
+
+----------------------------------------------------------------------- eggs
+local function hatchReady()
+    local at = LP:GetAttribute("NextEggOpenAt")
+    if type(at) ~= "number" then return true end
+    return at <= nowStamp()
+end
+
+local function hatch(egg)
+    if not remoteEvent or not egg then return false, "no egg" end
+    local base = eggPosition(egg)
+    if not base then return false, "no pivot" end
+
+    for _, count in ipairs({ CFG.HatchCount, 1 }) do
+        if not goTo(base, CFG.HatchStand) then return false, "dead" end
+        task.wait(0.15)
+        local before = LP:GetAttribute("NextEggOpenAt") or 0
+        remoteEvent:FireServer("HatchEgg", egg.Name, count)
+
+        local t0 = os.clock()
+        while os.clock() - t0 < CFG.HatchWait do
+            local at = LP:GetAttribute("NextEggOpenAt")
+            if type(at) == "number" and at > before then return true, count end
+            task.wait(0.1)
+        end
+        log(("hatch %s x%d: no cooldown jump"):format(egg.Name, count))
+    end
+    return false, "no hatch"
+end
+
+------------------------------------------------------------- ground pickups
+-- The game spawns coin and gem models in Rendered.Pickups and its own client
+-- script fires Remotes.Pickups.CollectPickup when you walk within 7.5 studs.
+-- We do not fake that: we walk to the nearest one and let the game collect it.
+function Bot.collectPickups()
+    if not CFG.AutoPickups then return 0 end
+    local now = os.clock()
+    if Pick.at > now then return 0 end
+    Pick.at = now + CFG.PickupEvery
+
+    local rendered = WS:FindFirstChild("Rendered")
+    local folder = rendered and rendered:FindFirstChild("Pickups")
+    if not folder then return 0 end
+
+    local me = here()
+    local seen, best, bestDist = {}, nil, nil
+    for _, m in ipairs(folder:GetChildren()) do
+        if m:IsA("Model") then
+            seen[m] = true
+            local ok, pivot = pcall(function() return m:GetPivot().Position end)
+            if ok and type(pivot) == "Vector3" then
+                local dist = (pivot - me).Magnitude
+                if not bestDist or dist < bestDist then best, bestDist = pivot, dist end
+            end
+        end
+    end
+
+    for m in pairs(Pick.near) do
+        if not seen[m] then Pick.got += 1 end
+    end
+    Pick.near = seen
+    Bot.picked = Pick.got
+
+    if best and bestDist and bestDist > 6 then
+        if goTo(best, CFG.StandOffset) then Pick.moved += 1 end
+    end
+    if pickLabel then
+        pickLabel.Text = ("pickups: %d on ground | %d collected | %d walked"):format(
+            #folder:GetChildren(), Pick.got, Pick.moved)
+    end
+    return #folder:GetChildren()
+end
+
+----------------------------------------------------------------------- loop
+function Bot.running_now(my)
+    return Bot.running and my == Bot.gen
+end
+
+local function tick(my)
+    -- prizes run on their own loop at the bottom of this file, not here:
+    -- this tick can be busy with onboarding, eggs and houses for minutes.
+    if CFG.AutoDaily then claimDaily() end
+    if CFG.AutoPlay then claimPlaytime() end
+    -- no claimPass() here: it has its own guarded loop at the bottom.
+    -- A second call from this tick raced the loop's throttle.
+
+    -- 1. onboarding owns the body while it runs
+    if CFG.Onboarding and not Onb.done and playerData() ~= nil then
+        onboardOnce()
+        if not Bot.running_now(my) then return 0, 0 end
+        setFooter("onboarding " .. tostring(Onb.id))
+        return -1, -1
+    end
+
+    -- 2. egg first: one hatch, then gifts run while the egg cooldown plays
+    local hatched = false
+    if CFG.Hatch and hatchReady() then
+        local egg = findEggByName(CFG.EggName)
+        eggLbl.Text = "egg: " .. (egg and egg.Name or ("no " .. CFG.EggName))
+        if not egg then
+            -- model not loaded here (higher-island egg): travel to its stand
+            -- so the client spawns it, then the next tick finds and hatches it
+            local dest, islandName = eggTravelPos(CFG.EggName)
+            if dest then
+                goTo(dest, CFG.HatchStand)
+                eggLbl.Text = ("egg: travelling to %s on %s"):format(CFG.EggName, islandName or "?")
+            end
+        end
+        if egg then
+            local ok, n = hatch(egg)
+            if not Bot.running_now(my) then return 0, 0 end
+            if ok then
+                hatched = true
+                Bot.hatched += n
+                refreshStats()
+                local petLine = ""
+                local hp = Bot.hatchLast and Bot.hatchLast.pets
+                if hp and #hp > 0 then
+                    local parts = {}
+                    for _, e in ipairs(hp) do
+                        local pet = type(e) == "table" and (e.Pet or e) or e
+                        local nm = type(pet) == "string" and pet or (type(pet) == "table" and pet.Name) or "?"
+                        local r = petRarity(e) or "?"
+                        local sh = type(pet) == "table" and pet.Shiny and " Shiny" or ""
+                        parts[#parts + 1] = ("%s (%s%s)"):format(nm, r, sh)
+                    end
+                    petLine = " | " .. table.concat(parts, ", ")
+                end
+                log(("hatched %s x%d%s"):format(egg.Name, n, petLine))
+            else
+                task.wait(0.5)
+            end
+        end
+    elseif CFG.Hatch then
+        eggLbl.Text = "egg: cooling down"
+    end
+
+    -- 3. gifts, only while no egg is waiting
+    local list = CFG.Gifts and houses() or {}
+    local now, ready = os.clock(), 0
+    for _, h in ipairs(list) do
+        h.state, h.cd = padState(h)
+        if h.state == "ready" and (Bot.busy[h.name] or 0) <= now then ready += 1 end
+    end
+    setFooter(("houses %d | ready %d | egg %s"):format(#list, ready,
+        CFG.Hatch and (hatched and "hatched" or (hatchReady() and "ready" or "cooling")) or "off"))
+
+    for _, h in ipairs(list) do
+        if not Bot.running or my ~= Bot.gen then return #list, ready end
+        if h.state == "ready" and (Bot.busy[h.name] or 0) <= os.clock() then
+            local ok, cd, why = claim(h)
+            if not Bot.running or my ~= Bot.gen then return #list, ready end
+            if ok then
+                Bot.given += 1
+                cd = math.max(cd or CFG.DefaultCD, CFG.MinCD)
+                log(("House %s gift given - next gift in %ds"):format(h.name, cd))
+            else
+                cd = CFG.FailCD
+                log(("House %s gift failed: %s"):format(h.name, why or "?"))
+            end
+            Bot.setGiftCD(h.name, cd)
+            refreshStats()
+            task.wait(CFG.Between)
+        end
+    end
+
+    Bot.collectPickups()
+    doChallenges()
+    if not Bot.running_now(my) then return #list, ready end
+    if Rw.labelAt < os.clock() then
+        Rw.labelAt = os.clock() + 3
+        passLine()
+    end
+    return #list, ready
+end
+
+function Bot.startBot()
+    if Bot.running then return end
+    if not remoteEvent then
+        log("remote not found - are you in the event?")
+        setFooter("remote not found", false)
+        return
+    end
+    Bot.gen += 1
+    local my = Bot.gen
+    Bot.running, Bot.given, Bot.hatched = true, 0, 0
+    startBtn.Text = "STOP"
+    startBtn.BackgroundColor3 = COL.bad
+    refreshStats()
+    log("started")
+    task.spawn(function()
+        local idle = 0
+        while Bot.running and my == Bot.gen do
+            if not LP.Character or not LP.Character:FindFirstChildOfClass("Humanoid") then
+                task.wait(1)
+            else
+                local okTick, n, r = pcall(tick, my)
+                if not okTick then
+                    log("main loop error: " .. tostring(n):sub(1, 160))
+                    task.wait(2)
+                    n, r = 0, 0
+                end
+                if my ~= Bot.gen then break end
+                if n == -1 then
+                    idle = 0
+                    task.wait(CFG.ScanEvery)
+                else
+                    local eggUp = CFG.Hatch and hatchReady()
+                    if not CFG.Gifts and not CFG.Hatch then
+                        if CFG.AutoPrizes then
+                            idle = 0
+                        else
+                            log("both jobs are off")
+                        end
+                        task.wait(2)
+                    elseif n == 0 and not CFG.Hatch then
+                        idle += 1
+                        log("no houses found - are you in the Christmas event?")
+                        task.wait(2)
+                    elseif r == 0 and not eggUp then
+                        idle += 1
+                        task.wait(CFG.ScanEvery + 0.75)
+                    else
+                        idle = 0
+                        task.wait(CFG.ScanEvery)
+                    end
+                end
+                if idle >= CFG.IdleCycles then
+                    log(("idle for %d scans"):format(idle))
+                    break
+                end
+            end
+        end
+        if my == Bot.gen then Bot.running = false end
+        startBtn.Text = "START"
+        startBtn.BackgroundColor3 = COL.good
+        log(("stopped - %d gifts, %d hatches"):format(Bot.given, Bot.hatched))
+        setFooter("stopped")
+    end)
+end
+
+function Bot.stopBot()
+    if not Bot.running then return end
+    Bot.running = false
+    Bot.gen += 1
+end
+
+startBtn.MouseButton1Click:Connect(function()
+    if dead() then return end
+    if Bot.running then Bot.stopBot() else Bot.startBot() end
+end)
+
+---------------------------------------------------------------- hatch events
+function Bot.onHatchPayload(payload)
+    if type(payload) ~= "table" or type(payload.Pets) ~= "table" then return end
+    Bot.hatchLast.at = os.clock()
+    Bot.hatchLast.egg = payload.Name
+    Bot.hatchLast.pets = payload.Pets
+    local lines = {}
+    for _, e in ipairs(payload.Pets) do
+        local r = petRarity(e)
+        if r and CFG.Rarities[r] then
+            local pet = e.Pet or e
+            local nm = type(pet) == "string" and pet or (type(pet) == "table" and pet.Name) or "?"
+            local shiny = type(pet) == "table" and pet.Shiny and " (Shiny)" or ""
+            lines[#lines + 1] = ("**%s** %s%s"):format(r, nm, shiny)
+        end
+    end
+    if #lines == 0 then return end
+    queue[#queue + 1] = ("__%s__ from %s\n%s"):format(
+        os.date("%H:%M:%S"), tostring(payload.Name or CFG.EggName), table.concat(lines, "\n"))
+    refreshWebStatus()
+    flush()
+end
+
+task.spawn(function()
+    if dead() then return end
+    local ok, net = pcall(function() return require(remoteNet) end)
+    if dead() then return end
+    if not ok or type(net) ~= "table" then
+        log("no network module - webhook listens to manual send only")
+        return
+    end
+    pcall(function()
+        link(net.Event("HatchEgg"):Connect(Bot.onHatchPayload))
+        log("webhook tapping HatchEgg")
+    end)
+end)
+
+--------------------------------------------------------------- panel wiring
+draggable(title, panel)
+draggable(fab, fab, function()
+    panel.Visible = not panel.Visible
+end)
+link(closeBtn.MouseButton1Click:Connect(function() if dead() then return end panel.Visible = false end))
+link(UIS.InputBegan:Connect(function(i, gp)
+        if dead() then return end
+        if gp then return end
+        if i.KeyCode == CFG.Hotkey then panel.Visible = not panel.Visible end
+end))
+
+-- viewport can change without a signal (resize, emulator, rotation)
+task.spawn(function()
+    local last = ""
+    while true do
+        if dead() then break end
+        local cam = WS.CurrentCamera
+        local vp = cam and cam.ViewportSize or Vector2.new(0, 0)
+        local key = ("%d:%d:%s"):format(vp.X, vp.Y, tostring(UIS.TouchEnabled))
+        if key ~= last then
+            last = key
+            applyScale()
+        end
+        task.wait(1)
+    end
+end)
+
+select("Onboarding")
+applyAFK()
+refreshStats()
+print("[Yeon] script chunk reached end, version " .. tostring(YEON_VERSION))
+log(("loaded - press G | egg: %s | settings %s"):format((function() local e=findEggByName(CFG.EggName) return e and e.Name end)() or "not in this map", hasFileIO() and "saved to file" or "defaults (no file IO)"))
+Bot.restoreGiftCDs()
+prizeLine()
+-- One prize loop only: the self-restarting claimLoopStart loop at the
+-- bottom. The old loop here fought it for the same YeonPrizeLoop token
+-- and double-sent claims. Removed in v22.
+milestoneLine()
+dailyLine()
+passLine()
+-- Claim loops: self-restarting, token-guarded, with a log heartbeat.
+-- Why: the only stop signal is the load token, but a loop can also die
+-- quietly -- an error thrown outside its pcall, or task.wait eating the
+-- error. The old loops just ran until dead() or forever. Now each loop
+-- is a named starter: an outer watcher checks every 8s that the inner
+-- loop still runs (its stamp is fresh). If the stamp goes stale and
+-- this load still owns the token, the watcher restarts the loop and
+-- logs it. Stale-stamp logging IS the heartbeat: while it is quiet,
+-- both loops are alive. A forced dead thread must never revive: both
+-- the watcher and the loop check dead() and the token first.
+function Bot.claimLoopStart(name, tokenAttr, fn, waitS)
+    local state = { stamp = 0, token = nil, running = false }
+    local function startInner()
+        state.token = tostring(os.clock() * 1000) .. ":" .. tostring(math.random(100000, 999999))
+        pcall(function() LP:SetAttribute(tokenAttr, state.token) end)
+        state.running = true
+        task.spawn(function()
+            local okRun, errRun = pcall(function()
+                while true do
+                    if dead() then break end
+                    local okAttr, cur = pcall(function() return LP:GetAttribute(tokenAttr) end)
+                    if okAttr and cur ~= state.token then break end
+                    state.stamp = os.clock()
+                    if CFG.AutoPrizes or CFG.AutoPass then
+                        local ok, err = pcall(fn)
+                        if not ok then log(name .. " loop error: " .. tostring(err)) end
+                    end
+                    state.stamp = os.clock()
+                    task.wait(waitS)
+                end
+            end)
+            state.running = false
+            if not okRun and not dead() then
+                log(name .. " loop died: " .. tostring(errRun) .. " - watcher will restart")
+            end
+        end)
+    end
+    startInner()
+    task.spawn(function()
+        while true do
+            task.wait(8)
+            if dead() then break end
+            -- A newer load owns the token: stop watching, never revive.
+            local okRun, cur = pcall(function() return LP:GetAttribute("YeonRun") end)
+            if okRun and cur ~= runToken then break end
+            local stale = (not state.running) or (os.clock() - state.stamp > 60)
+            if stale then
+                log(name .. " loop stalled - restarted (heartbeat was stale)")
+                startInner()
+            end
+        end
+    end)
+    return state
+end
+end
+__tail()
+
+-- Prize claims are remote-only and need no position, so they run on
+-- their own loop, independent of the main tick (which onboarding can
+-- own for minutes). The fn gate above uses either toggle because the
+-- starter is shared; each fn self-checks its own toggle.
+Bot.claimLoopStart("prize", "YeonPrizeLoop", claimPrizes, 3)
+Bot.claimLoopStart("pass", "YeonPassLoop", Bot.claimPass, 4)
