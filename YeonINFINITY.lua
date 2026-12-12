@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v39 - admin panel
+--[[ BGSI | YeonINFINITY v40 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -20,6 +20,13 @@
              Daily:    remote "DailyRewardClaimStars" (one login gift per day).
              Playtime: function "ClaimPlaytime", gift index; ready when
                        now - d.PlaytimeRewards.Start >= Gifts[i].Time.
+     Chests: Remote "ClaimChest", chest name, true. World chests ride
+             their cooldowns; key chests (Golden/Royal/Super/Dice/Season/
+             Obby) have none and spend a key, so each key needs its own
+             count check before any send. Peppermint (Christmas event,
+             15m) sits under an EVENT header in the Chests tab, separate
+             from the always-on world chests. The user sets how many
+             keys of each kind to spend; 0 means never spend.
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -36,7 +43,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v39): sectioned plain file; run-token guard, saved
+     Structure (v40): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -87,6 +94,15 @@ local CFG = {
     AutoPlay    = true,
     AutoPass    = true,
     AutoChal    = true,
+    AutoChests  = true,
+    AutoPeppermint = true,
+    -- key chests: spend at most this many stored keys. 0 = never.
+    KeyGolden   = 0,
+    KeyRoyal    = 0,
+    KeySuper    = 0,
+    KeyDice     = 0,
+    KeySeason   = 0,
+    KeyObby     = 0,
     PrizeEvery  = 3,
     SaveSettings = true,
 
@@ -100,11 +116,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v39/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v40/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 39
+local YEON_VERSION = 40
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -145,6 +161,11 @@ function Bot.saveSettings()
             AutoMiles = CFG.AutoMiles, AutoDaily = CFG.AutoDaily,
             AutoPlay = CFG.AutoPlay, AutoPass = CFG.AutoPass,
             AutoChal = CFG.AutoChal, WebhookURL = CFG.WebhookURL,
+            AutoChests = CFG.AutoChests,
+            AutoPeppermint = CFG.AutoPeppermint,
+            KeyCounts = { Golden = CFG.KeyGolden, Royal = CFG.KeyRoyal,
+                          Super = CFG.KeySuper, Dice = CFG.KeyDice,
+                          Season = CFG.KeySeason, Obby = CFG.KeyObby },
             Rarities = CFG.Rarities,
             GiftCDs = Bot.giftCDs,
         })
@@ -172,8 +193,17 @@ function Bot.loadSettings()
         local ic = num(d.Gifts.IdleCycles) if ic and ic >= 1 then CFG.IdleCycles = math.floor(ic) end
     end
     for _, k in ipairs({ "Onboarding", "AutoPickups", "BlockAFK", "AutoPrizes",
-                         "AutoMiles", "AutoDaily", "AutoPlay", "AutoPass", "AutoChal" }) do
+                         "AutoMiles", "AutoDaily", "AutoPlay", "AutoPass", "AutoChal",
+                         "AutoChests", "AutoPeppermint" }) do
         local b = bool(d[k]) if b ~= nil then CFG[k] = b end
+    end
+    if type(d.KeyCounts) == "table" then
+        local km = { Golden = "KeyGolden", Royal = "KeyRoyal", Super = "KeySuper",
+                     Dice = "KeyDice", Season = "KeySeason", Obby = "KeyObby" }
+        for tag, cfgKey in pairs(km) do
+            local n = tonumber(d.KeyCounts[tag])
+            if n then CFG[cfgKey] = math.clamp(math.floor(n), 0, 999) end
+        end
     end
     if type(d.WebhookURL) == "string" then CFG.WebhookURL = d.WebhookURL end
     if type(d.Rarities) == "table" then
@@ -988,6 +1018,37 @@ local passLbl = infoLabel(passPage, "pass: reading data", 18)
 caption(passPage, "CHALLENGES (live list)")
 local chalLbl = infoLabel(passPage, "challenges: reading data", 64)
 local passNowBtn = button(passPage, "CHECK PASS NOW", COL.btn, function() end)
+
+--------------------------------------------------------------------- chests tab
+-- World chests (cooldown, free when ready) under one master toggle.
+-- Peppermint is a Christmas-event chest, so it sits under its own EVENT
+-- header here, kept apart from the always-on world chests. Key chests
+-- need a stored key each; the counts start at 0 (never spend) - the user
+-- raises them when they want keys spent. The bot also checks the fresh
+-- key count in LocalData before any send and never sends at zero.
+addTab("Chests")
+local chestPage = Tab.Chests.page
+chestToggle = row(chestPage, "Auto claim all chests", CFG.AutoChests, function(v) CFG.AutoChests = v; Bot.saveSettings() end)
+caption(chestPage, "WORLD CHESTS")
+local chestWorldLbl = infoLabel(chestPage, "world chests: reading data", 62)
+caption(chestPage, "RIFT + KEY CHESTS (need keys)")
+local chestKeyLbl = infoLabel(chestPage, "key chests: reading data", 92)
+caption(chestPage, "EVENT - CHRISTMAS")
+pepToggle = row(chestPage, "Auto claim Peppermint chest", CFG.AutoPeppermint, function(v) CFG.AutoPeppermint = v; Bot.saveSettings() end)
+local chestPepLbl = infoLabel(chestPage, "peppermint: reading data", 32)
+spacer(chestPage, 2)
+caption(chestPage, "KEYS TO SPEND (0 = never)")
+field(chestPage, "Golden keys", CFG.KeyGolden, function(s) local n = tonumber(s); if n then CFG.KeyGolden = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Royal keys", CFG.KeyRoyal, function(s) local n = tonumber(s); if n then CFG.KeyRoyal = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Super keys", CFG.KeySuper, function(s) local n = tonumber(s); if n then CFG.KeySuper = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Dice keys", CFG.KeyDice, function(s) local n = tonumber(s); if n then CFG.KeyDice = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Season keys", CFG.KeySeason, function(s) local n = tonumber(s); if n then CFG.KeySeason = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Obby keys", CFG.KeyObby, function(s) local n = tonumber(s); if n then CFG.KeyObby = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+chestNowBtn = button(chestPage, "CHECK CHESTS NOW", COL.btn, function()
+    if dead() then return end
+    Bot.chestCheck()
+end)
+local _chestSeed = pcall(function() if Bot.chestLine then Bot.chestLine() end end)
 
 -- Webhook
 addTab("Webhook")
@@ -3539,6 +3600,7 @@ local function tick(my)
     if Rw.labelAt < os.clock() then
         Rw.labelAt = os.clock() + 3
         passLine()
+        if Bot.chestLine then pcall(Bot.chestLine) end
     end
     return #list, ready
 end
@@ -3707,6 +3769,216 @@ passLine()
 -- logs it. Stale-stamp logging IS the heartbeat: while it is quiet,
 -- both loops are alive. A forced dead thread must never revive: both
 -- the watcher and the loop check dead() and the token first.
+--------------------------------------------------------------------- chests
+-- Remote-only claim loop, same shape as the pass loop. World chests:
+-- ClaimChest(name, true), then the full cooldown runs here so a cold
+-- chest never gets a repeat send or a repeat log. Peppermint is a
+-- world chest too but gated by its own EVENT toggle. Key chests have
+-- no cooldown in the game, so the per-key CFG counts plus a fresh
+-- LocalData key-count check gate every send; at zero keys the chest is
+-- skipped quietly. If the field name is still unconfirmed the count
+-- reads nil and the send is skipped, never guessed.
+Bot.chests = Bot.chests or {}
+Bot.chests.diag = Bot.chests.diag or false
+Bot.chests.nextAt = Bot.chests.nextAt or {}
+Bot.chests.tries = Bot.chests.tries or {}
+Bot.chests.keySeen = Bot.chests.keySeen or {}
+
+local CHEST_WORLD = {
+    { name = "Giant Chest",     cd = 900 },
+    { name = "Void Chest",      cd = 2400 },
+    { name = "Infinity Chest",  cd = 2040 },
+    { name = "Ticket Chest",    cd = 1800 },
+    { name = "Halloween Chest", cd = 5400 },
+}
+local CHEST_PEP = { name = "Peppermint Chest", cd = 900 }
+local CHEST_KEY = {
+    { name = "Golden Chest", cfg = "KeyGolden", burst = 5 },
+    { name = "Royal Chest",  cfg = "KeyRoyal",  burst = 3 },
+    { name = "Super Chest",  cfg = "KeySuper",  burst = 3 },
+    { name = "Dice Chest",   cfg = "KeyDice",   burst = 3 },
+    { name = "Season Chest", cfg = "KeySeason", burst = 3 },
+    { name = "Easy Obby Chest", cfg = "KeyObby", burst = 1 },
+    { name = "Medium Obby Chest", cfg = "KeyObby", burst = 1 },
+    { name = "Hard Obby Chest", cfg = "KeyObby", burst = 1 },
+}
+
+local function chestLeft(name)
+    return math.max(0, math.floor((Bot.chests.nextAt[name] or 0) - os.clock() + 0.5))
+end
+
+local function chestDur(sec)
+    sec = math.max(0, math.floor(sec + 0.5))
+    if sec < 60 then return sec .. "s" end
+    return math.floor(sec / 60) .. "m " .. (sec % 60) .. "s"
+end
+
+local function chestKeyCount(c)
+    local d = playerData()
+    if type(d) ~= "table" then return nil end
+    local fields = {
+        Golden = { "GoldenKeys", "GoldenKey", "GoldenKeyCount" },
+        Royal = { "RoyalKeys", "RoyalKey", "RoyalKeyCount" },
+        Super = { "SuperKeys", "SuperKey", "SuperKeyCount" },
+        Dice = { "DiceKeys", "DiceKey", "DiceKeyCount" },
+        Season = { "SeasonKeys", "SeasonKey", "SeasonKeyCount" },
+        Obby = { "ObbyKeys", "ObbyKey", "EasyObbyKeys", "EasyObbyKey" },
+    }
+    local tag = nil
+    if c.cfg == "KeyGolden" then tag = "Golden"
+    elseif c.cfg == "KeyRoyal" then tag = "Royal"
+    elseif c.cfg == "KeySuper" then tag = "Super"
+    elseif c.cfg == "KeyDice" then tag = "Dice"
+    elseif c.cfg == "KeySeason" then tag = "Season"
+    elseif c.cfg == "KeyObby" then tag = "Obby" end
+    if not tag then return nil end
+    for _, f in ipairs(fields[tag]) do
+        local v = d[f]
+        if type(v) == "number" then return v, f end
+        if type(v) == "table" then
+            for kk, vv in pairs(v) do
+                if type(vv) == "number" and tostring(kk):lower():find(tag:lower()) then return vv, f .. "." .. tostring(kk) end
+            end
+        end
+    end
+    -- Fallback: any top-level LocalData field that contains both the
+    -- tag and "key" and holds a number. Unconfirmed field shapes are
+    -- reported once in the log, never spent from blindly: v40 logs the
+    -- closest matches so the field can be pinned on the next version.
+    return nil
+end
+
+local function chestKeyDiag(d)
+    if type(d) ~= "table" then return end
+    local hits = {}
+    for k, v in pairs(d) do
+        if type(k) == "string" and k:lower():find("key") and type(v) == "number" then
+            hits[#hits + 1] = k .. "=" .. tostring(v)
+        end
+    end
+    table.sort(hits)
+    if #hits > 0 then
+        log("chest diag: LocalData key fields: " .. table.concat(hits, ", "))
+    else
+        log("chest diag: no key fields in LocalData (scanning nested tables)")
+        for k, v in pairs(d) do
+            if type(v) == "table" then
+                for k2, v2 in pairs(v) do
+                    if type(k2) == "string" and k2:lower():find("key") and type(v2) == "number" then
+                        hits[#hits + 1] = k .. "." .. k2 .. "=" .. tostring(v2)
+                    end
+                end
+            end
+        end
+        table.sort(hits)
+        if #hits > 0 then log("chest diag: nested key fields: " .. table.concat(hits, ", ")) end
+    end
+end
+
+function Bot.chestSendWorld(c, label)
+    local now = os.clock()
+    if (Bot.chests.nextAt[c.name] or 0) > now then return end
+    Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + 1
+    if fire("ClaimChest", c.name, true) then
+        Bot.chests.nextAt[c.name] = now + c.cd
+        log(("%s claimed via ClaimChest(%s, true) | cooldown %s | try %d"):format(label or "chest", c.name, chestDur(c.cd), Bot.chests.tries[c.name]))
+    else
+        Bot.chests.nextAt[c.name] = now + 60
+        log(("chest send FAILED %s - retry in 60s"):format(c.name))
+    end
+end
+
+function Bot.claimChests()
+    if not CFG.AutoChests then return end
+    if dead() then return end
+    local now = os.clock()
+    for _, c in ipairs(CHEST_WORLD) do
+        Bot.chestSendWorld(c, "world chest")
+    end
+    if CFG.AutoPeppermint and (Bot.chests.nextAt[CHEST_PEP.name] or 0) <= now then
+        Bot.chestSendWorld(CHEST_PEP, "event chest")
+    end
+    -- Key chests: gated by CFG counts and a fresh key-count read.
+    -- chestKeyCount returns nil until the LocalData field is pinned;
+    -- then the chest is skipped quietly (no send, no repeat log).
+    if not Bot.chests.diag then
+        Bot.chests.diag = true
+        local d = playerData()
+        chestKeyDiag(d)
+        -- One-time world scan: log every chest-shaped model so the
+        -- spawn names and positions can be confirmed live.
+        local found = {}
+        for _, inst in ipairs(WS:GetDescendants()) do
+            local nm = inst.Name
+            if inst:IsA("Model") and nm:lower():find("chest") then
+                local p = nil
+                pcall(function() p = inst:GetPivot().Position end)
+                found[#found + 1] = nm .. " @" .. (p and tostring(p) or "?")
+            end
+        end
+        if #found > 0 then
+            log("chest diag: chest models in world: " .. table.concat(found, ", "))
+        else
+            log("chest diag: no chest models found in world (rift chests spawn later)")
+        end
+    end
+    for _, c in ipairs(CHEST_KEY) do
+        local limit = CFG[c.cfg] or 0
+        if limit > 0 and (Bot.chests.nextAt[c.name] or 0) <= now then
+            local have, fname = chestKeyCount(c)
+            if have == nil then
+                if not Bot.chests.keySeen[c.cfg] then
+                    Bot.chests.keySeen[c.cfg] = true
+                    log(("chest key field unknown for %s - check the diag line above"):format(c.name))
+                end
+            elseif have <= 0 then
+                if not Bot.chests.keySeen[c.cfg] then
+                    Bot.chests.keySeen[c.cfg] = true
+                    log(("chest %s: 0 keys in %s - skipping"):format(c.name, fname or "?"))
+                end
+            else
+                Bot.chests.keySeen[c.cfg] = nil
+                local spend = math.min(limit, have, c.burst)
+                for _ = 1, spend do
+                    fire("ClaimChest", c.name, true)
+                end
+                Bot.chests.nextAt[c.name] = os.clock() + 20
+                Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + spend
+                log(("key chest sent %s x%d via ClaimChest(%s, true) | keys %d (%s), cap %d"):format(c.name, spend, c.name, have, fname or "?", limit))
+            end
+        end
+    end
+end
+
+function Bot.chestLine()
+    local rows = {}
+    for _, c in ipairs(CHEST_WORLD) do
+        rows[#rows + 1] = ("%s: %s"):format(c.name, chestLeft(c.name) > 0 and ("ready in " .. chestDur(chestLeft(c.name))) or "ready")
+    end
+    chestWorldLbl.Text = table.concat(rows, "\n")
+    local krows = {}
+    for _, c in ipairs(CHEST_KEY) do
+        local have, fname = chestKeyCount(c)
+        krows[#krows + 1] = ("%s: cap %d, keys %s"):format(c.name, CFG[c.cfg] or 0, have == nil and "?" or tostring(have))
+    end
+    chestKeyLbl.Text = table.concat(krows, "\n")
+    chestPepLbl.Text = CFG.AutoPeppermint
+        and (chestLeft(CHEST_PEP.name) > 0 and ("ready in " .. chestDur(chestLeft(CHEST_PEP.name))) or "ready")
+        or "peppermint: off (EVENT toggle)"
+end
+
+function Bot.chestCheck()
+    Bot.claimChests()
+    Bot.chestLine()
+    local bits = {}
+    for _, c in ipairs(CHEST_WORLD) do
+        bits[#bits + 1] = c.name .. " t-" .. chestDur(chestLeft(c.name))
+    end
+    bits[#bits + 1] = "Peppermint t-" .. chestDur(chestLeft(CHEST_PEP.name))
+    log("CHECK CHESTS | " .. table.concat(bits, " | ") .. " | diag " .. tostring(Bot.chests.diag))
+    setFooter("chests checked")
+end
+
 function Bot.claimLoopStart(name, tokenAttr, fn, waitS)
     local state = { stamp = 0, token = nil, running = false }
     local function startInner()
@@ -3720,7 +3992,7 @@ function Bot.claimLoopStart(name, tokenAttr, fn, waitS)
                     local okAttr, cur = pcall(function() return LP:GetAttribute(tokenAttr) end)
                     if okAttr and cur ~= state.token then break end
                     state.stamp = os.clock()
-                    if CFG.AutoPrizes or CFG.AutoPass then
+                    if CFG.AutoPrizes or CFG.AutoPass or CFG.AutoChests then
                         local ok, err = pcall(fn)
                         if not ok then log(name .. " loop error: " .. tostring(err)) end
                     end
@@ -3760,3 +4032,4 @@ __tail()
 -- starter is shared; each fn self-checks its own toggle.
 Bot.claimLoopStart("prize", "YeonPrizeLoop", claimPrizes, 3)
 Bot.claimLoopStart("pass", "YeonPassLoop", Bot.claimPass, 4)
+Bot.claimLoopStart("chest", "YeonChestLoop", Bot.claimChests, 5)
