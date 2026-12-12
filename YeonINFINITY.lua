@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v66 - admin panel
+--[[ BGSI | YeonINFINITY v67 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -160,6 +160,18 @@ Rift walk now lands IN FRONT: prompt + modelLook*(-7) + up 3, 5 studs
 from prompt, dist measured to prompt. Ticket Chest sandwich: its own
 thin Part (4x0.1x2, collide) is the park ray top, so goTo lands the
 player inside it; world walks now add +3 up over the chest part.
+v67 (Studio probes 66-68): Present Rain. PresentRainUtil:
+SPAWN_EVERY=3600, GetTimeUntilNextRain from Time.now(); markers
+live in workspace.Markers.PresentRain (name=id, attrs Origin/
+Target/Index/Scale/FallDuration); the game frame clones
+Assets.Pickups Gift<Index> into workspace.Rendered.PresentRain
+and on Touched fires CollectPresentRain(id). The event fires
+hourly at top of hour. New Event-tab toggle AutoPresentRain
+(default on, saved). A background loop reads the markers:
+each new id gets logged with its fall time, the player is
+teleported onto the falling box track (Origin->Target) and
+CollectPresentRain(id) is sent, then the local counter rises.
+No marker = no action. Boxes that land are left to expire.
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -176,7 +188,7 @@ player inside it; world walks now add +3 up over the chest part.
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v66): sectioned plain file; run-token guard, saved
+     Structure (v67): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -228,6 +240,7 @@ local CFG = {
     AutoPass    = true,
     AutoChal    = true,
     AutoChests  = true,
+    AutoPresentRain = true,
     AutoPeppermint = true,
     KeyNoLimit  = false,
     -- key chests: spend at most this many stored keys. 0 = never.
@@ -252,11 +265,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v66/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v67/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 66
+local YEON_VERSION = 67
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -298,6 +311,7 @@ function Bot.saveSettings()
             AutoPlay = CFG.AutoPlay, AutoPass = CFG.AutoPass,
             AutoChal = CFG.AutoChal, WebhookURL = CFG.WebhookURL,
             AutoChests = CFG.AutoChests,
+            AutoPresentRain = CFG.AutoPresentRain,
             AutoPeppermint = CFG.AutoPeppermint,
             KeyNoLimit = CFG.KeyNoLimit,
             KeyCounts = { Golden = CFG.KeyGolden, Royal = CFG.KeyRoyal,
@@ -333,7 +347,7 @@ function Bot.loadSettings()
     end
     for _, k in ipairs({ "Onboarding", "AutoPickups", "BlockAFK", "AutoPrizes",
                          "AutoMiles", "AutoDaily", "AutoPlay", "AutoPass", "AutoChal",
-                         "AutoChests", "AutoPeppermint",
+                         "AutoChests", "AutoPeppermint", "AutoPresentRain",
                          "KeyNoLimit" }) do
         local b = bool(d[k]) if b ~= nil then CFG[k] = b end
     end
@@ -1122,6 +1136,9 @@ field(eventPage, "Stand height above pad (studs)", CFG.StandOffset, function(s)
     local n = tonumber(s)
     if n then CFG.StandOffset = n Bot.saveSettings() end
 end)
+rainToggle = row(eventPage, "Auto collect Present Rain giftboxes", CFG.AutoPresentRain, function(v) CFG.AutoPresentRain = v; Bot.saveSettings() end)
+rainLbl = infoLabel(eventPage, "present rain: -", 18)
+spacer(eventPage, 4)
 field(eventPage, "Idle stop after N scans", CFG.IdleCycles, function(s)
     local n = tonumber(s)
     if n and n >= 1 then CFG.IdleCycles = math.floor(n) Bot.saveSettings() end
@@ -4782,6 +4799,82 @@ function Bot.chestCheck()
     setFooter("chests checked")
 end
 
+-- Present Rain collector (v67). Markers in workspace.Markers.PresentRain
+-- carry Origin/Target/Index/Scale/FallDuration attrs; the game frame
+-- shows the popup from the "PresentRain" event key. We read markers
+-- directly, teleport onto each falling box, and send the same
+-- CollectPresentRain(id) the Touched handler sends.
+Bot.rainSeen = Bot.rainSeen or {}
+Bot.rainGot = 0
+local function rainFolder()
+    return WS:FindFirstChild("Markers") and WS.Markers:FindFirstChild("PresentRain") or nil
+end
+local function rainUntilNext()
+    local n = chestNow()
+    if type(n) ~= "number" then return nil end
+    return math.max(0, (math.floor(n / 3600) + 1) * 3600 - n)
+end
+local function rainStatus(txt)
+    pcall(function() if rainLbl then rainLbl.Text = txt end end)
+end
+function Bot.claimPresentRain()
+    if not CFG.AutoPresentRain then
+        rainStatus("present rain: off")
+        return
+    end
+    if dead() then return end
+    local folder = rainFolder()
+    local untilNext = rainUntilNext()
+    if untilNext ~= nil then
+        local mm = math.floor(untilNext / 60)
+        local ss = math.floor(untilNext % 60)
+        rainStatus(("present rain: next in %02d:%02d | got %d"):format(mm, ss, Bot.rainGot or 0))
+    end
+    if not folder then return end
+    local kids = folder:GetChildren()
+    if #kids == 0 then return end
+    -- One rain burst per hour, logged once per marker id.
+    for _, mk in ipairs(kids) do
+        local id = mk.Name
+        if not Bot.rainSeen[id] then
+            Bot.rainSeen[id] = true
+            local origin = mk:GetAttribute("Origin")
+            local target = mk:GetAttribute("Target")
+            local dur = tonumber(mk:GetAttribute("FallDuration")) or 3
+            local idx = mk:GetAttribute("Index")
+            log(("present rain marker %s | index=%s fall=%.1fs origin=%s target=%s"):format(
+                tostring(id), tostring(idx), dur,
+                origin and tostring(origin) or "?", target and tostring(target) or "?"))
+            -- Teleport onto the falling track, then collect. The box
+            -- falls Origin -> Target over FallDuration seconds.
+            local sent = false
+            if typeof(target) == "Vector3" then
+                Bot.moveUntil = os.clock() + 10
+                Bot.moveOwner = "rain"
+                Bot.moveWhy = "present rain"
+                Bot.moveBypass = true
+                pcall(function()
+                    local char = LP.Character
+                    if char then char:PivotTo(CFrame.new(target + Vector3.new(0, 2, 0))) end
+                end)
+                Bot.moveBypass = false
+                task.wait(0.25)
+                sent = fire("CollectPresentRain", id)
+                task.wait(0.25)
+                if Bot.moveOwner == "rain" then Bot.moveUntil = 0 Bot.moveOwner = nil end
+            else
+                sent = fire("CollectPresentRain", id)
+            end
+            if sent then
+                Bot.rainGot = (Bot.rainGot or 0) + 1
+                log(("present rain collected %s | total %d"):format(tostring(id), Bot.rainGot))
+            else
+                log(("present rain COLLECT FAILED %s | fireOk=false"):format(tostring(id)))
+            end
+        end
+    end
+end
+
 function Bot.claimLoopStart(name, tokenAttr, fn, waitS)
     local state = { stamp = 0, token = nil, running = false }
     local function startInner()
@@ -4795,7 +4888,7 @@ function Bot.claimLoopStart(name, tokenAttr, fn, waitS)
                     local okAttr, cur = pcall(function() return LP:GetAttribute(tokenAttr) end)
                     if okAttr and cur ~= state.token then break end
                     state.stamp = os.clock()
-                    if CFG.AutoPrizes or CFG.AutoPass or CFG.AutoChests then
+                    if CFG.AutoPrizes or CFG.AutoPass or CFG.AutoChests or CFG.AutoPresentRain then
                         local ok, err = pcall(fn)
                         if not ok then log(name .. " loop error: " .. tostring(err)) end
                         -- Lock safety (v62): only the chest pass clears, only its own lock.
@@ -4838,3 +4931,4 @@ __tail()
 Bot.claimLoopStart("prize", "YeonPrizeLoop", claimPrizes, 3)
 Bot.claimLoopStart("pass", "YeonPassLoop", Bot.claimPass, 4)
 Bot.claimLoopStart("chest", "YeonChestLoop", Bot.claimChests, 5)
+Bot.claimLoopStart("rain", "YeonRainLoop", Bot.claimPresentRain, 2)
