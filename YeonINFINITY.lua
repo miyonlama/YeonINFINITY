@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v49 - admin panel
+--[[ BGSI | YeonINFINITY v50 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -67,7 +67,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v49): sectioned plain file; run-token guard, saved
+     Structure (v50): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -144,11 +144,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v49/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v50/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 49
+local YEON_VERSION = 50
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -3866,6 +3866,26 @@ local CHEST_KEY = {
     { name = "Hard Obby Chest", cfg = "KeyObbyHard", burst = 1 },
 }
 
+-- Game-clock now, same clock the game uses for Cooldowns values
+-- (shared Time util now()). Falls back to os.time when unavailable.
+local function chestNow()
+    if not TimeUtilNow then return os.time() end
+    local ok, v = pcall(TimeUtilNow)
+    if ok and type(v) == "number" then return v end
+    return os.time()
+end
+
+-- Ready-at time for a cooldown chest, straight from the game data.
+-- Cooldowns[name] holds the ready-at time in game-clock seconds
+-- (PhysicalItem.Chest reads it the same way). nil = not cooling.
+local function chestReadyAt(name)
+    local d = playerData()
+    if type(d) ~= "table" or type(d.Cooldowns) ~= "table" then return nil end
+    local v = d.Cooldowns[name]
+    if type(v) == "number" then return v end
+    return nil
+end
+
 local function chestLeft(name)
     -- Game time first: Cooldowns[name] is the ready-at time, so a
     -- chest the game calls ready shows ready here even if a local
@@ -3889,26 +3909,6 @@ end
 -- Chest cooldowns are not read from here yet (local timers in
 -- Bot.chests.nextAt stay the gate); this only finds the field
 -- names and values so they can be pinned on a later version.
--- Game-clock now, same clock the game uses for Cooldowns values
--- (shared Time util now()). Falls back to os.time when unavailable.
-local function chestNow()
-    if not TimeUtilNow then return os.time() end
-    local ok, v = pcall(TimeUtilNow)
-    if ok and type(v) == "number" then return v end
-    return os.time()
-end
-
--- Ready-at time for a cooldown chest, straight from the game data.
--- Cooldowns[name] holds the ready-at time in game-clock seconds
--- (PhysicalItem.Chest reads it the same way). nil = not cooling.
-local function chestReadyAt(name)
-    local d = playerData()
-    if type(d) ~= "table" or type(d.Cooldowns) ~= "table" then return nil end
-    local v = d.Cooldowns[name]
-    if type(v) == "number" then return v end
-    return nil
-end
-
 local function chestCdDiag(d)
     if type(d) ~= "table" then return end
     if type(d.Cooldowns) == "table" then
