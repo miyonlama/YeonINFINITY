@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v54 - admin panel
+--[[ BGSI | YeonINFINITY v55 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -70,7 +70,11 @@
              ONE ClaimChest(name), re-read keys; repeat only
              after a spent key proves the open. A reject now
              names its exact point: no model / dist>20 / no key
-             spent / cooldown set.
+             spent / cooldown set. v55: world chests prove the
+             same way (BEFORE keys/cooldown, walk, dist gate,
+             ONE send, background re-check of THIS chest's
+             Cooldowns entry) in their own thread, so the proof
+             wait never blocks the other chest checks.
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -87,7 +91,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v54): sectioned plain file; run-token guard, saved
+     Structure (v55): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -163,11 +167,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v54/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v55/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 54
+local YEON_VERSION = 55
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -4035,7 +4039,12 @@ local function chestPathMine(path, c)
     local pl = tostring(path):lower()
     local mine = chestMyTokens(c)
     for _, t in ipairs(mine) do
-        if t ~= "" and pl:find(t, 1, true) then return true end
+        -- Whole token only: "icy" must not match inside
+        -- "infinity" (v54 log: Ticket/Infinity "claimed" on the
+        -- Icy Chest cooldown change). Borders are non-letters.
+        if t ~= "" and pl:find("[^%a]" .. t .. "[^%a]") then return true end
+        if t ~= "" and (pl:sub(1, #t + 1) == t .. "." or pl == t) then return true end
+        if t ~= "" and pl:sub(-(#t)) == t then return true end
     end
     if pl:find("chest", 1, true) then
         -- Generic chest field: counts only if no OTHER chest token
@@ -4149,7 +4158,8 @@ local function chestConfirmBg(c, label, before, isKey, spend)
                     else
                         Bot.chests.nextAt[c.name] = os.clock() + 60
                     end
-                    log(("chest NOT confirmed %s (sent, no chest field change) | try %d"):format(c.name, Bot.chests.tries[c.name] or 0))
+                    local cd3 = ra2 ~= nil and ("cdLeft=" .. math.max(0, math.floor(ra2 - chestNow()))) or "cd=none"
+                    log(("world chest REJECT %s | no Cooldowns rise for THIS chest after send | %s | try %d"):format(c.name, cd3, Bot.chests.tries[c.name] or 0))
                 end
             end
         end)
@@ -4225,24 +4235,34 @@ function Bot.chestSendWorld(c, label)
         end
     end
     if (Bot.chests.nextAt[c.name] or 0) > now then return end
-    -- Prompt path needs the player at the chest (game: nearest
-    -- chest within 20 studs). Walk to the exact Part first.
+    if Bot.chests.confirming[c.name] then return end
+    -- PROOF (v55), same shape as key chests: log BEFORE, walk,
+    -- dist gate, send ONE, re-check THIS chest's Cooldowns entry.
+    -- The re-check wait runs in the background thread, so this
+    -- loop moves straight on to the next chest check.
+    local raB = chestReadyAt(c.name)
+    local cdB = raB ~= nil and ("cdLeft=" .. math.max(0, math.floor(raB - chestNow()))) or "cd=none"
+    log(("world chest proof %s BEFORE | %s | try %d"):format(c.name, cdB, (Bot.chests.tries[c.name] or 0) + 1))
     local dist = chestGoTo(chestFindWorld(c.name))
-    Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + 1
-    local before = chestFieldSnap(c)
-    if not fire("ClaimChest", c.name) then
-        Bot.chests.nextAt[c.name] = now + 60
-        log(("chest send FAILED %s - retry in 60s"):format(c.name))
+    log(("world chest proof %s AFTER WALK | dist=%s"):format(c.name, dist ~= nil and tostring(math.floor(dist)) or "?"))
+    if dist == nil or dist > 20 then
+        log(("world chest REJECT %s | dist %s > 20 (prompt range) - not sent"):format(c.name, dist ~= nil and tostring(math.floor(dist)) or "?"))
+        Bot.chests.nextAt[c.name] = os.clock() + 60
         return
     end
-    -- Sent does not mean claimed. Local cooldown starts now either
-    -- way, so a cold chest gets no repeat send. Confirm runs in the
-    -- background (chestFieldSnap/chestChange) so this loop can send
-    -- the next chest at once instead of waiting ~3s here.
+    local before = chestFieldSnap(c)
+    Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + 1
+    local sentOne = fire("ClaimChest", c.name)
+    log(("world chest proof %s SENT via ClaimChest(%s) | fireOk=%s"):format(c.name, c.name, tostring(sentOne)))
+    if not sentOne then
+        Bot.chests.nextAt[c.name] = now + 60
+        log(("world chest REJECT %s | local send failed (no remote)"):format(c.name))
+        return
+    end
     -- Local timer is only a fallback until fresh data lands; the
-    -- background confirm re-syncs it from Cooldowns when it proves.
+    -- background proof re-syncs it from Cooldowns on a real rise
+    -- of THIS chest's entry (whole-token match, v55).
     Bot.chests.nextAt[c.name] = os.clock() + c.cd
-    log(("chest sent %s via ClaimChest(%s) | dist %s | try %d | confirm in background (chest fields only)"):format(c.name, c.name, dist ~= nil and tostring(math.floor(dist)) or "?", Bot.chests.tries[c.name]))
     chestConfirmBg(c, label, before, false, nil)
 end
 
