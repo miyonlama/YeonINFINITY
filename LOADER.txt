@@ -1,6 +1,6 @@
 -- YeonINFINITY loader. Shows every load or run error on screen.
 do
-	local URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v50/YeonINFINITY.lua"
+	local URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v51/YeonINFINITY.lua"
 	local function show(title, msg, hold)
 		title = tostring(title)
 		msg = tostring(msg or "")

@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v50 - admin panel
+--[[ BGSI | YeonINFINITY v51 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -36,8 +36,9 @@
              LocalData.Powerups[powerup name]. Send only when ready.
              Season Chest costs Season Key (EventChests). Each obby
              chest has its own key (Easy/Medium/Hard Obby Key, Obbys).
-             Halloween Chest is an event chest (3h, changelog 76) - it
-             sits under the Peppermint event toggle, not world chests.
+             Halloween Chest removed in v51: the Halloween event is
+             over, the chest has no data entry and every send went
+             unconfirmed, so its toggle, label and sends are gone.
              Rift chests spawn per world in workspace.Rendered.Rifts;
              key sends fire only for a rift actually present there
              (children read live, World attribute vs player world).
@@ -67,7 +68,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v50): sectioned plain file; run-token guard, saved
+     Structure (v51): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -120,7 +121,6 @@ local CFG = {
     AutoChal    = true,
     AutoChests  = true,
     AutoPeppermint = true,
-    AutoHalloween = true,
     KeyNoLimit  = false,
     -- key chests: spend at most this many stored keys. 0 = never.
     KeyGolden   = 0,
@@ -144,11 +144,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v50/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v51/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 50
+local YEON_VERSION = 51
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -191,7 +191,6 @@ function Bot.saveSettings()
             AutoChal = CFG.AutoChal, WebhookURL = CFG.WebhookURL,
             AutoChests = CFG.AutoChests,
             AutoPeppermint = CFG.AutoPeppermint,
-            AutoHalloween = CFG.AutoHalloween,
             KeyNoLimit = CFG.KeyNoLimit,
             KeyCounts = { Golden = CFG.KeyGolden, Royal = CFG.KeyRoyal,
                           Super = CFG.KeySuper, Dice = CFG.KeyDice,
@@ -226,7 +225,7 @@ function Bot.loadSettings()
     end
     for _, k in ipairs({ "Onboarding", "AutoPickups", "BlockAFK", "AutoPrizes",
                          "AutoMiles", "AutoDaily", "AutoPlay", "AutoPass", "AutoChal",
-                         "AutoChests", "AutoPeppermint", "AutoHalloween",
+                         "AutoChests", "AutoPeppermint",
                          "KeyNoLimit" }) do
         local b = bool(d[k]) if b ~= nil then CFG[k] = b end
     end
@@ -1084,9 +1083,7 @@ caption(chestPage, "RIFT + KEY CHESTS (need keys)")
 local chestKeyLbl = infoLabel(chestPage, "key chests: reading data", 92)
 caption(chestPage, "EVENT - CHRISTMAS")
 pepToggle = row(chestPage, "Auto claim Peppermint chest", CFG.AutoPeppermint, function(v) CFG.AutoPeppermint = v; Bot.saveSettings() end)
-local chestPepLbl = infoLabel(chestPage, "peppermint: reading data", 32)
-local chestHalLbl = infoLabel(chestPage, "halloween: reading data", 32)
-halToggle = row(chestPage, "Auto claim Halloween chest (event)", CFG.AutoHalloween, function(v) CFG.AutoHalloween = v; Bot.saveSettings() end)
+local chestPepLbl = infoLabel(chestPage, "peppermint: reading data", 18)
 spacer(chestPage, 2)
 caption(chestPage, "KEYS TO SPEND (0 = never)")
 keyNoLimitToggle = row(chestPage, "No limit (ignore caps, spend any keys)", CFG.KeyNoLimit, function(v) CFG.KeyNoLimit = v; Bot.saveSettings() end)
@@ -3850,11 +3847,6 @@ local CHEST_WORLD = {
     { name = "Icy Chest",       cd = 1800 },
 }
 local CHEST_PEP = { name = "Peppermint Chest", cd = 1800 }
--- Halloween Chest is an event chest (changelog: claimed every 3 hours
--- in the Halloween Event). It is not in Shared.Data.Chests, so its
--- Cooldowns entry may be absent outside the event; the local fallback
--- is 3h. Gated by the same event toggle area as Peppermint below.
-local CHEST_HAL = { name = "Halloween Chest", cd = 10800 }
 local CHEST_KEY = {
     { name = "Golden Chest", cfg = "KeyGolden", burst = 5 },
     { name = "Royal Chest",  cfg = "KeyRoyal",  burst = 3 },
@@ -4007,7 +3999,7 @@ end
 -- logs matching fields so they can be pinned later. Until a field
 -- changes, the log stays at "NOT confirmed" - never a false claimed.
 local CHEST_TOKENS = { "giant", "void", "infinity", "ticket", "peppermint",
-    "halloween", "golden", "royal", "super", "dice", "season", "obby",
+    "golden", "royal", "super", "dice", "season", "obby",
     "easy", "medium", "hard", "christmas" }
 
 local function chestMyTokens(c)
@@ -4128,7 +4120,7 @@ local function chestConfirmBg(c, label, before, isKey, spend)
                     log(("key chest NOT confirmed %s (sent, no chest field change)"):format(c.name))
                 else
                     -- Not proved: never keep the full guessed
-                    -- cooldown (Infinity/Ticket/Icy/Halloween have
+                    -- cooldown (Infinity/Ticket/Icy have
                     -- no Cooldowns entry, so the timer showed a
                     -- fake 30m/3h). Sync to game time if it runs,
                     -- else retry in 60s.
@@ -4247,9 +4239,6 @@ function Bot.claimChests()
     end
     if CFG.AutoPeppermint and (Bot.chests.nextAt[CHEST_PEP.name] or 0) <= now then
         Bot.chestSendWorld(CHEST_PEP, "event chest")
-    end
-    if CFG.AutoHalloween and (Bot.chests.nextAt[CHEST_HAL.name] or 0) <= now then
-        Bot.chestSendWorld(CHEST_HAL, "event chest")
     end
     -- Key chests: gated by CFG caps and a fresh Powerups key read.
     -- chestKeyCount is pinned to LocalData.Powerups[key name];
@@ -4394,11 +4383,8 @@ function Bot.chestLine()
     end
     chestKeyLbl.Text = table.concat(krows, "\n")
     chestPepLbl.Text = CFG.AutoPeppermint
-        and (chestLeft(CHEST_PEP.name) > 0 and ("ready in " .. chestDur(chestLeft(CHEST_PEP.name))) or "ready")
+        and ("peppermint: " .. (chestLeft(CHEST_PEP.name) > 0 and ("ready in " .. chestDur(chestLeft(CHEST_PEP.name))) or "ready"))
         or "peppermint: off (EVENT toggle)"
-    chestHalLbl.Text = CFG.AutoHalloween
-        and (chestLeft(CHEST_HAL.name) > 0 and ("ready in " .. chestDur(chestLeft(CHEST_HAL.name))) or "ready")
-        or "halloween: off (EVENT toggle)"
 end
 
 function Bot.chestCheck()
@@ -4409,7 +4395,6 @@ function Bot.chestCheck()
         bits[#bits + 1] = c.name .. " t-" .. chestDur(chestLeft(c.name))
     end
     bits[#bits + 1] = "Peppermint t-" .. chestDur(chestLeft(CHEST_PEP.name))
-    bits[#bits + 1] = "Halloween t-" .. chestDur(chestLeft(CHEST_HAL.name))
     local riftBits = {}
     local riftNow = chestRiftPresent()
     if riftNow then
