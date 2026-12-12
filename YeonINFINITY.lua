@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v51 - admin panel
+--[[ BGSI | YeonINFINITY v52 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -51,7 +51,17 @@
              KeyNoLimit ignores the KEYS TO SPEND caps (spends when
              keys > 0). Timers read the Cooldowns ready-at time
              first; an unconfirmed send retries in 60s, never the
-             full guessed cooldown.
+             full guessed cooldown. v52 (Studio audit): world
+             chests are Parts in workspace.Rendered.Chests and
+             rift chests are Models in workspace.Rendered.Rifts;
+             both open from the prompt path ClaimChest(name),
+             which the game gates by distance (nearest chest,
+             within 20 studs, not opened). The WorldMap call
+             ClaimChest(name, true) is only for the map buttons
+             (AutoClaimChest mastery / QuickCollect) and goes
+             unconfirmed from anywhere now, so sends walk to the
+             exact model/Part position first; logs state the
+             distance at send time.
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -68,7 +78,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v51): sectioned plain file; run-token guard, saved
+     Structure (v52): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -144,11 +154,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v51/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v52/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 51
+local YEON_VERSION = 52
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -4141,6 +4151,55 @@ local function chestConfirmBg(c, label, before, isKey, spend)
     end)
 end
 
+-- Walk to the exact spot the game checks, and report the distance.
+-- Prompt path (PhysicalItem): nearest chest within 20 studs to the
+-- chest model's CFrame. World chest models are Parts in
+-- workspace.Rendered.Chests; rift chest models are Models in
+-- workspace.Rendered.Rifts (no Prompt child in the asset). Falls
+-- back to a name scan. Returns the distance at send time (nil when
+-- the model is not found or the player has no root part).
+local function chestGoTo(inst)
+    if not inst then return nil end
+    local target = nil
+    pcall(function() target = inst:GetPivot().Position end)
+    if not target then return nil end
+    goTo(target + Vector3.new(0, 3, 0))
+    local dist = nil
+    pcall(function()
+        local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+        if hrp then dist = (hrp.Position - target).Magnitude end
+    end)
+    return dist
+end
+
+local function chestFindRendered(name)
+    local rendered = WS:FindFirstChild("Rendered")
+    if not rendered then return nil end
+    for _, folderName in ipairs({ "Chests", "Rifts" }) do
+        local folder = rendered:FindFirstChild(folderName)
+        if folder then
+            for _, ch in ipairs(folder:GetChildren()) do
+                if ch.Name == name then return ch end
+            end
+        end
+    end
+    return nil
+end
+
+local function chestFindWorld(name)
+    local inst = chestFindRendered(name)
+    if inst then return inst end
+    pcall(function()
+        for _, x in ipairs(WS:GetDescendants()) do
+            if x.Name == name and (x:IsA("Model") or x:IsA("BasePart")) then
+                inst = x
+                break
+            end
+        end
+    end)
+    return inst
+end
+
 function Bot.chestSendWorld(c, label)
     local now = os.clock()
     -- Game gate first: Cooldowns[name] is the ready-at time. While it
@@ -4156,9 +4215,12 @@ function Bot.chestSendWorld(c, label)
         end
     end
     if (Bot.chests.nextAt[c.name] or 0) > now then return end
+    -- Prompt path needs the player at the chest (game: nearest
+    -- chest within 20 studs). Walk to the exact Part first.
+    local dist = chestGoTo(chestFindWorld(c.name))
     Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + 1
     local before = chestFieldSnap(c)
-    if not fire("ClaimChest", c.name, true) then
+    if not fire("ClaimChest", c.name) then
         Bot.chests.nextAt[c.name] = now + 60
         log(("chest send FAILED %s - retry in 60s"):format(c.name))
         return
@@ -4170,7 +4232,7 @@ function Bot.chestSendWorld(c, label)
     -- Local timer is only a fallback until fresh data lands; the
     -- background confirm re-syncs it from Cooldowns when it proves.
     Bot.chests.nextAt[c.name] = os.clock() + c.cd
-    log(("chest sent %s via ClaimChest(%s, true) | try %d | confirm in background (chest fields only)"):format(c.name, c.name, Bot.chests.tries[c.name]))
+    log(("chest sent %s via ClaimChest(%s) | dist %s | try %d | confirm in background (chest fields only)"):format(c.name, c.name, dist ~= nil and tostring(math.floor(dist)) or "?", Bot.chests.tries[c.name]))
     chestConfirmBg(c, label, before, false, nil)
 end
 
@@ -4304,33 +4366,27 @@ function Bot.claimChests()
                 -- 20 studs), so stand at the spawned model first.
                 -- Rift models live in Rendered.Rifts; the Season
                 -- Chest is a world model named "Season Chest".
-                if riftGated or c.cfg == "KeySeason" then
-                    local targetPos = nil
-                    if riftGated then
-                        pcall(function()
-                            local renderedNode = WS:FindFirstChild("Rendered")
-                            local riftsFolder = renderedNode and renderedNode:FindFirstChild("Rifts")
-                            if riftsFolder then
-                                for _, ch in ipairs(riftsFolder:GetChildren()) do
-                                    local info = CHEST_RIFTKEY[ch.Name]
-                                    if info and info.name == c.name then
-                                        targetPos = ch:GetPivot().Position
-                                        break
-                                    end
-                                end
-                            end
-                        end)
-                    else
-                        pcall(function()
-                            for _, inst in ipairs(WS:GetDescendants()) do
-                                if inst:IsA("Model") and inst.Name == c.name then
-                                    targetPos = inst:GetPivot().Position
+                local sendDist = nil
+                if riftGated then
+                    -- Exact spawned rift model in Rendered.Rifts
+                    -- (same world, hand-picked by the gate above).
+                    local riftInst = nil
+                    pcall(function()
+                        local renderedNode = WS:FindFirstChild("Rendered")
+                        local riftsFolder = renderedNode and renderedNode:FindFirstChild("Rifts")
+                        if riftsFolder then
+                            for _, ch in ipairs(riftsFolder:GetChildren()) do
+                                local info = CHEST_RIFTKEY[ch.Name]
+                                if info and info.name == c.name then
+                                    riftInst = ch
                                     break
                                 end
                             end
-                        end)
-                    end
-                    if targetPos then goTo(targetPos + Vector3.new(0, 3, 0)) end
+                        end
+                    end)
+                    sendDist = chestGoTo(riftInst)
+                elseif c.cfg == "KeySeason" then
+                    sendDist = chestGoTo(chestFindWorld(c.name))
                 end
                 if isObby then
                     callDesc = "ClaimObbyChest(false)"
@@ -4346,11 +4402,7 @@ function Bot.claimChests()
                             end
                         end
                     end)
-                    if chestInst then
-                        local target = nil
-                        pcall(function() target = chestInst:GetPivot().Position end)
-                        if target then goTo(target + Vector3.new(0, 3, 0)) end
-                    end
+                    sendDist = chestGoTo(chestInst)
                 end
                 for _ = 1, spend do
                     if isObby then
@@ -4361,7 +4413,7 @@ function Bot.claimChests()
                 end
                 Bot.chests.nextAt[c.name] = os.clock() + 20
                 Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + spend
-                log(("key chest sent %s x%d via %s | keys %d (%s), cap %d"):format(c.name, spend, callDesc, have, fname or "?", limit))
+                log(("key chest sent %s x%d via %s | dist %s | keys %d (%s), cap %d"):format(c.name, spend, callDesc, sendDist ~= nil and tostring(math.floor(sendDist)) or "?", have, fname or "?", limit))
                 -- Background confirm (chest fields / spent key only),
                 -- never Coins/Bubbles: farming moves those in 3s.
                 if sentOk then chestConfirmBg(c, "key chest", beforeK, true, spend) end
