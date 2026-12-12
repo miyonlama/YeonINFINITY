@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v57 - admin panel
+--[[ BGSI | YeonINFINITY v58 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -90,7 +90,22 @@
              ~21), so every rift send was up to ~21 studs from
              the real prompt target. chestGoTo now takes a
              target instance; the rift branch passes the inner
-             Chest. AFTER WALK dist now measures to that part.
+             Chest. v58 (Studio probes 58-59, full-place search
+             incl. server services): the saved place has NO
+             server handler code for ClaimChest at all (zero
+             ServerScriptService scripts; OnServerEvent in the
+             Remote module only forwards by name to Bindable
+             listeners that are not in this place), so the exact
+             server-side name/distance cannot be read here. The
+             only pinned rule is the client prompt path:
+             nearest tracked chest within 20 studs of the ROOT
+             to the chest pivot, not Opened (Cooldowns left>0),
+             not Animating; Obbys frame shows the same shape
+             (Prompt part within 15 studs, checked BEFORE the
+             key, arg = (keybind == 3)). The chestGoTo aim now
+             resolves to the Prompt part when present, and the
+             dist gate stays 20 to that part. Name still tried
+             key-then-display; the proof re-check decides. AFTER WALK dist now measures to that part.
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -107,7 +122,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v57): sectioned plain file; run-token guard, saved
+     Structure (v58): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -183,11 +198,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v57/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v58/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 57
+local YEON_VERSION = 58
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -4202,6 +4217,13 @@ local function chestGoTo(inst)
     pcall(function()
         local inner = inst:FindFirstChild("Chest", true)
         if inner and inner:IsA("Model") then aim = inner end
+    end)
+    -- Pin (v58): the prompt rule measures to the chest the
+    -- prompt attaches to. If a Prompt part exists inside, aim
+    -- at the part itself; the gate distance is to that part.
+    pcall(function()
+        local pr = aim:FindFirstChild("Prompt", true)
+        if pr and pr:IsA("BasePart") then aim = pr end
     end)
     local target = nil
     pcall(function() target = aim:GetPivot().Position end)
