@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v46 - admin panel
+--[[ BGSI | YeonINFINITY v47 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -41,6 +41,7 @@
              Rift chests spawn per world in workspace.Rendered.Rifts;
              key sends fire only for a rift actually present there
              (children read live, World attribute vs player world).
+             The rift gate fails closed: unknown world = no send.
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -57,7 +58,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v46): sectioned plain file; run-token guard, saved
+     Structure (v47): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -133,11 +134,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v46/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v47/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 46
+local YEON_VERSION = 47
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -4169,11 +4170,15 @@ local function chestRiftPresent()
     local rifts = rendered:FindFirstChild("Rifts")
     if not rifts then return nil end
     -- Player world, the same helper the HUD uses (nearest portal).
+    -- Fails closed: an unknown world blocks every rift send (the
+    -- caller treats an empty/nil set as "not present").
     local myWorld = nil
     if WorldUtil then
         local okW, w = pcall(function() return WorldUtil.GetPlayerWorld(LP) end)
-        if okW and type(w) == "string" then myWorld = w end
+        if okW and type(w) == "string" and w ~= "" then myWorld = w end
     end
+    Bot.chests.lastRifts = {}
+    Bot.chests.lastWorld = myWorld
     -- Read the ACTUAL spawned children, exactly like HUD updateRifts:
     -- skip other worlds via the World attribute. RiftsDef only maps
     -- a spawned rift key to its display name; it never marks a
@@ -4185,7 +4190,7 @@ local function chestRiftPresent()
         if info then
             local w = nil
             pcall(function() w = ch:GetAttribute("World") end)
-            if myWorld == nil or w == myWorld then
+            if myWorld ~= nil and w == myWorld then
                 local nm = info.name
                 if RiftsDef and type(RiftsDef[ch.Name]) == "table"
                     and type(RiftsDef[ch.Name].DisplayName) == "string" then
@@ -4195,6 +4200,7 @@ local function chestRiftPresent()
             end
         end
     end
+    Bot.chests.lastRifts = have
     return have
 
 end
@@ -4306,6 +4312,14 @@ function Bot.chestCheck()
     end
     bits[#bits + 1] = "Peppermint t-" .. chestDur(chestLeft(CHEST_PEP.name))
     bits[#bits + 1] = "Halloween t-" .. chestDur(chestLeft(CHEST_HAL.name))
+    local riftBits = {}
+    local riftNow = chestRiftPresent()
+    if riftNow then
+        for nm in pairs(riftNow) do riftBits[#riftBits + 1] = nm end
+    end
+    table.sort(riftBits)
+    bits[#bits + 1] = "rifts here: " .. (#riftBits > 0 and table.concat(riftBits, ", ") or "none")
+    bits[#bits + 1] = "world: " .. tostring(Bot.chests.lastWorld or "unknown")
     log("CHECK CHESTS | " .. table.concat(bits, " | ") .. " | diag " .. tostring(Bot.chests.diag))
     setFooter("chests checked")
 end
