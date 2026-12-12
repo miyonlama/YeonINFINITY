@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v61 - admin panel
+--[[ BGSI | YeonINFINITY v62 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -120,7 +120,14 @@ self-expired mid key-chest proof (6s deadline vs up to ~7s of
 waits per step) and a force-dead chest loop left it held for
 6s. chestGoTo now renews the deadline (os.clock()+10) before
 every wait; claimChests clears it on entry and on exit. The
-lock still auto-expires, so a dead loop cannot wedge movement.
+lock still auto-expires, so a dead loop cannot wedge movement. v62 (v61 live
+log): the wrapper clear killed the chest lock after every OTHER loop pass
+(prize/pass loops run fn then clear). Owner field added: Bot.moveOwner. Only
+the chest pass may clear, and only while it still owns the lock. chestGoTo
+sets owner=chest; end-of-walk and pre-send clears check owner; the wrapper
+clears only when the running fn is the chest loop and it owns the lock. Proof
+waits in the key loop renew the deadline each read (os.clock()+10), so the lock
+holds through the whole proof.
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -137,7 +144,7 @@ lock still auto-expires, so a dead loop cannot wedge movement.
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v61): sectioned plain file; run-token guard, saved
+     Structure (v62): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -213,13 +220,13 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v61/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v62/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 61
+local YEON_VERSION = 62
 
-local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveWhy = nil }
+local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
               blows = 0, hatches = 0, gums = 0, climbs = 0, climbBlows = 0, stall = 0,
               lastProg = nil, progress = nil, unlocked = false, buyAt = 0,
@@ -4238,6 +4245,7 @@ end
 local function chestGoTo(inst)
     if not inst then return nil end
     Bot.moveUntil = os.clock() + 10
+    Bot.moveOwner = "chest"
     Bot.moveWhy = "chest claim"
     -- Single aim (v59): the Prompt part when one exists in
     -- the subtree, else the instance itself. The prompt rule
@@ -4250,7 +4258,7 @@ local function chestGoTo(inst)
     end)
     local target = nil
     pcall(function() target = aim:GetPivot().Position end)
-    if not target then Bot.moveUntil = 0; return nil end
+    if not target then Bot.moveUntil = 0 Bot.moveOwner = nil; return nil end
     Bot.moveBypass = true goTo(target) Bot.moveBypass = false
     Bot.moveUntil = os.clock() + 10
     task.wait(0.35)
@@ -4272,7 +4280,7 @@ local function chestGoTo(inst)
     if dist ~= nil and dist > 20 then
         log(("chest walk %s: TRAVEL FAILED - still %d studs away, send skipped"):format(tostring(inst.Name), math.floor(dist)))
     end
-    Bot.moveUntil = 0
+    if Bot.moveOwner == "chest" then Bot.moveUntil = 0 Bot.moveOwner = nil end
     return dist
 end
 
@@ -4336,7 +4344,7 @@ function Bot.chestSendWorld(c, label)
     end
     local before = chestFieldSnap(c)
     Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + 1
-    Bot.moveUntil = 0
+    if Bot.moveOwner == "chest" then Bot.moveUntil = 0 Bot.moveOwner = nil end
     local sentOne = fire("ClaimChest", c.name)
     task.wait(0.1)
     log(("world chest proof %s SENT via ClaimChest(%s) | fireOk=%s"):format(c.name, c.name, tostring(sentOne)))
@@ -4411,7 +4419,7 @@ end
 function Bot.claimChests()
     -- Safety clear (v61): the lock auto-expires, but never carry
     -- a stale lock into a new pass.
-    Bot.moveUntil = 0
+    if Bot.moveOwner == "chest" then Bot.moveUntil = 0 Bot.moveOwner = nil end
     if not CFG.AutoChests then return end
     if dead() then return end
     local now = os.clock()
@@ -4557,7 +4565,7 @@ function Bot.claimChests()
                         -- only ends after a re-check).
                         sentOne = fire("ClaimChest", callArg)
                     end
-                    Bot.moveUntil = 0
+                    if Bot.moveOwner == "chest" then Bot.moveUntil = 0 Bot.moveOwner = nil end
                     log(("key chest proof %s step %d SENT via %s | fireOk=%s"):format(c.name, step, callDesc, tostring(sentOne)))
                     if not sentOne then
                         log(("key chest REJECT %s | local send failed (no remote)"):format(c.name))
@@ -4568,6 +4576,7 @@ function Bot.claimChests()
                     for _ = 1, 8 do
                         task.wait(0.4)
                         if dead() then break end
+                        if Bot.moveOwner == "chest" then Bot.moveUntil = os.clock() + 10 end
                         local nowK = chestKeyCount(c)
                         if type(nowK) == "number" and nowK < keysBefore then
                             spentIn = keysBefore - nowK
@@ -4585,6 +4594,7 @@ function Bot.claimChests()
                             for _ = 1, 8 do
                                 task.wait(0.4)
                                 if dead() then break end
+                                if Bot.moveOwner == "chest" then Bot.moveUntil = os.clock() + 10 end
                                 local nowK = chestKeyCount(c)
                                 if type(nowK) == "number" and nowK < keysBefore then
                                     spentIn = keysBefore - nowK
@@ -4673,8 +4683,8 @@ function Bot.claimLoopStart(name, tokenAttr, fn, waitS)
                     if CFG.AutoPrizes or CFG.AutoPass or CFG.AutoChests then
                         local ok, err = pcall(fn)
                         if not ok then log(name .. " loop error: " .. tostring(err)) end
-                        -- Lock safety (v61): a dead fn must not leave the move lock held.
-                        pcall(function() if (Bot.moveUntil or 0) > os.clock() then Bot.moveUntil = os.clock() end if Bot.moveBypass then Bot.moveBypass = false end end)
+                        -- Lock safety (v62): only the chest pass clears, only its own lock.
+                        pcall(function() if fn == Bot.claimChests and Bot.moveOwner == "chest" then Bot.moveUntil = 0 Bot.moveOwner = nil end if Bot.moveBypass then Bot.moveBypass = false end end)
                     end
                     state.stamp = os.clock()
                     task.wait(waitS)
