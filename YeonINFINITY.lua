@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v40 - admin panel
+--[[ BGSI | YeonINFINITY v41 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -43,7 +43,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v40): sectioned plain file; run-token guard, saved
+     Structure (v41): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -116,11 +116,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v40/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v41/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 40
+local YEON_VERSION = 41
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -3813,6 +3813,100 @@ local function chestDur(sec)
     return math.floor(sec / 60) .. "m " .. (sec % 60) .. "s"
 end
 
+-- Fresh-data confirm for chest sends. A FireServer that does not
+-- error proves nothing: re-read LocalData for up to ~3s and report
+-- what grew. "claimed" is logged only when a value grew.
+local function chestSnap(c)
+    local d = playerData()
+    if type(d) ~= "table" then return nil end
+    local have = c and chestKeyCount(c) or nil
+    return {
+        Coins = type(d.Coins) == "number" and d.Coins or nil,
+        Gems = type(d.Gems) == "number" and d.Gems or nil,
+        Bubbles = type(d.Bubbles) == "number" and d.Bubbles or nil,
+        key = have,
+    }
+end
+
+local function chestGrowth(before, after)
+    if type(before) ~= "table" or type(after) ~= "table" then return nil end
+    local parts = {}
+    for _, f in ipairs({ "Coins", "Gems", "Bubbles" }) do
+        local b, a = before[f], after[f]
+        if type(b) == "number" and type(a) == "number" and a > b then
+            parts[#parts + 1] = f .. " +" .. fmtNum(a - b)
+        end
+    end
+    if type(before.key) == "number" and type(after.key) == "number" and after.key > before.key then
+        parts[#parts + 1] = "keys +" .. tostring(after.key - before.key)
+    end
+    if #parts == 0 then return nil end
+    return table.concat(parts, ", ")
+end
+
+-- Wait up to ~3s for fresh data to grow. Returns the growth text
+-- (nil when nothing grew) and the last snapshot read.
+local function chestConfirm(before, c)
+    local last = before
+    for _ = 1, 6 do
+        task.wait(0.5)
+        if dead() then break end
+        last = chestSnap(c) or last
+        local g = chestGrowth(before, last)
+        if g then return g, last end
+    end
+    return nil, last
+end
+
+-- Cooldown fields in LocalData, for the first-scan diagnostic.
+-- Chest cooldowns are not read from here yet (local timers in
+-- Bot.chests.nextAt stay the gate); this only finds the field
+-- names and values so they can be pinned on a later version.
+local function chestCdDiag(d)
+    if type(d) ~= "table" then return end
+    local function scan(tbl, prefix, depth)
+        if depth > 3 or type(tbl) ~= "table" then return {} end
+        local hits = {}
+        for k, v in pairs(tbl) do
+            if type(k) == "string" then
+                local kl = k:lower()
+                local full = prefix .. k
+                if kl:find("chest") or kl:find("cooldown") or kl:find("cooldowns") then
+                    if type(v) == "number" or type(v) == "boolean" or type(v) == "string" then
+                        hits[#hits + 1] = full .. "=" .. tostring(v)
+                    elseif type(v) == "table" then
+                        local sub = {}
+                        for k2, v2 in pairs(v) do
+                            if type(v2) == "number" or type(v2) == "boolean" or type(v2) == "string" then
+                                sub[#sub + 1] = full .. "." .. tostring(k2) .. "=" .. tostring(v2)
+                            end
+                        end
+                        table.sort(sub)
+                        for _, s in ipairs(sub) do hits[#hits + 1] = s end
+                    end
+                elseif type(v) == "table" then
+                    for _, s in ipairs(scan(v, full .. ".", depth + 1)) do
+                        hits[#hits + 1] = s
+                    end
+                end
+            end
+        end
+        return hits
+    end
+    local hits = scan(d, "", 0)
+    table.sort(hits)
+    if #hits > 60 then
+        local cut = {}
+        for i = 1, 60 do cut[i] = hits[i] end
+        hits = cut
+    end
+    if #hits > 0 then
+        log("chest diag: LocalData chest/cooldown fields: " .. table.concat(hits, ", "))
+    else
+        log("chest diag: no chest/cooldown fields in LocalData")
+    end
+end
+
 local function chestKeyCount(c)
     local d = playerData()
     if type(d) ~= "table" then return nil end
@@ -3879,12 +3973,21 @@ function Bot.chestSendWorld(c, label)
     local now = os.clock()
     if (Bot.chests.nextAt[c.name] or 0) > now then return end
     Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + 1
-    if fire("ClaimChest", c.name, true) then
-        Bot.chests.nextAt[c.name] = now + c.cd
-        log(("%s claimed via ClaimChest(%s, true) | cooldown %s | try %d"):format(label or "chest", c.name, chestDur(c.cd), Bot.chests.tries[c.name]))
-    else
+    local before = chestSnap(nil)
+    if not fire("ClaimChest", c.name, true) then
         Bot.chests.nextAt[c.name] = now + 60
         log(("chest send FAILED %s - retry in 60s"):format(c.name))
+        return
+    end
+    -- Sent does not mean claimed. Local cooldown starts now either
+    -- way, so a cold chest gets no repeat send while we confirm.
+    Bot.chests.nextAt[c.name] = os.clock() + c.cd
+    log(("chest sent %s via ClaimChest(%s, true) | try %d | waiting for data confirm"):format(c.name, c.name, Bot.chests.tries[c.name]))
+    local grew, _last = chestConfirm(before, nil)
+    if grew then
+        log(("%s chest claimed %s | %s | cooldown %s"):format(label or "chest", c.name, grew, chestDur(c.cd)))
+    else
+        log(("chest NOT confirmed %s (sent, no growth in fresh data) | cooldown %s | try %d"):format(c.name, chestDur(c.cd), Bot.chests.tries[c.name]))
     end
 end
 
@@ -3904,6 +4007,7 @@ function Bot.claimChests()
     if not Bot.chests.diag then
         Bot.chests.diag = true
         local d = playerData()
+        chestCdDiag(d)
         chestKeyDiag(d)
         -- One-time world scan: log every chest-shaped model so the
         -- spawn names and positions can be confirmed live.
@@ -3939,12 +4043,34 @@ function Bot.claimChests()
             else
                 Bot.chests.keySeen[c.cfg] = nil
                 local spend = math.min(limit, have, c.burst)
+                local beforeK = chestSnap(c)
+                local sentOk = true
                 for _ = 1, spend do
-                    fire("ClaimChest", c.name, true)
+                    if not fire("ClaimChest", c.name, true) then sentOk = false end
                 end
                 Bot.chests.nextAt[c.name] = os.clock() + 20
                 Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + spend
                 log(("key chest sent %s x%d via ClaimChest(%s, true) | keys %d (%s), cap %d"):format(c.name, spend, c.name, have, fname or "?", limit))
+                if sentOk then
+                    local grew = nil
+                    for _ = 1, 6 do
+                        task.wait(0.5)
+                        if dead() then break end
+                        local afterK = chestSnap(c)
+                        grew = chestGrowth(beforeK, afterK)
+                        -- Spending a key lowers the count: that also
+                        -- proves the game took the send.
+                        if not grew and afterK and type(afterK.key) == "number" and type(beforeK.key) == "number" and afterK.key < beforeK.key then
+                            grew = "keys spent " .. tostring(beforeK.key - afterK.key)
+                        end
+                        if grew then break end
+                    end
+                    if grew then
+                        log(("key chest claimed %s x%d | %s"):format(c.name, spend, grew))
+                    else
+                        log(("key chest NOT confirmed %s (sent, no change in fresh data)"):format(c.name))
+                    end
+                end
             end
         end
     end
