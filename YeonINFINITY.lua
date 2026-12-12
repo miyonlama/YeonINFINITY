@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v48 - admin panel
+--[[ BGSI | YeonINFINITY v49 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -42,9 +42,15 @@
              key sends fire only for a rift actually present there
              (children read live, World attribute vs player world).
              The rift gate fails closed: unknown world = no send.
-             Open calls match game code exactly: prompt path sends
-             ClaimChest(name) with NO second arg; obby chests send
-             ClaimObbyChest(multi) and need the player at the chest.
+             Open calls match game code by path: world chests use
+             the World Map remote call ClaimChest(name, true);
+             rift/season chests use the prompt call
+             ClaimChest(name) after walking to the model; obby
+             chests send ClaimObbyChest(multi) at the chest.
+             KeyNoLimit ignores the KEYS TO SPEND caps (spends when
+             keys > 0). Timers read the Cooldowns ready-at time
+             first; an unconfirmed send retries in 60s, never the
+             full guessed cooldown.
      Pass:   Season (the big pass this button opens). It reads Season.Points
              and Season.Level. Claim call: FireServer("ClaimSeason"), no args.
              ChallengePass (small Bubble Pass) stays as a fallback only.
@@ -61,7 +67,7 @@
              and day, so the bot reads the live quest list, never a fixed set,
              and does the matching action: blow, hatch, or sell for coins.
      Order:  egg first, then gifts while the egg cooldown runs.
-     Structure (v48): sectioned plain file; run-token guard, saved
+     Structure (v49): sectioned plain file; run-token guard, saved
      settings, shared move/sell helpers, self-restarting claim loops,
      fresh-data claim confirm. Tail wraps in __tail() so the chunk
      stays under the 200-local limit. ]]
@@ -115,6 +121,7 @@ local CFG = {
     AutoChests  = true,
     AutoPeppermint = true,
     AutoHalloween = true,
+    KeyNoLimit  = false,
     -- key chests: spend at most this many stored keys. 0 = never.
     KeyGolden   = 0,
     KeyRoyal    = 0,
@@ -137,11 +144,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v48/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v49/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 48
+local YEON_VERSION = 49
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -185,6 +192,7 @@ function Bot.saveSettings()
             AutoChests = CFG.AutoChests,
             AutoPeppermint = CFG.AutoPeppermint,
             AutoHalloween = CFG.AutoHalloween,
+            KeyNoLimit = CFG.KeyNoLimit,
             KeyCounts = { Golden = CFG.KeyGolden, Royal = CFG.KeyRoyal,
                           Super = CFG.KeySuper, Dice = CFG.KeyDice,
                           Season = CFG.KeySeason,
@@ -218,7 +226,8 @@ function Bot.loadSettings()
     end
     for _, k in ipairs({ "Onboarding", "AutoPickups", "BlockAFK", "AutoPrizes",
                          "AutoMiles", "AutoDaily", "AutoPlay", "AutoPass", "AutoChal",
-                         "AutoChests", "AutoPeppermint", "AutoHalloween" }) do
+                         "AutoChests", "AutoPeppermint", "AutoHalloween",
+                         "KeyNoLimit" }) do
         local b = bool(d[k]) if b ~= nil then CFG[k] = b end
     end
     if type(d.KeyCounts) == "table" then
@@ -1080,6 +1089,7 @@ local chestHalLbl = infoLabel(chestPage, "halloween: reading data", 32)
 halToggle = row(chestPage, "Auto claim Halloween chest (event)", CFG.AutoHalloween, function(v) CFG.AutoHalloween = v; Bot.saveSettings() end)
 spacer(chestPage, 2)
 caption(chestPage, "KEYS TO SPEND (0 = never)")
+keyNoLimitToggle = row(chestPage, "No limit (ignore caps, spend any keys)", CFG.KeyNoLimit, function(v) CFG.KeyNoLimit = v; Bot.saveSettings() end)
 field(chestPage, "Golden keys", CFG.KeyGolden, function(s) local n = tonumber(s); if n then CFG.KeyGolden = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
 field(chestPage, "Royal keys", CFG.KeyRoyal, function(s) local n = tonumber(s); if n then CFG.KeyRoyal = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
 field(chestPage, "Super keys", CFG.KeySuper, function(s) local n = tonumber(s); if n then CFG.KeySuper = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
@@ -3857,6 +3867,15 @@ local CHEST_KEY = {
 }
 
 local function chestLeft(name)
+    -- Game time first: Cooldowns[name] is the ready-at time, so a
+    -- chest the game calls ready shows ready here even if a local
+    -- guessed timer is still running (Peppermint showed t-28m
+    -- while its game time was hours past). Local timer is only
+    -- the fallback for chests with no Cooldowns entry.
+    local ra = chestReadyAt(name)
+    if ra ~= nil then
+        return math.max(0, math.floor((ra - chestNow()) + 0.5))
+    end
     return math.max(0, math.floor((Bot.chests.nextAt[name] or 0) - os.clock() + 0.5))
 end
 
@@ -4108,6 +4127,17 @@ local function chestConfirmBg(c, label, before, isKey, spend)
                 if isKey then
                     log(("key chest NOT confirmed %s (sent, no chest field change)"):format(c.name))
                 else
+                    -- Not proved: never keep the full guessed
+                    -- cooldown (Infinity/Ticket/Icy/Halloween have
+                    -- no Cooldowns entry, so the timer showed a
+                    -- fake 30m/3h). Sync to game time if it runs,
+                    -- else retry in 60s.
+                    local ra2 = chestReadyAt(c.name)
+                    if ra2 ~= nil and ra2 > chestNow() then
+                        Bot.chests.nextAt[c.name] = os.clock() + (ra2 - chestNow())
+                    else
+                        Bot.chests.nextAt[c.name] = os.clock() + 60
+                    end
                     log(("chest NOT confirmed %s (sent, no chest field change) | try %d"):format(c.name, Bot.chests.tries[c.name] or 0))
                 end
             end
@@ -4136,7 +4166,7 @@ function Bot.chestSendWorld(c, label)
     if (Bot.chests.nextAt[c.name] or 0) > now then return end
     Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + 1
     local before = chestFieldSnap(c)
-    if not fire("ClaimChest", c.name) then
+    if not fire("ClaimChest", c.name, true) then
         Bot.chests.nextAt[c.name] = now + 60
         log(("chest send FAILED %s - retry in 60s"):format(c.name))
         return
@@ -4148,7 +4178,7 @@ function Bot.chestSendWorld(c, label)
     -- Local timer is only a fallback until fresh data lands; the
     -- background confirm re-syncs it from Cooldowns when it proves.
     Bot.chests.nextAt[c.name] = os.clock() + c.cd
-    log(("chest sent %s via ClaimChest(%s) | try %d | confirm in background (chest fields only)"):format(c.name, c.name, Bot.chests.tries[c.name]))
+    log(("chest sent %s via ClaimChest(%s, true) | try %d | confirm in background (chest fields only)"):format(c.name, c.name, Bot.chests.tries[c.name]))
     chestConfirmBg(c, label, before, false, nil)
 end
 
@@ -4177,7 +4207,7 @@ local function chestRiftPresent()
     -- caller treats an empty/nil set as "not present").
     local myWorld = nil
     if WorldUtil then
-        local okW, w = pcall(function() return WorldUtil.GetPlayerWorld(LP) end)
+        local okW, w = pcall(function() return WorldUtil:GetPlayerWorld(LP) end)
         if okW and type(w) == "string" and w ~= "" then myWorld = w end
     end
     Bot.chests.lastRifts = {}
@@ -4248,7 +4278,7 @@ function Bot.claimChests()
     end
     local riftHere = chestRiftPresent()
     for _, c in ipairs(CHEST_KEY) do
-        local limit = CFG[c.cfg] or 0
+        local limit = CFG.KeyNoLimit and 9999 or (CFG[c.cfg] or 0)
         -- Rift chests (Golden/Royal/Super/Dice) send only when that
         -- rift is actually spawned in this world. Season/Obby
         -- chests are not rift spawns and are not gated by this.
@@ -4280,6 +4310,39 @@ function Bot.claimChests()
                 local isObby = (c.cfg == "KeyObbyEasy" or c.cfg == "KeyObbyMedium"
                     or c.cfg == "KeyObbyHard")
                 local callDesc = ("ClaimChest(%s)"):format(c.name)
+                -- Rift and Season chests open from the prompt
+                -- (ClaimChest(name), needs the player within
+                -- 20 studs), so stand at the spawned model first.
+                -- Rift models live in Rendered.Rifts; the Season
+                -- Chest is a world model named "Season Chest".
+                if riftGated or c.cfg == "KeySeason" then
+                    local targetPos = nil
+                    if riftGated then
+                        pcall(function()
+                            local renderedNode = WS:FindFirstChild("Rendered")
+                            local riftsFolder = renderedNode and renderedNode:FindFirstChild("Rifts")
+                            if riftsFolder then
+                                for _, ch in ipairs(riftsFolder:GetChildren()) do
+                                    local info = CHEST_RIFTKEY[ch.Name]
+                                    if info and info.name == c.name then
+                                        targetPos = ch:GetPivot().Position
+                                        break
+                                    end
+                                end
+                            end
+                        end)
+                    else
+                        pcall(function()
+                            for _, inst in ipairs(WS:GetDescendants()) do
+                                if inst:IsA("Model") and inst.Name == c.name then
+                                    targetPos = inst:GetPivot().Position
+                                    break
+                                end
+                            end
+                        end)
+                    end
+                    if targetPos then goTo(targetPos + Vector3.new(0, 3, 0)) end
+                end
                 if isObby then
                     callDesc = "ClaimObbyChest(false)"
                     -- Stand at the obby chest first (game gate:
@@ -4327,7 +4390,7 @@ function Bot.chestLine()
     local krows = {}
     for _, c in ipairs(CHEST_KEY) do
         local have, fname = chestKeyCount(c)
-        krows[#krows + 1] = ("%s: cap %d, keys %s"):format(c.name, CFG[c.cfg] or 0, have == nil and "?" or tostring(have))
+        krows[#krows + 1] = ("%s: cap %s, keys %s"):format(c.name, CFG.KeyNoLimit and "no limit" or tostring(CFG[c.cfg] or 0), have == nil and "?" or tostring(have))
     end
     chestKeyLbl.Text = table.concat(krows, "\n")
     chestPepLbl.Text = CFG.AutoPeppermint
@@ -4355,6 +4418,7 @@ function Bot.chestCheck()
     table.sort(riftBits)
     bits[#bits + 1] = "rifts here: " .. (#riftBits > 0 and table.concat(riftBits, ", ") or "none")
     bits[#bits + 1] = "world: " .. tostring(Bot.chests.lastWorld or "unknown")
+    bits[#bits + 1] = "keyLimit: " .. (CFG.KeyNoLimit and "no limit" or "set caps")
     log("CHECK CHESTS | " .. table.concat(bits, " | ") .. " | diag " .. tostring(Bot.chests.diag))
     setFooter("chests checked")
 end
