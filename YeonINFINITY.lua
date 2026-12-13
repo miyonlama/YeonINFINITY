@@ -342,6 +342,18 @@
              DECREASED, a press that does not spend shows UNCONFIRMED
              and sends nothing more that step. One spend action per
              step stays the rule.
+             v135: perf pass (Astra check). Log display is
+             batched: lines are kept at once, the label
+             redraws at most every 0.5s and only while its
+             tab is shown; it redraws at once on open.
+             The save-failed line now ends after one log
+             (the old text matched its own check forever).
+             MAX ANTI-LAG scans by class tag instead of
+             walking the whole place, and skips work when
+             all effects are already off. The Pass labels
+             refresh only while the Pass tab is shown.
+             Old loads now disconnect their saved links
+             on update, so reloads stop piling up.
              v134: Infinity Chest is VIP only. At load the
              script checks the 50% OFF VIP game pass
              (1110079647) once with MarketplaceService.
@@ -753,7 +765,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 134
+local YEON_VERSION = 135
 
 local Bot = { running = false, LightingSvc = game:GetService("Lighting"), RunSvc = game:GetService("RunService"), given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -785,6 +797,18 @@ end
 -- fresh run token first: every background loop checks it and exits, so
 -- the old load cannot keep running next to the new one. The prize loop
 -- already used its own token; YeonRun now covers them all.
+-- v135: the old load disconnects the links it kept, so
+-- repeated updates stop piling up dead callbacks. The
+-- run token still guards links whose handles were
+-- never kept (drag handlers, the network tap).
+local prevConns = LP:GetAttribute("YeonConns")
+if type(prevConns) == "table" then
+    for _, c in ipairs(prevConns) do
+        if c and typeof(c) == "RBXScriptConnection" then
+            pcall(function() c:Disconnect() end)
+        end
+    end
+end
 local runToken = tostring(os.clock() * 1000) .. ":" .. tostring(math.random(100000, 999999))
 pcall(function() LP:SetAttribute("YeonRun", runToken) end)
 
@@ -1201,7 +1225,10 @@ end
 
 local Conns = {}
 local function link(conn)
-    if conn then table.insert(Conns, conn) end
+    if conn then
+        table.insert(Conns, conn)
+        pcall(function() LP:SetAttribute("YeonConns", Conns) end)
+    end
     return conn
 end
 
@@ -1373,25 +1400,43 @@ local function setFooter(s, ok)
     footer.TextColor3 = ok == nil and COL.dim or (ok and COL.good or COL.bad)
 end
 
--- log ring
+-- log ring (v135: the redraw is batched. Lines are kept
+-- at once; the label text is built at most every 0.5s and
+-- only while the Main tab is shown. Open/switch redraws
+-- at once. State lives on Bot, not in chunk locals.)
 local logLines = {}
 local logLabel
+Bot._logDirty, Bot._logAt = true, 0
+local function logDraw(force)
+    if not logLabel then return end
+    if not force and not Bot._logDirty then return end
+    if not force and os.clock() - Bot._logAt < 0.5 then return end
+    logLabel.Text = table.concat(logLines, "\n")
+    Bot._logDirty, Bot._logAt = false, os.clock()
+end
 local function log(s)
     if Bot.settingsStatus and Bot.settingsStatus:find("save FAILED", 1, true) then
         local msg = Bot.settingsStatus
-        Bot.settingsStatus = "settings save FAILED (see log)"
+        -- consumed once: the marker no longer matches
+        -- the check, so the line is logged one time only.
+        Bot.settingsStatus = "settings save FAILED (seen)"
         table.insert(logLines, 1, msg)
         if #logLines > 200 then table.remove(logLines) end
+        Bot._logDirty = true
     end
     if FetchDiag then
         local d = FetchDiag
         FetchDiag = nil
         table.insert(logLines, 1, d)
         if #logLines > 200 then table.remove(logLines) end
+        Bot._logDirty = true
     end
     table.insert(logLines, 1, s)
     while #logLines > 200 do table.remove(logLines) end
-    if logLabel then logLabel.Text = table.concat(logLines, "\n") end
+    Bot._logDirty = true
+    if logLabel and panel.Visible and activeName == "Main" then
+        logDraw(false)
+    end
     print("[YeonINFINITY] " .. s)
 end
 
@@ -1434,7 +1479,13 @@ local function select(name)
             t.button.TextColor3 = (n == name) and COL.accent or COL.dim
         end
     end
+    -- the tab was hidden: paint its pending work now,
+    -- once, instead of building it while hidden.
+    if Bot.logDraw then pcall(Bot.logDraw, true) end
+    if name == "Main" and Bot.logDraw then pcall(Bot.logDraw, true) end
+    if name == "Pass" and Bot.passLine then pcall(Bot.passLine) end
 end
+Bot.logDraw = logDraw
 
 local function addTab(name)
     Tab[name] = { page = makePage(), order = #tabOrder + 1 }
@@ -1627,7 +1678,6 @@ end
 --      minutes, at the bottom-right corner of the screen, so the engine
 --      counts fresh input. BlockAFK stays on the whole time.
 local afkLabel
-local aliveLabel
 local aliveAt, aliveN = 0, 0
 local VU = game:GetService("VirtualUser")
 local function afkNode()
@@ -1685,7 +1735,7 @@ task.spawn(function()
         if afkLabel and afkLabel.Text ~= text then afkLabel.Text = text end
         pcall(alivePing)
         local atext = aliveState()
-        if aliveLabel and aliveLabel.Text ~= atext then aliveLabel.Text = atext end
+        if Bot.aliveLbl and Bot.aliveLbl.Text ~= atext then Bot.aliveLbl.Text = atext end
         task.wait(2)
     end
 end)
@@ -1771,9 +1821,9 @@ aliveToggle = row(mainPage, "Keep alive (stops Roblox 20 min idle kick)", CFG.Ke
     CFG.KeepAlive = v
     Bot.saveSettings()
     aliveAt = 0
-    if aliveLabel then aliveLabel.Text = aliveState() end
+    if Bot.aliveLbl then Bot.aliveLbl.Text = aliveState() end
 end)
-aliveLabel = infoLabel(mainPage, "keep alive: on | no ping yet", 16)
+Bot.aliveLbl = infoLabel(mainPage, "keep alive: on | no ping yet", 16)
 -- v133 MAX ANTI-LAG. On: 3D view off (black screen, the
 -- biggest saver - Clauded's RenderOff), graphics quality
 -- to Level01, and one pass over the whole place turns off
@@ -1802,23 +1852,46 @@ function Bot.antiLagApply()
         end
         pcall(function() Bot.LightingSvc.GlobalShadows = false end)
         local nFx, nLi = 0, 0
-        for _, d in ipairs(workspace:GetDescendants()) do
-            local cn = d.ClassName
-            if (cn == "ParticleEmitter" or cn == "Beam" or cn == "Trail"
-                or cn == "Smoke" or cn == "Fire" or cn == "Sparkles")
-                and d.Enabled then
-                antiLagSaved.fx[d] = true
-                pcall(function() d.Enabled = false end)
-                nFx += 1
-            elseif (cn == "PointLight" or cn == "SpotLight" or cn == "SurfaceLight")
-                and d.Enabled then
-                antiLagSaved.lights[d] = true
-                pcall(function() d.Enabled = false end)
-                nLi += 1
-            elseif cn == "BillboardGui" and d.Enabled then
-                antiLagSaved.fx[d] = true
-                pcall(function() d.Enabled = false end)
-                nFx += 1
+        -- v135: tagged lists only, no full-place walk.
+        -- A pass whose effects are all off does no work
+        -- and says so in the label counts.
+        local fxCls = { "ParticleEmitter", "Beam", "Trail", "Smoke", "Fire", "Sparkles", "BillboardGui" }
+        for _, cn in ipairs(fxCls) do
+            local list
+            local okC, got = pcall(function() return Coll:GetTagged(cn) end)
+            if okC and type(got) == "table" then list = got end
+            if not list then
+                list = {}
+                local okW, ws = pcall(function() return WS:GetDescendantsOfType(cn) end)
+                if okW and type(ws) == "table" then
+                    for _, d in ipairs(ws) do list[#list + 1] = d end
+                end
+            end
+            for _, d in ipairs(list) do
+                if d and d.Enabled then
+                    antiLagSaved.fx[d] = true
+                    pcall(function() d.Enabled = false end)
+                    nFx += 1
+                end
+            end
+        end
+        for _, cn in ipairs({ "PointLight", "SpotLight", "SurfaceLight" }) do
+            local list
+            local okC, got = pcall(function() return Coll:GetTagged(cn) end)
+            if okC and type(got) == "table" then list = got end
+            if not list then
+                list = {}
+                local okW, ws = pcall(function() return WS:GetDescendantsOfType(cn) end)
+                if okW and type(ws) == "table" then
+                    for _, d in ipairs(ws) do list[#list + 1] = d end
+                end
+            end
+            for _, d in ipairs(list) do
+                if d and d.Enabled then
+                    antiLagSaved.lights[d] = true
+                    pcall(function() d.Enabled = false end)
+                    nLi += 1
+                end
             end
         end
         if Bot.antiLagLbl then
@@ -1849,7 +1922,7 @@ function Bot.antiLagApply()
         end
     end
 end
-local antiLagToggle = row(mainPage, "MAX ANTI-LAG (3D off, effects off, lowest quality)", CFG.AntiLag, function(v)
+row(mainPage, "MAX ANTI-LAG (3D off, effects off, lowest quality)", CFG.AntiLag, function(v)
     CFG.AntiLag = v
     Bot.saveSettings()
     task.spawn(function() pcall(Bot.antiLagApply) end)
@@ -1864,7 +1937,7 @@ end)
 applyAFK()
 spacer(mainPage, 2)
 caption(mainPage, "LOG")
-local logFrame = new("ScrollingFrame", {
+Bot.logFrame = new("ScrollingFrame", {
     Size = UDim2.new(1, -4, 0, 150),
     BackgroundColor3 = COL.panel,
     BorderSizePixel = 0,
@@ -1873,7 +1946,7 @@ local logFrame = new("ScrollingFrame", {
     AutomaticCanvasSize = Enum.AutomaticSize.Y,
     ZIndex = 11,
 }, mainPage)
-corner(logFrame, 6)
+corner(Bot.logFrame, 6)
 logLabel = new("TextLabel", {
     Size = UDim2.new(1, -18, 0, 0),
     Position = UDim2.fromOffset(6, 6),
@@ -1887,7 +1960,7 @@ logLabel = new("TextLabel", {
     TextXAlignment = Enum.TextXAlignment.Left,
     TextYAlignment = Enum.TextYAlignment.Top,
     ZIndex = 12,
-}, logFrame)
+}, Bot.logFrame)
 
 -- Event
 addTab("Event")
@@ -5436,6 +5509,9 @@ function Bot.poolCount(kind)
     return n
 end
 
+Bot.passPageSeen = function()
+    return panel.Visible and activeName == "Pass"
+end
 local function passLine()
     local info = passInfo()
     -- v127: in Infinite the standard track is done. Do not show
@@ -7056,7 +7132,7 @@ local function tick(my)
                 math.floor(held), tostring(Bot.moveOwner), tostring(Bot.moveWhy)))
             Bot.moveUntil = 0 Bot.moveOwner = nil Bot.lockFrom = nil
         end
-        if Rw.labelAt < os.clock() then Rw.labelAt = os.clock() + 3 pcall(passLine) if Bot.chestLine then pcall(Bot.chestLine) end end
+        if Rw.labelAt < os.clock() and Bot.passPageSeen and Bot.passPageSeen() then Rw.labelAt = os.clock() + 3 pcall(passLine) if Bot.chestLine then pcall(Bot.chestLine) end end
         return -1, -1
     end
     Bot.lockFrom = nil
@@ -7109,7 +7185,7 @@ local function tick(my)
     doChallenges()
     hatchHoldRelease("challenges")
     if not Bot.running_now(my) then return #list, ready end
-    if Rw.labelAt < os.clock() then
+    if Rw.labelAt < os.clock() and Bot.passPageSeen and Bot.passPageSeen() then
         Rw.labelAt = os.clock() + 3
         passLine()
         if Bot.chestLine then pcall(Bot.chestLine) end
@@ -7293,6 +7369,7 @@ end)
 draggable(title, panel)
 draggable(fab, fab, function()
     panel.Visible = not panel.Visible
+    if panel.Visible and activeName == "Main" then pcall(logDraw, true) end
 end)
 link(closeBtn.MouseButton1Click:Connect(function() if dead() then return end panel.Visible = false end))
 link(UIS.InputBegan:Connect(function(i, gp)
@@ -10624,6 +10701,8 @@ Bot.claimLoopStart("pickups", "YeonPickLoop", Bot.collectPickups, 0.25)
 task.spawn(function()
     while not dead() do
         task.wait(3)
-        if not dead() then pcall(passLine) end
+        -- v135: visible Pass tab only. Hidden now means
+        -- no work; opening the tab refreshes at once.
+        if not dead() and Bot.passPageSeen and Bot.passPageSeen() then pcall(passLine) end
     end
 end)
