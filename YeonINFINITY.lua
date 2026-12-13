@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v113 - admin panel
+--[[ BGSI | YeonINFINITY v114 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -328,6 +328,10 @@
              Season Chest sent UnlockEventChest(Season Chest, false)
              and the Season Key went 1 -> 0. ClaimChest sends are
              kept only as fallbacks for those chests.
+             v114: a later spy (#6) shows the game sends
+             UnlockEventChest(Season Chest, true) and the Season Key
+             count changed only then; the bot now sends true first
+             and keeps false as a fallback (A/B/C proof loop).
              v52 (Studio audit): world
              chests are Parts in workspace.Rendered.Chests and
              rift chests are Models in workspace.Rendered.Rifts;
@@ -587,11 +591,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v113/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v114/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 113
+local YEON_VERSION = 114
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -7081,10 +7085,10 @@ function Bot.claimChests()
                 if isObby then callDesc = "ClaimObbyChest(false)" end
                 if isRiftChest then callDesc = ("UnlockRiftChest(%s, false)"):format(callArg) end
                 -- v81: event chests (Season) open through their own
-                -- remote. Spy proof: a hand click on Season Chest sent
-                -- UnlockEventChest(Season Chest, false), then the key
-                -- went 1 -> 0. ClaimChest never spends a key there.
-                if not isObby and not isRiftChest then callDesc = ("UnlockEventChest(%s, false)"):format(callArg) end
+                -- remote. v81 spy: UnlockEventChest(Season Chest, false)
+                -- spent the key. v114 spy #6: the game now sends
+                -- UnlockEventChest(Season Chest, true). True first.
+                if not isObby and not isRiftChest then callDesc = ("UnlockEventChest(%s, true)"):format(callArg) end
                 -- PROOF LOOP (v54): one send at a time. Log the
                 -- state BEFORE, walk+wait, send ONE, re-read the
                 -- key count. Repeat only after a spent key proves
@@ -7205,14 +7209,13 @@ function Bot.claimChests()
                     if isObby then
                         sentOne = fire("ClaimObbyChest", false)
                     elseif isRiftChest then
-                        -- Exact call the game makes: rift key, multi=false.
+                        -- Exact call the game makes: rift key, multi=false. (Season true/false is the event branch above.)
                         sentOne = fire("UnlockRiftChest", callArg, false)
                     else
-                        -- v81: the game's own Unlock button on an
-                        -- event chest sends UnlockEventChest(name,
-                        -- false). The ClaimChest sends below stay as
-                        -- fallbacks only.
-                        sentOne = fire("UnlockEventChest", callArg, false)
+                        -- v114 spy #6: the game sends
+                        -- UnlockEventChest(Season Chest, true). The
+                        -- false form stays below as a fallback only.
+                        sentOne = fire("UnlockEventChest", callArg, true)
                     end
                     if Bot.moveOwner == "chest" then Bot.moveUntil = 0 Bot.moveOwner = nil end
                     Bot.moveUntil = os.clock() + 10 Bot.moveOwner = "chest"
@@ -7253,6 +7256,29 @@ function Bot.claimChests()
                                 end
                             end
                         end
+                    elseif spentIn == nil and not isObby and not isRiftChest then
+                        -- v114: true did not spend. Try the v81 form
+                        -- once, then stop. No ClaimChest fallbacks.
+                        log(("key chest proof %s step %d NO SPEND with UnlockEventChest(%s, true) - retry once with false"):format(c.name, step, callArg))
+                        if not Bot.botLive() then break end
+                        Bot.moveUntil = os.clock() + 10 Bot.moveOwner = "chest"
+                        local sentFalse = fire("UnlockEventChest", callArg, false)
+                        Bot.moveUntil = os.clock() + 10 Bot.moveOwner = "chest"
+                        callDesc = ("UnlockEventChest(%s, false)"):format(callArg)
+                        log(("key chest proof %s step %d SENT via %s (fallback) | fireOk=%s"):format(c.name, step, callDesc, tostring(sentFalse)))
+                        if sentFalse then
+                            for _ = 1, 8 do
+                                task.wait(0.4)
+                                if dead() then break end
+                                if Bot.moveOwner == "chest" then Bot.moveUntil = os.clock() + 10 end
+                                local nowK = chestKeyCount(c)
+                                if type(nowK) == "number" and nowK < keysBefore then
+                                    spentIn = keysBefore - nowK
+                                    keysBefore = nowK
+                                    break
+                                end
+                            end
+                        end
                     elseif spentIn == nil and not isObby and c.riftkey and callArg == c.riftkey then
                         log(("key chest proof %s step %d NO SPEND with key %s - retry once with display name"):format(c.name, step, callArg))
                         callArg = c.name
@@ -7275,7 +7301,7 @@ function Bot.claimChests()
                             end
                         end
                     end
-                    if spentIn == nil and not isObby and not isRiftChest then
+                    if spentIn == nil and not isObby and not isRiftChest and c.riftkey then
                         log(("key chest proof %s step %d NO SPEND with key and display name - third attempt ClaimChest(%s, true)"):format(c.name, step, c.name))
                         if not Bot.botLive() then break end
                         Bot.moveUntil = os.clock() + 10 Bot.moveOwner = "chest"
@@ -7302,6 +7328,7 @@ function Bot.claimChests()
                         local triedTxt = ("ClaimChest(%s) then (%s) then (%s, true)"):format(tostring(c.riftkey), c.name, c.name)
                         if isObby then triedTxt = "ClaimObbyChest(false)" end
                         if isRiftChest then triedTxt = ("UnlockRiftChest(%s, false) then (%s, true)"):format(callArg, callArg) end
+                        if not isObby and not isRiftChest then triedTxt = ("UnlockEventChest(%s, true) then (%s, false) then ClaimChest(%s) then (%s, true)"):format(callArg, callArg, c.name, c.name) end
                         log(("key chest REJECT %s | no key spent | keys still %s | %s | tried %s at dist %s"):format(c.name, tostring(keysBefore), cd2, triedTxt, tostring(math.floor(dist))))
                         break
                     end
