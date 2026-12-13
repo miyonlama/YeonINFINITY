@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v81 - admin panel
+--[[ BGSI | YeonINFINITY v82 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -335,11 +335,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v81/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v82/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 81
+local YEON_VERSION = 82
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -4403,6 +4403,16 @@ local function chestNoProof(c)
     return c.name == "Infinity Chest" or c.name == "Ticket Chest"
 end
 
+-- v82: a chest's shop product, read from Shared.Data.Chests. Used in
+-- the park note, so a refused chest names its own purchase id.
+local function chestDevProduct(name)
+    local ok, m = pcall(function() return require(RS.Shared.Data.Chests) end)
+    if ok and type(m) == "table" and type(m[name]) == "table" then
+        return m[name].DevProduct
+    end
+    return nil
+end
+
 local function chestConfirmBg(c, label, before, isKey, spend)
     if Bot.chests.confirming[c.name] then return end
     Bot.chests.confirming[c.name] = true
@@ -4445,6 +4455,20 @@ local function chestConfirmBg(c, label, before, isKey, spend)
                     end
                     local cd3 = ra2 ~= nil and ("cdLeft=" .. math.max(0, math.floor(ra2 - chestNow()))) or "cd=none"
                     log(("world chest REJECT %s | no THIS-chest field change after send | %s | try %d"):format(c.name, cd3, Bot.chests.tries[c.name] or 0))
+                    -- v82 park: after 3 sends with no field change,
+                    -- back off 5 min. A hand click on such a chest
+                    -- fails too (spy, v81), so the server refuses it,
+                    -- not the call name. Parking stops the walks from
+                    -- stealing moves from the gift and egg jobs.
+                    Bot.chests.bad = Bot.chests.bad or {}
+                    local bad = (Bot.chests.bad[c.name] or 0) + 1
+                    Bot.chests.bad[c.name] = bad
+                    if bad >= 3 then
+                        Bot.chests.nextAt[c.name] = os.clock() + 300
+                        if bad == 3 then
+                            log(("world chest %s parked 5 min | %d sends, no field change, and a hand click fails | product id %s"):format(c.name, bad, tostring(chestDevProduct(c.name))))
+                        end
+                    end
                 end
             end
         end)
