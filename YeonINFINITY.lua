@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v104 - admin panel
+--[[ BGSI | YeonINFINITY v105 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -12,7 +12,10 @@
              A gum or flavor costs more than d.Coins? Blow and sell bubbles
              until the balance covers it, then buy once.
              When tutorial-7 is complete the engine stops by itself.
-     Self-test (v104, Debug tab): RUN SELF-TEST checks hatch
+     Self-test (v105, Debug tab): one tap runs the checks and
+             auto-copies the report. v104 put the report function
+             after its button, so the tap failed; v105 declares
+             it before the Debug tab. Checks hatch
              travel, egg list/costs, the exact egg finder, payload
              counting, pickups and remotes. One report block copies
              to the clipboard; offline fake-game tests cover cost
@@ -524,11 +527,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v104/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v105/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 104
+local YEON_VERSION = 105
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1848,6 +1851,66 @@ local webStatus = new("TextLabel", {
     TextXAlignment = Enum.TextXAlignment.Left,
     ZIndex = 12,
 }, webPage)
+------------------------------------------------------------------ self-test
+-- One read-only report for the user to paste back. Nothing here
+-- sends a remote, moves the player, or changes a setting. The
+-- egg travel check resolves the spawn and looks for the egg
+-- model only. Safe to run any time.
+local function stNum(n) local ok, t = pcall(function() return fmtNum(n) end) return ok and t or tostring(n) end
+local function stCount(t) local n = 0 if type(t) == "table" then for _ in pairs(t) do n += 1 end end return n end
+local function stFull(inst) local ok, t = pcall(function() return inst:GetFullName() end) return ok and t or "?" end
+local function selfTestReport()
+    local L = {}
+    local function line(k, v) L[#L + 1] = ("%-22s %s"):format(k .. ":", tostring(v)) end
+    L[#L + 1] = ("===== SELFTEST v%s | %s ====="):format(tostring(YEON_VERSION), os.date("%Y-%m-%d %H:%M:%S"))
+    line("picked egg", CFG.EggName)
+    L[#L + 1] = "----- hatch -----"
+    line("hatch count", CFG.HatchCount)
+    line("fast hatch", CFG.FastHatch)
+    line("go to egg", CFG.HatchGoTo)
+    line("hatch delay", CFG.HatchDelay)
+    local live = eggLiveNames()
+    line("live eggs", #live)
+    line("picked in live", eggLiveHas(CFG.EggName) and "yes" or "NO")
+    local def = type(EggLive.defs) == "table" and EggLive.defs[CFG.EggName] or nil
+    if def then
+        local amt, cur = eggDefCost(def)
+        line("cost", amt and (("%s %s"):format(stNum(amt), cur or "Coins")) or "unknown (kept listed)")
+    else
+        line("cost def", "egg not in game defs (kept as saved pick)")
+    end
+    local isl, w = eggIslandName(CFG.EggName)
+    line("egg island/world", (isl or "-") .. " / " .. (w or "-"))
+    local tgt = eggTeleportTarget(CFG.EggName)
+    line("teleport spawn", tgt and stFull(tgt) or "NONE FOUND")
+    local m = findEggByName(CFG.EggName)
+    if m then
+        local dp = "?"
+        pcall(function()
+            local me = here()
+            if me ~= Vector3.zero then dp = stNum(math.floor((m:GetPivot().Position - me).Magnitude)) .. " studs" end
+        end)
+        line("egg model now", "found, " .. dp .. " away")
+    else
+        line("egg model now", "NOT FOUND (travel sends to the spawn above)")
+    end
+    line("hatched total", Bot.hatched)
+    line("last hatch why", (Bot.hatchState and Bot.hatchState.lastWhy) or "-")
+    line("travel tries/ok", (Bot.hatchState and Bot.hatchState.travelTries or 0) .. "/" .. (Bot.hatchState and Bot.hatchState.travelOk or 0))
+    L[#L + 1] = "----- pickups -----"
+    line("remote", Pickups.remote() and "ok" or "NOT FOUND")
+    line("on ground/sent/got", "see Main tab label")
+    line("stripped/dropped", Pickups.stripped .. "/" .. Pickups.dropped)
+    line("sent ids held", stCount(Pickups.sentIds))
+    line("game table", Pickups.gameTbl and "found" or "not found (searched every 30s)")
+    L[#L + 1] = "----- remotes -----"
+    line("remote event", remoteEvent and "ok" or "NOT FOUND")
+    line("network module", netModule and "ok" or "not found")
+    line("paste hint", "send this whole block back; no log hunt needed")
+    L[#L + 1] = "===== END SELFTEST ====="
+    return table.concat(L, "\n")
+end
+
 local debugPage
 local debugLbl
 local updateBtn
@@ -1918,16 +1981,16 @@ debugLbl = infoLabel(debugPage, "hosted: checking", 48)
 spacer(debugPage, 2)
 spacer(debugPage, 2)
 caption(debugPage, "SELF-TEST")
-selfTestLbl = infoLabel(debugPage, "Checks hatch travel, egg list and costs, pickups and remotes. Sends nothing. Copies one report block to paste back.", 48)
+selfTestLbl = infoLabel(debugPage, "One tap: runs the checks, then auto-copies the report. Paste it back here. Sends nothing, moves nothing.", 48)
 spacer(debugPage, 2)
-selfTestBtn = button(debugPage, "RUN SELF-TEST + COPY REPORT", COL.btn, function()
+selfTestBtn = button(debugPage, "RUN SELF-TEST + AUTO-COPY", COL.btn, function()
     task.spawn(function()
         local ok, txt = pcall(selfTestReport)
         if not ok then txt = "SELFTEST FAILED TO RUN: " .. tostring(txt) end
         if selfTestLbl then selfTestLbl.Text = txt:sub(1, 900) end
         local copied = false
         if typeof(setclipboard) == "function" then copied = pcall(function() setclipboard(txt) end) end
-        log(copied and ("self-test report copied (%d chars) - paste it back here"):format(#txt)
+        log(copied and ("self-test done, report auto-copied (%d chars) - paste it back here"):format(#txt)
             or "SELFTEST COPY FAILED: setclipboard not available - select the report text above or send a screenshot")
     end)
 end)
@@ -5351,65 +5414,6 @@ function Bot.collectPickups()
     return ground
 end
 
------------------------------------------------------------------- self-test
--- One read-only report for the user to paste back. Nothing here
--- sends a remote, moves the player, or changes a setting. The
--- egg travel check resolves the spawn and looks for the egg
--- model only. Safe to run any time.
-local function stNum(n) local ok, t = pcall(function() return fmtNum(n) end) return ok and t or tostring(n) end
-local function stCount(t) local n = 0 if type(t) == "table" then for _ in pairs(t) do n += 1 end end return n end
-local function stFull(inst) local ok, t = pcall(function() return inst:GetFullName() end) return ok and t or "?" end
-local function selfTestReport()
-    local L = {}
-    local function line(k, v) L[#L + 1] = ("%-22s %s"):format(k .. ":", tostring(v)) end
-    L[#L + 1] = ("===== SELFTEST v%s | %s ====="):format(tostring(YEON_VERSION), os.date("%Y-%m-%d %H:%M:%S"))
-    line("picked egg", CFG.EggName)
-    L[#L + 1] = "----- hatch -----"
-    line("hatch count", CFG.HatchCount)
-    line("fast hatch", CFG.FastHatch)
-    line("go to egg", CFG.HatchGoTo)
-    line("hatch delay", CFG.HatchDelay)
-    local live = eggLiveNames()
-    line("live eggs", #live)
-    line("picked in live", eggLiveHas(CFG.EggName) and "yes" or "NO")
-    local def = type(EggLive.defs) == "table" and EggLive.defs[CFG.EggName] or nil
-    if def then
-        local amt, cur = eggDefCost(def)
-        line("cost", amt and (("%s %s"):format(stNum(amt), cur or "Coins")) or "unknown (kept listed)")
-    else
-        line("cost def", "egg not in game defs (kept as saved pick)")
-    end
-    local isl, w = eggIslandName(CFG.EggName)
-    line("egg island/world", (isl or "-") .. " / " .. (w or "-"))
-    local tgt = eggTeleportTarget(CFG.EggName)
-    line("teleport spawn", tgt and stFull(tgt) or "NONE FOUND")
-    local m = findEggByName(CFG.EggName)
-    if m then
-        local dp = "?"
-        pcall(function()
-            local me = here()
-            if me ~= Vector3.zero then dp = stNum(math.floor((m:GetPivot().Position - me).Magnitude)) .. " studs" end
-        end)
-        line("egg model now", "found, " .. dp .. " away")
-    else
-        line("egg model now", "NOT FOUND (travel sends to the spawn above)")
-    end
-    line("hatched total", Bot.hatched)
-    line("last hatch why", (Bot.hatchState and Bot.hatchState.lastWhy) or "-")
-    line("travel tries/ok", (Bot.hatchState and Bot.hatchState.travelTries or 0) .. "/" .. (Bot.hatchState and Bot.hatchState.travelOk or 0))
-    L[#L + 1] = "----- pickups -----"
-    line("remote", Pickups.remote() and "ok" or "NOT FOUND")
-    line("on ground/sent/got", "see Main tab label")
-    line("stripped/dropped", Pickups.stripped .. "/" .. Pickups.dropped)
-    line("sent ids held", stCount(Pickups.sentIds))
-    line("game table", Pickups.gameTbl and "found" or "not found (searched every 30s)")
-    L[#L + 1] = "----- remotes -----"
-    line("remote event", remoteEvent and "ok" or "NOT FOUND")
-    line("network module", netModule and "ok" or "not found")
-    line("paste hint", "send this whole block back; no log hunt needed")
-    L[#L + 1] = "===== END SELFTEST ====="
-    return table.concat(L, "\n")
-end
 
 ----------------------------------------------------------------------- loop
 function Bot.running_now(my)
