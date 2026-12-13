@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v95 - admin panel
+--[[ BGSI | YeonINFINITY v96 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -102,6 +102,17 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v96: pickups use the reference collector. The server
+             announces each pickup on Remotes.Pickups.SpawnPickups
+             with an Id; the bot sends CollectPickup(Id) for every
+             announced id, no walking needed. A sweep collects ids
+             of models already on the ground (Chunker folders and
+             the IcePalace/ShadowRealm Pickups roots). The hatch
+             hold now lasts until the collected models are gone
+             (max 5 s), not until the teleport returns. Fast hatch
+             refusals back off: failure streaks wait 2 s, 5 s,
+             15 s, then 30 s, and one proven batch resets the wait
+             to HatchDelay. Counting stays strict payload-only.
              v95: fast hatch is strict. A batch counts only the pets
              in the HatchEgg payload the tap saw after that send.
              No cooldown fallback, no send-count fallback, no
@@ -367,14 +378,18 @@ local CFG = {
     HatchWait   = 2.0,
     HatchDelay  = 0.25,
     FastHatch   = true,
+    HatchFailBackoff = true,
     HatchGoTo   = true,
 
     -- onboarding
     Onboarding  = true,
     OnbGap      = 0.45,
 
-    -- ground pickups (Coin, Coin Pile, Gem, ...)
+    -- ground pickups: remote collector by pickup id (v96, from the
+    -- reference). AutoPickups = coins/gems collector. Ice shards use
+    -- the same collector; there is no separate walk.
     AutoPickups = true,
+    AutoIceShards = true,
     PickupRange = 30,
     PickupEvery = 1.2,
 
@@ -440,14 +455,14 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v95/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v96/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 95
+local YEON_VERSION = 96
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
-              hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0 },
+              hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
               hatchHoldUntil = 0, hatchHoldWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
               blows = 0, hatches = 0, gums = 0, climbs = 0, climbBlows = 0, stall = 0,
@@ -485,6 +500,7 @@ function Bot.saveSettings()
                      HatchGoTo = CFG.HatchGoTo },
             Gifts = { StandOffset = CFG.StandOffset, IdleCycles = CFG.IdleCycles },
             Onboarding = CFG.Onboarding, AutoPickups = CFG.AutoPickups,
+            AutoIceShards = CFG.AutoIceShards, HatchFailBackoff = CFG.HatchFailBackoff,
             BlockAFK = CFG.BlockAFK, KeepAlive = CFG.KeepAlive,
             AutoPrizes = CFG.AutoPrizes,
             AutoMiles = CFG.AutoMiles, AutoDaily = CFG.AutoDaily,
@@ -539,7 +555,7 @@ function Bot.loadSettings()
         local so = num(d.Gifts.StandOffset) if so then CFG.StandOffset = so end
         local ic = num(d.Gifts.IdleCycles) if ic and ic >= 1 then CFG.IdleCycles = math.floor(ic) end
     end
-    for _, k in ipairs({ "Onboarding", "AutoPickups", "BlockAFK", "KeepAlive", "AutoPrizes",
+    for _, k in ipairs({ "Onboarding", "AutoPickups", "AutoIceShards", "HatchFailBackoff", "BlockAFK", "KeepAlive", "AutoPrizes",
                          "AutoMiles", "AutoDaily", "AutoPlay", "AutoPass", "AutoChal",
                          "AutoIndex", "AutoGuild",
                          "AutoChests", "AutoPeppermint", "AutoPresentRain",
@@ -1364,10 +1380,14 @@ local statsLbl = new("TextLabel", {
     ZIndex = 12,
 }, mainPage)
 local pickLabel
-pickToggle = row(mainPage, "Collect ground pickups", CFG.AutoPickups, function(v)
+pickToggle = row(mainPage, "Collect ground pickups (coins/gems, no walk)", CFG.AutoPickups, function(v)
     CFG.AutoPickups = v
     Bot.saveSettings()
     if pickLabel then pickLabel.Text = v and "pickups: scanning" or "pickups: off" end
+end)
+iceShardToggle = row(mainPage, "Auto collect Ice Shards", CFG.AutoIceShards, function(v)
+    CFG.AutoIceShards = v
+    Bot.saveSettings()
 end)
 pickLabel = infoLabel(mainPage, "pickups: scanning", 16)
 afkToggle = row(mainPage, "Block AFK auto-rejoin", CFG.BlockAFK, function(v)
@@ -1451,6 +1471,9 @@ row(hatchPage, "Go to egg (off = hatch only when already at the egg)", CFG.Hatch
 end)
 row(hatchPage, "Fast hatch (fire blind, count only payload pets)", CFG.FastHatch, function(v)
     CFG.FastHatch = v; Bot.saveSettings()
+end)
+row(hatchPage, "Refused fast hatch backoff (2s/5s/15s/30s)", CFG.HatchFailBackoff, function(v)
+    CFG.HatchFailBackoff = v; Bot.saveSettings()
 end)
 field(hatchPage, "Time between hatches (fast mode, seconds)", CFG.HatchDelay, function(s)
     local n = tonumber(s)
@@ -4565,6 +4588,13 @@ local function hatchLoopStep()
         if eggLbl then eggLbl.Text = "egg: cooling down" end
         return 0.5
     end
+    -- v96 refusal backoff (fast mode): a refused send must not
+    -- refire every HatchDelay seconds. Streak waits: 2 s, 5 s,
+    -- 15 s, then 30 s. One proven batch resets the streak below.
+    if CFG.FastHatch and CFG.HatchFailBackoff and os.clock() < (Bot.hatchState.failUntil or 0) then
+        if eggLbl then eggLbl.Text = "egg: hatch refused - waiting " .. tostring(math.max(1, math.ceil(Bot.hatchState.failUntil - os.clock()))) .. "s" end
+        return 0.5
+    end
     -- v95: a missing egg model is cached for 3 s. findEggByName
     -- walks all of Workspace on a miss, so the old one-second
     -- loop re-scanned every pass while the egg was not in this map.
@@ -4615,6 +4645,7 @@ local function hatchLoopStep()
     local wasAt = Bot.hatchState.at or 0
     local ok, n = hatch(egg)
     if ok then
+        Bot.hatchState.failN, Bot.hatchState.failUntil = 0, 0
         Bot.hatched += n
         Bot.hatchState.at = os.clock()
         if refreshStats then refreshStats() end
@@ -4636,6 +4667,19 @@ local function hatchLoopStep()
         return CFG.FastHatch and (CFG.HatchDelay or 0.25) or 0.15
     end
     if eggLbl then eggLbl.Text = "egg: " .. tostring(n or "failed") end
+    -- v96: grow the refusal wait with the streak. Only the two
+    -- not-counted payload failures back off; a teleport failure
+    -- retries on the normal 1 s pass.
+    if CFG.FastHatch and CFG.HatchFailBackoff and type(n) == "string"
+        and n:find("not counted", 1, true) then
+        local st = Bot.hatchState
+        st.failN = (st.failN or 0) + 1
+        local waits = { 2, 5, 15, 30 }
+        local w = waits[math.min(st.failN, #waits)]
+        st.failUntil = os.clock() + w
+        if eggLbl then eggLbl.Text = ("egg: %s (wait %ds)"):format(n, w) end
+        return 0.5
+    end
     return 1
 end
 function Bot.hatchLoopStart(my)
@@ -4653,50 +4697,178 @@ function Bot.hatchLoopStart(my)
 end
 
 ------------------------------------------------------------- ground pickups
--- The game spawns coin and gem models in Rendered.Pickups and its own client
--- script fires Remotes.Pickups.CollectPickup when you walk within 7.5 studs.
--- We do not fake that: we walk to the nearest one and let the game collect it.
+-- v96 remote collector (reference method). The server announces
+-- pickups on Remotes.Pickups.SpawnPickups as a list of
+-- { Id = uuid, Root = folder }. Collecting is
+-- Remotes.Pickups.CollectPickup(Id). No walking is needed.
+-- Both switches (AutoPickups coins/gems, AutoIceShards) run this
+-- one collector: every announced pickup, each once.
+local Pickups = { queue = {}, sentIds = {}, sent = 0, got = 0, roots = {}, cachedRemote = nil }
+function Pickups.remote()
+    local r = Pickups.cachedRemote
+    if r and r.Parent then return r end
+    pcall(function()
+        local node = RS:FindFirstChild("Remotes")
+        node = node and node:FindFirstChild("Pickups")
+        r = node and node:FindFirstChild("CollectPickup")
+    end)
+    if not r then r = RS:FindFirstChild("CollectPickup", true) end
+    if r and r:IsA("BaseRemoteEvent") then Pickups.cachedRemote = r return r end
+    return nil
+end
+function Pickups.sendId(id)
+    if type(id) ~= "string" or id == "" or Pickups.sentIds[id] then return false end
+    local r = Pickups.remote()
+    if not r then return false end
+    Pickups.sentIds[id] = true
+    local ok = pcall(function() r:FireServer(id) end)
+    if ok then Pickups.sent += 1 end
+    return ok
+end
+-- Live announcements: collect at once while a switch is on, else
+-- hold a capped queue (300) for later. Spam logs stay bounded: a
+-- state line prints once per minute while the remote is missing.
+task.spawn(function()
+    if dead() then return end
+    pcall(function()
+        local function findSpawn()
+            local node = RS:FindFirstChild("Remotes")
+            node = node and node:FindFirstChild("Pickups")
+            local sp = node and node:FindFirstChild("SpawnPickups")
+            if not sp then sp = RS:FindFirstChild("SpawnPickups", true) end
+            return sp
+        end
+        local sp = findSpawn()
+        if sp and sp:IsA("RemoteEvent") then
+            sp.OnClientEvent:Connect(function(list)
+                if dead() then return end
+                if type(list) ~= "table" then return end
+                local on = CFG.AutoPickups or CFG.AutoIceShards
+                local qn = 0
+                for _, id in pairs(Pickups.queue) do qn += 1 end
+                for _, p in ipairs(list) do
+                    if type(p) == "table" and type(p.Id) == "string" then
+                        if typeof(p.Root) == "Instance" then Pickups.roots[p.Root] = true end
+                        if on then
+                            Pickups.sendId(p.Id)
+                        elseif qn < 300 then
+                            Pickups.queue[p.Id] = true qn += 1
+                        end
+                    end
+                end
+            end)
+            log("pickups: SpawnPickups tap on - collecting by id")
+        else
+            log("pickups: SpawnPickups not found - sweep only")
+        end
+    end)
+    pcall(function()
+        if netModule and type(netModule.Event) == "function" then
+            netModule.Event("ItemsReceived"):Connect(function(items)
+                if type(items) ~= "table" then return end
+                for _, it in ipairs(items) do
+                    if type(it) == "table" and it.Type == "Currency" then Pickups.got += 1 end
+                end
+            end)
+        end
+    end)
+end)
+
+-- The game client collects a pickup when you walk within 7.5 studs.
+-- v96 sends CollectPickup(id) directly instead (reference method).
 function Bot.collectPickups()
-    if not CFG.AutoPickups then return 0 end
+    if not CFG.AutoPickups and not CFG.AutoIceShards then return 0 end
     local now = os.clock()
     if Pick.at > now then return 0 end
     Pick.at = now + CFG.PickupEvery
 
-    local rendered = WS:FindFirstChild("Rendered")
-    local folder = rendered and rendered:FindFirstChild("Pickups")
-    if not folder then return 0 end
-
-    local me = here()
-    local seen, best, bestDist = {}, nil, nil
-    for _, m in ipairs(folder:GetChildren()) do
-        if m:IsA("Model") then
-            seen[m] = true
-            local ok, pivot = pcall(function() return m:GetPivot().Position end)
-            if ok and type(pivot) == "Vector3" then
-                local dist = (pivot - me).Magnitude
-                if not bestDist or dist < bestDist then best, bestDist = pivot, dist end
+    -- v96 hold (fixed): the old hold released the instant the
+    -- teleport returned, before the game's collect ran. The hold
+    -- now stays UP until the pickup models sent this pass are
+    -- gone from the ground (max 5 s), polled here in bounded
+    -- 0.1 s steps. The hatch loop waits the whole time.
+    local sentNow = {}
+    local function holdUntilGone(models)
+        if #models == 0 then return end
+        hatchHoldTap("pickups", 5)
+        local t0 = os.clock()
+        while os.clock() - t0 < 5 do
+            local left = false
+            for _, m in ipairs(models) do
+                if m.Parent then left = true break end
             end
+            if not left then break end
+            task.wait(0.1)
         end
-    end
-
-    for m in pairs(Pick.near) do
-        if not seen[m] then Pick.got += 1 end
-    end
-    Pick.near = seen
-    Bot.picked = Pick.got
-
-    if best and bestDist and bestDist > 6 then
-        -- v95: hold the hatch loop for the pickup trip, so it cannot
-        -- teleport back to the egg while the walk collects.
-        hatchHoldTap("pickups", 6)
-        if goTo(best, CFG.StandOffset) then Pick.moved += 1 end
         hatchHoldRelease("pickups")
     end
-    if pickLabel then
-        pickLabel.Text = ("pickups: %d on ground | %d collected | %d walked"):format(
-            #folder:GetChildren(), Pick.got, Pick.moved)
+
+    -- Remote collector (v96, reference method): sends by pickup id.
+    -- Live announcements are always tapped (see the SpawnPickups
+    -- hook below); this sweep covers the rest: this pass queue,
+    -- then models already on the ground. Sweep shapes: a Model with
+    -- no Root child, 1-40 descendants, parts plus visual bits only.
+    -- Only ids are sent; nothing is hidden or destroyed here.
+    local bits = { Attachment = true, ParticleEmitter = true, Beam = true, Trail = true,
+        PointLight = true, SurfaceLight = true, Sparkles = true, Decal = true, Texture = true,
+        SpecialMesh = true, Weld = true, WeldConstraint = true, Motor6D = true, BillboardGui = true,
+        TextLabel = true, ImageLabel = true, Highlight = true, SurfaceAppearance = true,
+        UIGradient = true }
+    local function isPickupModel(c)
+        if not c:IsA("Model") or c:FindFirstChild("Root") then return false end
+        local all = c:GetDescendants()
+        if #all < 1 or #all > 40 then return false end
+        local parts = 0
+        for _, d in ipairs(all) do
+            if d:IsA("BasePart") then parts += 1
+            elseif not bits[d.ClassName] then return false end
+        end
+        return parts >= 1
     end
-    return #folder:GetChildren()
+    local function sendId(id)
+        return Pickups.sendId(id)
+    end
+    holdUntilGone(sentNow)
+
+    -- Drain the announcement queue capped at 300 ids.
+    local qn = 0
+    for id in pairs(Pickups.queue) do
+        Pickups.queue[id] = nil
+        if sendId(id) then qn += 1 end
+        if qn >= 300 then break end
+    end
+    -- Model sweep: Chunker folders, the legacy Pickups folder, and
+    -- the IcePalace / ShadowRealm Pickups roots (reference roots).
+    local folders, seenF = {}, {}
+    local function addFolder(f)
+        if f and not seenF[f] then seenF[f] = true folders[#folders + 1] = f end
+    end
+    pcall(function()
+        local rend = WS:FindFirstChild("Rendered")
+        if rend then
+            for _, c in ipairs(rend:GetChildren()) do
+                if c.Name == "Chunker" or c.Name == "Pickups" then addFolder(c) end
+            end
+        end
+        for _, area in ipairs({ "IcePalace", "ShadowRealm" }) do
+            local a = WS:FindFirstChild(area)
+            addFolder(a and a:FindFirstChild("Pickups"))
+        end
+        for f in pairs(Pickups.roots) do addFolder(f) end
+    end)
+    local ground = 0
+    for _, f in ipairs(folders) do
+        for _, c in ipairs(f:GetChildren()) do
+            ground += 1
+            if isPickupModel(c) and sendId(c.Name) then sentNow[#sentNow + 1] = c end
+        end
+    end
+    holdUntilGone(sentNow)
+    if pickLabel then
+        pickLabel.Text = ("pickups: %d on ground | %d sent | %d collected | remote %s"):format(
+            ground, Pickups.sent, Pickups.got, Pickups.remote() and "ok" or "NOT FOUND")
+    end
+    return ground
 end
 
 ----------------------------------------------------------------------- loop
