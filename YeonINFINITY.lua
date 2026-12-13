@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v76 - admin panel
+--[[ BGSI | YeonINFINITY v77 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -78,6 +78,14 @@
              and drops Gift models in Rendered.Gifts, each claimed
              with ClaimGift(name). Spent count and a gone gift are
              the proofs. Two toggles only.
+             v77: ClaimGift alone does nothing (v76 log: 9 gifts
+             stayed). The bot now requires the game's own
+             Client.Effects.PhysicalItem module, which is the same
+             live table the client uses, and calls the gift's own
+             Hit 8 times. Hit 8 runs Collect -> ClaimGift and
+             destroys the model. A gift that leaves the live list
+             is the proof. The folder count is wrong for far gifts
+             (chunker unloads them), so the live list is used.
              v52 (Studio audit): world
              chests are Parts in workspace.Rendered.Chests and
              rift chests are Models in workspace.Rendered.Rifts;
@@ -307,11 +315,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v76/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v77/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 76
+local YEON_VERSION = 77
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -5487,44 +5495,169 @@ local function invGifts()
     return folder:GetChildren()
 end
 
+-- Gift objects, the real ones (v77). Client.Effects.PhysicalItem is
+-- already required by the game client, so require here returns the
+-- SAME table with the live gift list and its Hit method. A gift
+-- needs 8 hits (the game's own clicks); Hit number 8 runs Collect,
+-- which sends ClaimGift(model name) and destroys the model. Sending
+-- ClaimGift alone does nothing (v76 log: 9 gifts stayed put).
+local function invGiftAPI()
+    -- false means "tried, not readable": no retry, no log spam.
+    if Bot.invGiftAPI ~= nil then return Bot.invGiftAPI or nil end
+    local ok, m = pcall(function() return require(RS.Client.Effects.PhysicalItem) end)
+    if ok and type(m) == "table" and type(m.GetActiveGifts) == "function" then
+        Bot.invGiftAPI = m
+        return m
+    end
+    Bot.invGiftAPI = false
+    log("gift claim: PhysicalItem module not readable here - click path in use")
+    return nil
+end
+
+local function invGiftList()
+    local api = invGiftAPI()
+    local list = {}
+    if not api then return list end
+    local ok, m = pcall(function() return api:GetActiveGifts() end)
+    if ok and type(m) == "table" then
+        for model, obj in pairs(m) do
+            if model and obj then
+                list[#list + 1] = { model = model, obj = obj, name = tostring(model.Name) }
+            end
+        end
+    end
+    table.sort(list, function(a, b) return a.name < b.name end)
+    return list
+end
+
+-- How many gifts wait on the ground. A far gift leaves
+-- workspace.Rendered.Gifts (the game chunker unloads it), so the
+-- folder count is wrong; the live module list is the true count.
+local function invGiftCount()
+    local api = invGiftAPI()
+    if api then return #invGiftList() end
+    return #invGifts()
+end
+
 local function invCount(name)
     local d = playerData()
     if type(d) ~= "table" or type(d.Powerups) ~= "table" then return nil end
     return tonumber(d.Powerups[name]) or 0
 end
 
--- Claim what the boxes dropped. Each gift is a model in
--- Rendered.Gifts; the client's own path ends in ClaimGift(name).
-function Bot.invClaimGifts()
+-- Fallback (v77): the module is not readable, so click the gifts
+-- like a player. The game's own gift object counts a hit on a mouse
+-- or touch press while the gift is in range (15 studs, flat). Walk
+-- to each gift, aim the screen at it, then send 8 clicks.
+local function invClickGifts()
     local gifts = invGifts()
     if #gifts == 0 then return 0 end
-    local got = 0
+    local got, tried = 0, 0
+    local cam = WS.CurrentCamera
     for _, g in ipairs(gifts) do
         if dead() then break end
+        if tried >= 8 then break end
+        tried = tried + 1
         local name = g.Name
         local pos = nil
         pcall(function() pos = g:GetPivot().Position end)
         if pos then
             local me = here()
             local flat = Vector3.new(pos.X - me.X, 0, pos.Z - me.Z).Magnitude
-            if flat > 12 then goTo(pos, 2) task.wait(0.2) end
-            Bot.moveUntil = os.clock() + 10
+            if flat > 10 then goTo(pos, 2) task.wait(0.25) end
+            Bot.moveUntil = os.clock() + 5
             Bot.moveOwner = "inv"
-            Bot.moveWhy = "gift claim"
-            local sent = fire("ClaimGift", name)
-            log(("gift claim %s | flatDist=%s | fireOk=%s"):format(
-                name, tostring(math.floor(flat)), tostring(sent)))
+            Bot.moveWhy = "gift click"
+            local at = nil
+            pcall(function()
+                local v = cam:WorldToViewportPoint(pos)
+                at = Vector2.new(v.X, v.Y)
+            end)
+            if not at then
+                at = Vector2.new(cam.ViewportSize.X * 0.5, cam.ViewportSize.Y * 0.5)
+            end
+            local clicks = 0
+            for _ = 1, 8 do
+                if dead() then break end
+                local ok = pcall(function()
+                    VU:CaptureController()
+                    VU:ClickButton1(at)
+                end)
+                if ok then clicks = clicks + 1 end
+                task.wait(0.12)
+            end
+            log(("gift click %s | flatDist=%s | clicks=%d/8"):format(
+                name, tostring(math.floor(flat)), clicks))
             local gone = false
-            for _ = 1, 15 do
-                task.wait(0.2)
+            for _ = 1, 25 do
+                task.wait(0.1)
                 if not g.Parent then gone = true break end
             end
             if gone then
                 got = got + 1
-                log(("gift claimed %s | model gone (proof)"):format(name))
+                log(("gift claimed %s | left the folder (proof)"):format(name))
             else
-                log(("gift claim %s REJECT | model still in Rendered.Gifts"):format(name))
+                log(("gift %s REJECT | clicks did not remove it"):format(name))
             end
+        end
+    end
+    if Bot.moveOwner == "inv" then Bot.moveUntil = 0 Bot.moveOwner = nil end
+    Bot.inv.giftsGot = (Bot.inv.giftsGot or 0) + got
+    return got
+end
+
+-- Claim what the boxes dropped, through the game's own Hit path.
+-- 8 hits per gift, walked close first (the game checks 15 studs,
+-- flat). A gift that leaves the live list is the proof.
+function Bot.invClaimGifts()
+    local api = invGiftAPI()
+    if not api then return invClickGifts() end
+    local gifts = invGiftList()
+    if #gifts == 0 then return 0 end
+    local got, tried = 0, 0
+    for _, g in ipairs(gifts) do
+        if dead() then break end
+        if tried >= 8 then break end
+        tried = tried + 1
+        local name = g.name
+        local pos = nil
+        pcall(function() pos = g.model:GetPivot().Position end)
+        local flat = nil
+        if pos then
+            local me = here()
+            flat = Vector3.new(pos.X - me.X, 0, pos.Z - me.Z).Magnitude
+            if flat > 10 then goTo(pos, 2) task.wait(0.2) end
+        end
+        Bot.moveUntil = os.clock() + 5
+        Bot.moveOwner = "inv"
+        Bot.moveWhy = "gift hit"
+        local hits = 0
+        for _ = 1, 8 do
+            if dead() then break end
+            local ok = pcall(function() g.obj:Hit() end)
+            if ok then hits = hits + 1 end
+            task.wait(0.07)
+        end
+        log(("gift hit %s | flatDist=%s | hits=%d/8"):format(
+            name, flat ~= nil and tostring(math.floor(flat)) or "?", hits))
+        -- Hit 8 runs Collect: ClaimGift, then the model explodes
+        -- and is destroyed, so it leaves the live list.
+        local gone = false
+        for _ = 1, 25 do
+            task.wait(0.1)
+            local okL, live = pcall(function() return api:GetActiveGifts() end)
+            if okL and type(live) == "table" then
+                if live[g.model] == nil then gone = true break end
+            elseif not g.model.Parent then
+                gone = true
+                break
+            end
+        end
+        if gone then
+            got = got + 1
+            log(("gift claimed %s | left the live list (proof)"):format(name))
+        else
+            log(("gift %s REJECT | still in the live list after %d hit(s)"):format(name, hits))
         end
     end
     if Bot.moveOwner == "inv" then Bot.moveUntil = 0 Bot.moveOwner = nil end
@@ -5541,21 +5674,21 @@ function Bot.invOpenBox()
         local n = invCount(name)
         if type(n) == "number" and n > 0 then
             local count = math.min(n, 50)
-            local before = #invGifts()
+            local before = invGiftCount()
             local sent = fire("UseGift", name, count)
             log(("box open %s | have=%d send=%d | fireOk=%s"):format(name, n, count, tostring(sent)))
             if not sent then return false end
             local made = 0
             for _ = 1, 25 do
                 task.wait(0.15)
-                local nowN = #invGifts()
+                local nowN = invGiftCount()
                 if nowN > before then made = nowN - before break end
             end
             local left = invCount(name)
             if made > 0 or (type(left) == "number" and left < n) then
                 Bot.inv.opened = (Bot.inv.opened or 0) + math.max(1, n - (left or n))
                 log(("box opened %s | gifts now=%d | items now=%s (proof)"):format(
-                    name, #invGifts(), tostring(left)))
+                    name, invGiftCount(), tostring(left)))
                 return true
             end
             log(("box open %s REJECT | no gift, no item spent | items still %s"):format(name, tostring(left)))
@@ -5603,7 +5736,7 @@ function Bot.invLine()
         ("eggs: %s | egg items owned: %d"):format(CFG.AutoEggItems and "ON" or "OFF", 0),
         ("opened %d box(es) | gifts claimed %d | egg batches %d"):format(
             Bot.inv.opened or 0, Bot.inv.giftsGot or 0, Bot.inv.eggsGot or 0),
-        ("gifts on the ground: %d"):format(#invGifts()),
+        ("gifts on the ground: %d"):format(invGiftCount()),
     }
     local bOwned, eOwned = 0, 0
     if type(d) == "table" and type(d.Powerups) == "table" then
@@ -5625,7 +5758,7 @@ function Bot.openInventory()
     local did = false
     if CFG.AutoBoxes then
         if Bot.invClaimGifts() > 0 then did = true end
-        if #invGifts() == 0 and Bot.invOpenBox() then did = true end
+        if invGiftCount() == 0 and Bot.invOpenBox() then did = true end
     end
     if CFG.AutoEggItems and Bot.invOpenEgg() then did = true end
     pcall(function() if invLbl then invLbl.Text = Bot.invLine() end end)
