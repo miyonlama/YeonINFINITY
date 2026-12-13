@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v70 - admin panel
+--[[ BGSI | YeonINFINITY v71 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -275,11 +275,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v70/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v71/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 70
+local YEON_VERSION = 71
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -4346,48 +4346,108 @@ end
 -- game's own handler fires the claim. Falls back to clicking a visible
 -- button whose text is Unlock/Use/Claim through VirtualUser (the same
 -- input channel a real tap uses). Returns the path used, or nil.
-local function chestPress(inst)
-    if not inst then return nil end
-    local pp = nil
+-- Look for the chest prompt: first on the chest itself, then any
+-- enabled ProximityPrompt inside workspace.Rendered (a rift prompt is
+-- built at runtime, not in the asset).
+local function chestFindPrompt(inst)
+    local found = nil
+    if inst then
+        pcall(function()
+            for _, d in ipairs(inst:GetDescendants()) do
+                if d:IsA("ProximityPrompt") and d.Enabled then found = d return end
+            end
+        end)
+    end
+    if found then return found end
     pcall(function()
-        for _, d in ipairs(inst:GetDescendants()) do
-            if d:IsA("ProximityPrompt") and d.Enabled then pp = d break end
+        local rend = WS:FindFirstChild("Rendered")
+        if not rend then return end
+        for _, d in ipairs(rend:GetDescendants()) do
+            if d:IsA("ProximityPrompt") and d.Enabled then found = d return end
         end
     end)
-    if pp then
-        local ok = pcall(function() pp:InputHoldBegin() end)
-        if ok then
-            local hold = 0.15
-            pcall(function() hold = math.max(pp.HoldDuration, 0.15) end)
-            task.wait(hold + 0.15)
-            pcall(function() pp:InputHoldEnd() end)
-            return "prompt"
-        end
-    end
+    return found
+end
+
+-- Visible button that unlocks a chest. The game draws it as an icon
+-- with the word Unlock, so check the button text and a child label.
+local function chestGuiButton(chestName)
     local gui = LP:FindFirstChild("PlayerGui")
     if not gui then return nil end
-    local btn = nil
+    local hit = nil
     pcall(function()
         for _, d in ipairs(gui:GetDescendants()) do
-            if d:IsA("GuiButton") and d.Visible and type(d.Text) == "string" then
-                local t = string.lower(d.Text)
-                if t:find("unlock", 1, true) or t == "use" or t == "claim" or t == "collect" then
-                    btn = d
-                    break
+            if d:IsA("GuiButton") and d.Visible and d.AbsoluteSize.X > 0 then
+                local label = ""
+                if type(d.Text) == "string" then label = d.Text end
+                local tl = d:FindFirstChildWhichIsA("TextLabel", true)
+                if tl and type(tl.Text) == "string" then label = label .. " " .. tl.Text end
+                local l = string.lower(label)
+                if l:find("unlock", 1, true) or l == "use" or l:find("claim", 1, true) then
+                    hit = d
+                    return
                 end
             end
         end
     end)
-    if not btn then return nil end
-    local pos = nil
-    pcall(function() pos = btn.AbsolutePosition + btn.AbsoluteSize * 0.5 end)
-    if not pos then return nil end
-    local ok = pcall(function()
-        VU:CaptureController()
-        VU:ClickButton1(pos)
+    return hit
+end
+
+local function chestPressDiag(chestName)
+    local pps, btns = 0, {}
+    pcall(function()
+        local rend = WS:FindFirstChild("Rendered")
+        if rend then
+            for _, d in ipairs(rend:GetDescendants()) do
+                if d:IsA("ProximityPrompt") then pps = pps + 1 end
+            end
+        end
+        local gui = LP:FindFirstChild("PlayerGui")
+        if gui then
+            for _, d in ipairs(gui:GetDescendants()) do
+                if d:IsA("GuiButton") and d.Visible and type(d.Text) == "string"
+                    and d.Text ~= "" and #btns < 6 then
+                    btns[#btns + 1] = d.Text
+                end
+            end
+        end
     end)
-    task.wait(0.35)
-    return ok and "gui button" or nil
+    log(("chest press scan %s | prompts in Rendered=%d | gui buttons: %s"):format(
+        tostring(chestName), pps, #btns > 0 and table.concat(btns, " / ") or "none"))
+end
+
+-- The prompt appears a moment after you stand close, so look, wait,
+-- look again (about 2.4s), then report what was there.
+local function chestPress(inst, chestName)
+    for _ = 1, 6 do
+        local pp = chestFindPrompt(inst)
+        if pp then
+            local ok = pcall(function() pp:InputHoldBegin() end)
+            if ok then
+                local hold = 0.15
+                pcall(function() hold = math.max(pp.HoldDuration, 0.15) end)
+                task.wait(hold + 0.15)
+                pcall(function() pp:InputHoldEnd() end)
+                return "prompt"
+            end
+        end
+        local btn = chestGuiButton(chestName)
+        if btn then
+            local pos = nil
+            pcall(function() pos = btn.AbsolutePosition + btn.AbsoluteSize * 0.5 end)
+            if pos then
+                local ok = pcall(function()
+                    VU:CaptureController()
+                    VU:ClickButton1(pos)
+                end)
+                task.wait(0.35)
+                if ok then return "gui button" end
+            end
+        end
+        task.wait(0.4)
+    end
+    chestPressDiag(chestName)
+    return nil
 end
 
 -- Walk to the exact spot the game checks, and report the distance.
@@ -4554,6 +4614,12 @@ function Bot.chestSendWorld(c, label)
         log(("world chest REJECT %s | dist %s > 20 (prompt range) - not sent"):format(c.name, dist ~= nil and tostring(math.floor(dist)) or "?"))
         Bot.chests.nextAt[c.name] = os.clock() + (chestNoProof(c) and c.cd or 60)
         return
+    end
+    -- Infinity and Ticket have no cooldown field, so a send can never
+    -- prove itself. Press their own prompt first, like a player would.
+    if chestNoProof(c) then
+        local how = chestPress(chestFindWorld(c.name), c.name)
+        if how then log(("world chest proof %s PRESS via %s"):format(c.name, how)) end
     end
     local before = chestFieldSnap(c)
     Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + 1
@@ -4768,7 +4834,7 @@ function Bot.claimChests()
                     -- server listener sits behind that prompt, so a
                     -- press is the real open path. A spent key means
                     -- the server already opened it: skip the remotes.
-                    local pressHow = chestPress(inst)
+                    local pressHow = chestPress(inst, c.name)
                     if pressHow then
                         log(("key chest proof %s step %d PRESS via %s"):format(c.name, step, pressHow))
                         local pressedSpent = nil
