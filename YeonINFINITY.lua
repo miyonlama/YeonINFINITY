@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v82 - admin panel
+--[[ BGSI | YeonINFINITY v83 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -102,6 +102,12 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v83: auto mastery. Spy proof (v82 log): the game's own
+             Mastery Upgrade button sends UpgradeMastery(<tree>) with
+             one string. Bot sends the same, in the default F2P order
+             (Pets 15, Buffs 6, Rifts 1, Shops 9, Buffs 15, Buffs 20),
+             with coin and gem reserves, and proves it by a level up.
+             Falls back to the frame's own Unlock button on a reject.
              v81: spy proof from the v80 log - a hand click on the
              Season Chest sent UnlockEventChest(Season Chest, false)
              and the Season Key went 1 -> 0. ClaimChest sends are
@@ -322,6 +328,12 @@ local CFG = {
     PrizeEvery  = 3,
     SaveSettings = true,
 
+    -- mastery (unlocks near Outer Space, ~2,640m). Buys the plan below
+    -- in order and never drops below the two reserves.
+    Mastery     = true,
+    MasteryKeepCoins = 1000000,
+    MasteryKeepGems  = 20000,
+
     -- game AFK script: it rejoins after 12 minutes idle
     BlockAFK    = true,
     -- Roblox itself drops the client after ~20 minutes with no real input.
@@ -335,11 +347,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v82/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v83/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 82
+local YEON_VERSION = 83
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -388,6 +400,8 @@ function Bot.saveSettings()
             ChestFast = CFG.ChestFast,
             AutoBoxes = CFG.AutoBoxes,
             AutoEggItems = CFG.AutoEggItems,
+            Mastery = CFG.Mastery,
+            MasteryKeep = { Coins = CFG.MasteryKeepCoins, Gems = CFG.MasteryKeepGems },
             KeyCounts = { Golden = CFG.KeyGolden, Royal = CFG.KeyRoyal,
                           Super = CFG.KeySuper, Dice = CFG.KeyDice,
                           Season = CFG.KeySeason,
@@ -423,8 +437,12 @@ function Bot.loadSettings()
                          "AutoMiles", "AutoDaily", "AutoPlay", "AutoPass", "AutoChal",
                          "AutoChests", "AutoPeppermint", "AutoPresentRain",
                          "KeyNoLimit", "ChestFast",
-                         "AutoBoxes", "AutoEggItems" }) do
+                         "AutoBoxes", "AutoEggItems", "Mastery" }) do
         local b = bool(d[k]) if b ~= nil then CFG[k] = b end
+    end
+    if type(d.MasteryKeep) == "table" then
+        local c = num(d.MasteryKeep.Coins) if c then CFG.MasteryKeepCoins = math.max(0, c) end
+        local g = num(d.MasteryKeep.Gems) if g then CFG.MasteryKeepGems = math.max(0, g) end
     end
     if type(d.KeyCounts) == "table" then
         local km = { Golden = "KeyGolden", Royal = "KeyRoyal", Super = "KeySuper",
@@ -1347,6 +1365,41 @@ chestSpyBtn = button(chestPage, "SPY CHEST CLICKS (25 s)", COL.btn, function()
     Bot.chestSpy(25)
 end)
 local _chestSeed = pcall(function() if Bot.chestLine then Bot.chestLine() end end)
+
+--------------------------------------------------------------------- mastery tab
+-- v83: auto mastery. The remote takes one tree name (spy proof), so
+-- the plan only names trees and target levels; the server charges the
+-- next level's own cost from Shared.Data.Mastery. Nothing is sent while
+-- Data.MasteryLevels is missing (mastery unlocks near Outer Space).
+addTab("Mastery")
+Bot.masteryToggle = row(Tab.Mastery.page, "Auto buy mastery (Pets first, then Buffs)", CFG.Mastery, function(v)
+    CFG.Mastery = v
+    Bot.mastery.at = 0
+    Bot.saveSettings()
+end)
+spacer(Tab.Mastery.page, 2)
+caption(Tab.Mastery.page, "PLAN - DEFAULT PATH")
+Bot.masteryLbl = infoLabel(Tab.Mastery.page, "mastery: reading data", 62)
+field(Tab.Mastery.page, "Keep coins (reserve)", CFG.MasteryKeepCoins, function(s)
+    local n = tonumber(s)
+    if n then CFG.MasteryKeepCoins = math.max(0, math.floor(n)) Bot.saveSettings() end
+end)
+field(Tab.Mastery.page, "Keep gems (reserve)", CFG.MasteryKeepGems, function(s)
+    local n = tonumber(s)
+    if n then CFG.MasteryKeepGems = math.max(0, math.floor(n)) Bot.saveSettings() end
+end)
+Bot.masteryNowBtn = button(Tab.Mastery.page, "BUY NEXT NOW", COL.btn, function()
+    if dead() then return end
+    Bot.mastery.at = 0
+    local okM, errM = pcall(Bot.masteryTick)
+    if not okM then log("mastery now error: " .. tostring(errM):sub(1, 140)) end
+    if Bot.masteryLbl then Bot.masteryLbl.Text = Bot.masteryStatus() end
+end)
+Bot.masteryPlanBtn = button(Tab.Mastery.page, "SHOW PLAN IN LOG", COL.btn, function()
+    if dead() then return end
+    log("mastery plan: " .. Bot.masteryPlanText())
+    log("mastery state: " .. tostring(Bot.mastery.note))
+end)
 
 --------------------------------------------------------------------- inventory tab
 -- Bag items. Studio source pins the paths (v76):
@@ -3937,6 +3990,8 @@ local function tick(my)
         end
     end
 
+    if Bot.masteryTick then pcall(Bot.masteryTick) end
+
     Bot.collectPickups()
     doChallenges()
     if not Bot.running_now(my) then return #list, ready end
@@ -3944,6 +3999,7 @@ local function tick(my)
         Rw.labelAt = os.clock() + 3
         passLine()
         if Bot.chestLine then pcall(Bot.chestLine) end
+        if Bot.masteryLbl and Bot.masteryStatus then pcall(function() Bot.masteryLbl.Text = Bot.masteryStatus() end) end
     end
     return #list, ready
 end
@@ -5400,6 +5456,240 @@ function Bot.chestSpy(seconds)
         pcall(function() gm.__namecall = old setreadonly(gm, true) end)
         log(("spy done | %d FireServer call(s) seen"):format(count))
     end)
+end
+
+----------------------------------------------------------------------- mastery
+-- Spy proof (v82 log, 2026-12-13): the game's own Mastery Upgrade button
+-- sends RemoteEvent:FireServer("UpgradeMastery", <tree>) - one string,
+-- no level and no node id. The server picks the next level, charges
+-- Mastery.Upgrades[tree].Levels[level + 1].Cost and writes the new level
+-- into Data.MasteryLevels[tree]. The client only checks your money first.
+-- So the bot sends the same call and proves it by a level going up in
+-- fresh data. Mastery unlocks near Outer Space (~2,640m): while
+-- Data.MasteryLevels is not a table, nothing is sent.
+Bot.mastery = { at = 0, busy = false, fails = {}, buys = 0, note = "starting", spent = {} }
+
+local MasteryDef
+pcall(function()
+    local ok, m = pcall(function() return require(RS.Shared.Data.Mastery) end)
+    if ok and type(m) == "table" then MasteryDef = m end
+end)
+
+-- Default path from bgsi-mastery-priority.md (F2P order, 2026-12-12):
+-- Pets 1-15 (equip slots, shiny, teams, map, multi egg, faster hatch),
+-- Buffs 1-6 cheap coin levels, Rifts 1 (shard summoning), Shops 1-9
+-- (nearly free), Buffs 7-15 QoL, Buffs 17-20 only when gems are steady.
+local MASTERY_PLAN = {
+    { tree = "Pets",  to = 15 },
+    { tree = "Buffs", to = 6 },
+    { tree = "Rifts", to = 1 },
+    { tree = "Shops", to = 9 },
+    { tree = "Buffs", to = 15 },
+    { tree = "Buffs", to = 20 },
+}
+
+local function masteryLevel(d, tree)
+    if type(d) ~= "table" or type(d.MasteryLevels) ~= "table" then return nil end
+    return tonumber(d.MasteryLevels[tree]) or 0
+end
+
+-- Currencies live as plain fields on the data table (Coins, Gems,
+-- Tickets, Pearls, Candycanes...). Fall back to a Currencies table if
+-- a patch moves them.
+local function masteryBalance(d, cur)
+    if type(d) ~= "table" then return nil end
+    if type(d[cur]) == "number" then return d[cur] end
+    if type(d.Currencies) == "table" and type(d.Currencies[cur]) == "number" then return d.Currencies[cur] end
+    return nil
+end
+
+-- Next level cost as { Currency, Amount } from the game's own data
+-- module, or nil when it cannot be read (then nothing is sent - no
+-- blind spending).
+local function masteryCost(d, tree, level)
+    if not MasteryDef or type(MasteryDef.Upgrades) ~= "table" then return nil end
+    local t = MasteryDef.Upgrades[tree]
+    local lvl = t and t.Levels and t.Levels[level + 1]
+    local c = lvl and lvl.Cost
+    if type(c) ~= "table" then return nil end
+    local free = false
+    if type(lvl.UnlockEarly) == "function" then
+        local okE, v = pcall(lvl.UnlockEarly, d)
+        if okE and v then free = true end
+    end
+    if free then return { Currency = "Coins", Amount = 0, Free = true } end
+    return { Currency = tostring(c.Currency or c.Type or "?"), Amount = tonumber(c.Amount) or 0 }
+end
+
+local function masteryCostText(c)
+    if not c then return "cost ?" end
+    return ("%s %s"):format(fmtNum(c.Amount), tostring(c.Currency))
+end
+
+-- Option 3 fallback: press the frame's own "Unlock for" button, the
+-- path a player uses. Opens the Mastery icon first when the frame is
+-- not built yet.
+local function masteryClickUnlock()
+    local function clickBtn(b)
+        local pos = b.AbsolutePosition + b.AbsoluteSize / 2
+        local ok = pcall(function() VU:ClickButton1(pos) end)
+        return ok
+    end
+    local icon = nil
+    for _, g in ipairs(playerGui:GetDescendants()) do
+        if g:IsA("TextButton") and g.Visible and g.Name == "Mastery" and g.AbsoluteSize.X > 8 then icon = g break end
+    end
+    for _, g in ipairs(playerGui:GetDescendants()) do
+        if g:IsA("TextButton") and g.Visible and type(g.Text) == "string"
+            and g.Text:find("Unlock for", 1, true) and g.AbsoluteSize.X > 8 then
+            local txt = g.Text
+            if clickBtn(g) then return txt end
+        end
+    end
+    if icon and clickBtn(icon) then return "opened frame" end
+    return nil
+end
+
+-- Plan text for the log button.
+function Bot.masteryPlanText()
+    local d = playerData()
+    local parts = {}
+    for _, st in ipairs(MASTERY_PLAN) do
+        local lv = masteryLevel(d, st.tree)
+        parts[#parts + 1] = ("%s -> %d%s"):format(st.tree, st.to, lv ~= nil and (" (now lv" .. lv .. ")") or "")
+    end
+    return table.concat(parts, " | ")
+end
+
+-- Status line for the panel.
+function Bot.masteryStatus()
+    local d = playerData()
+    local M = Bot.mastery
+    if type(d) ~= "table" then return "mastery: no data" end
+    if type(d.MasteryLevels) ~= "table" then return "mastery: locked (unlocks at Outer Space)" end
+    local parts = {}
+    for _, st in ipairs(MASTERY_PLAN) do
+        local lv = tonumber(d.MasteryLevels[st.tree]) or 0
+        if lv < st.to then
+            local c = masteryCost(d, st.tree, lv)
+            parts[#parts + 1] = ("%s lv%d -> %d | next %s"):format(st.tree, lv, st.to, masteryCostText(c))
+            break
+        end
+    end
+    if #parts == 0 then parts[1] = "plan complete" end
+    parts[#parts + 1] = ("coins %s gems %s"):format(
+        fmtNum(masteryBalance(d, "Coins") or 0), fmtNum(masteryBalance(d, "Gems") or 0))
+    parts[#parts + 1] = ("bought %d"):format(M.buys or 0)
+    return "mastery: " .. table.concat(parts, " | ")
+end
+
+-- One buy per call. Plan order, reserve check, real send, level proof.
+function Bot.masteryTick()
+    local M = Bot.mastery
+    local now = os.clock()
+    if M.busy or now < M.at then return end
+    if not CFG.Mastery then M.note = "off" return end
+    local d = playerData()
+    if type(d) ~= "table" then return end
+    if type(d.MasteryLevels) ~= "table" then
+        M.note = "locked (unlocks at Outer Space)"
+        M.at = now + 30
+        return
+    end
+    local tree, level, target
+    for _, st in ipairs(MASTERY_PLAN) do
+        local lv = tonumber(d.MasteryLevels[st.tree]) or 0
+        if lv < st.to then tree, level, target = st.tree, lv, st.to break end
+    end
+    if not tree then
+        if M.note ~= "plan complete" then log("mastery plan complete | every step of the default path is bought") end
+        M.note = "plan complete"
+        M.at = now + 120
+        return
+    end
+    local cost = masteryCost(d, tree, level)
+    if not cost then
+        local note = tree .. " cost unreadable - not sending"
+        if M.lastNote ~= note then
+            log(("mastery WAIT %s lv%d | cost unreadable (Mastery data module not loaded) - no blind buy"):format(tree, level))
+            M.lastNote = note
+        end
+        M.note = note
+        M.at = now + 60
+        return
+    end
+    local keep = (cost.Currency == "Gems") and CFG.MasteryKeepGems or CFG.MasteryKeepCoins
+    if cost.Currency == "Tickets" or cost.Currency == "Pearls" or cost.Currency == "Candycanes" then keep = 0 end
+    local have = masteryBalance(d, cost.Currency)
+    if have == nil or have < (cost.Amount + keep) then
+        M.note = ("need %s %s (have %s, keep %s)"):format(fmtNum(cost.Amount + keep), cost.Currency, tostring(have), fmtNum(keep))
+        M.at = now + 30
+        return
+    end
+    M.busy = true
+    local before = level
+    M.note = "buying " .. tree
+    local sent = fire("UpgradeMastery", tree)
+    if not sent then
+        M.busy = false
+        M.note = "send failed"
+        M.at = os.clock() + 10
+        log(("mastery send FAILED %s (remote missing) - retry in 10s"):format(tree))
+        return
+    end
+    local after = nil
+    for _ = 1, 8 do
+        task.wait(0.4)
+        if dead() then break end
+        local d2 = playerData()
+        after = masteryLevel(d2, tree)
+        if after and after > before then break end
+    end
+    M.busy = false
+    if after and after > before then
+        M.buys = (M.buys or 0) + 1
+        M.fails[tree] = 0
+        M.spent[tree] = (M.spent[tree] or 0) + 1
+        M.note = ("%s lv%d"):format(tree, after)
+        log(("mastery PROVED %s lv%d -> lv%d | paid %s | bought %d this session"):format(
+            tree, before, after, masteryCostText(cost), M.buys))
+        M.at = os.clock() + 1.5
+        if Bot.masteryLbl then Bot.masteryLbl.Text = Bot.masteryStatus() end
+        return
+    end
+    M.fails[tree] = (M.fails[tree] or 0) + 1
+    local n = M.fails[tree]
+    M.note = ("reject %s lv%d"):format(tree, before)
+    if n == 1 then
+        M.at = os.clock() + 60
+        log(("mastery REJECT %s | no level change after send (still lv%d, target %d, cost %s) - retry in 60s"):format(
+            tree, before, target, masteryCostText(cost)))
+    elseif n == 2 then
+        M.at = os.clock() + 120
+        local how = masteryClickUnlock()
+        if how then
+            local after2 = nil
+            for _ = 1, 8 do
+                task.wait(0.4)
+                if dead() then break end
+                after2 = masteryLevel(playerData(), tree)
+                if after2 and after2 > before then break end
+            end
+            if after2 and after2 > before then
+                M.buys = (M.buys or 0) + 1
+                M.fails[tree] = 0
+                M.note = ("%s lv%d"):format(tree, after2)
+                log(("mastery PROVED %s lv%d -> lv%d via own Unlock button (%s) | remote alone was refused"):format(
+                    tree, before, after2, tostring(how)))
+                M.at = os.clock() + 2
+                return
+            end
+        end
+        log(("mastery REJECT %s | remote and own button both refused. Server gate. Retry in 2 min; check the frame by hand."):format(tree))
+    else
+        M.at = os.clock() + 300
+        log(("mastery blocked %s | %d refusals. Parked 5 min."):format(tree, n))
+    end
 end
 
 function Bot.chestCheck()
