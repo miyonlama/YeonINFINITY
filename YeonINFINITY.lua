@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v73 - admin panel
+--[[ BGSI | YeonINFINITY v74 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -60,7 +60,12 @@
              v73: one UnlockRiftChest call spends one key. ChestFast
              walks once, then sends the calls back to back and reads
              the key count between sends. A spent key proves the send
-             before it. 20 keys per pass, then 3s to the next pass. v52 (Studio audit): world
+             before it. 20 keys per pass, then 3s to the next pass.
+             v74: the multi probe sends UnlockRiftChest(key, true)
+             ONCE, only when the hard cap is exactly 2 keys, and
+             logs how many keys one call spends. Chest logs also
+             carry a keys/min figure (60s window) plus session
+             average, so the real speed is visible. v52 (Studio audit): world
              chests are Parts in workspace.Rendered.Chests and
              rift chests are Models in workspace.Rendered.Rifts;
              both open from the prompt path ClaimChest(name),
@@ -286,11 +291,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v73/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v74/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 73
+local YEON_VERSION = 74
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -4034,6 +4039,8 @@ Bot.chests.nextAt = Bot.chests.nextAt or {}
 Bot.chests.tries = Bot.chests.tries or {}
 Bot.chests.keySeen = Bot.chests.keySeen or {}
 Bot.chests.confirming = Bot.chests.confirming or {}
+Bot.chests.multiTried = Bot.chests.multiTried or {}
+Bot.chests.rate = Bot.chests.rate or {}
 
 -- Cooldown fallbacks are the game values (Shared.Data.Chests);
 -- the real gate is LocalData.Cooldowns[name], these only cover a
@@ -4724,13 +4731,42 @@ local function chestRiftModel(c)
     return x
 end
 
+-- Keys per minute (v74): one stamp per proved key, kept for a
+-- 60s window, so the log shows the real speed. total/t0 give the
+-- session average. Nothing is estimated.
+local function chestRateAdd(c, n)
+    local r = Bot.chests.rate[c.name]
+    if not r then
+        r = { at = {}, total = 0, t0 = os.clock() }
+        Bot.chests.rate[c.name] = r
+    end
+    local t = os.clock()
+    for _ = 1, (n or 1) do r.at[#r.at + 1] = t end
+    r.total = r.total + (n or 1)
+end
+
+local function chestRateText(c)
+    local r = Bot.chests.rate[c.name]
+    if not r then return "0 keys/min" end
+    local t = os.clock()
+    local keep = {}
+    for _, at in ipairs(r.at) do
+        if t - at <= 60 then keep[#keep + 1] = at end
+    end
+    r.at = keep
+    local span = t - (r.t0 or t)
+    local avg = span > 0 and (r.total * 60 / span) or 0
+    return ("%d keys/min now | %d keys this session | avg %d/min"):format(
+        #keep, r.total, math.floor(avg + 0.5))
+end
+
 -- Fast rift open (v73). The game spends one key per
 -- UnlockRiftChest call, so a spent key is the proof for the send
 -- just before it. Walk ONCE, then send the calls back to back and
 -- read the key count after each send. No walk or cooldown read
 -- between sends. A send that spends no key stops the burst (the
 -- chest is busy or gated), so nothing is claimed without proof.
-function Bot.chestRiftBurst(c, maxOpens)
+function Bot.chestRiftBurst(c, maxOpens, probeMulti)
     local have = chestKeyCount(c)
     if type(have) ~= "number" then
         log(("rift burst %s | key field missing - skipped"):format(c.name))
@@ -4748,6 +4784,37 @@ function Bot.chestRiftBurst(c, maxOpens)
         log(("rift burst %s | dist %s > 10 (rift prompt range) - not sent"):format(
             c.name, dist ~= nil and tostring(math.floor(dist)) or "?"))
         return 0
+    end
+    -- Multi probe (v74): the game's own multi call, sent ONCE. It
+    -- runs only when the hard cap is exactly 2 keys, so one call can
+    -- spend at most the 2 keys that exist. The log states what one
+    -- call spent, so multi is either a real batch or not.
+    if probeMulti then
+        local before = have
+        log(("rift multi probe %s | hard cap 2 keys | keys before=%d"):format(c.name, before))
+        local okSend = fire("UnlockRiftChest", c.riftkey, true)
+        Bot.moveUntil = os.clock() + 5 Bot.moveOwner = "chest"
+        log(("rift multi probe %s | SENT UnlockRiftChest(%s, true) once | fireOk=%s"):format(
+            c.name, c.riftkey, tostring(okSend)))
+        if not okSend then return 0 end
+        local spent = 0
+        for _ = 1, 20 do
+            task.wait(0.1)
+            local nowK = chestKeyCount(c)
+            if type(nowK) == "number" and nowK < before then
+                spent = before - nowK
+                break
+            end
+        end
+        if spent > 0 then
+            chestRateAdd(c, spent)
+            log(("rift multi probe %s | one call spent %d key(s) | multi %s | %s"):format(
+                c.name, spent, spent > 1 and "IS a real batch" or "is not a batch (one key per call)",
+                chestRateText(c)))
+        else
+            log(("rift multi probe %s | one call spent 0 keys | multi=true adds nothing"):format(c.name))
+        end
+        return spent
     end
     local opened, sent, last = 0, 0, have
     log(("rift burst %s | keys=%d dist=%s goal=%d sends"):format(
@@ -4775,14 +4842,15 @@ function Bot.chestRiftBurst(c, maxOpens)
             break
         end
         opened = opened + spent
+        chestRateAdd(c, spent)
         if spent > 1 then
             log(("rift burst %s | one send spent %d keys"):format(c.name, spent))
         end
         if last <= 0 then break end
     end
     if opened > 0 then
-        log(("rift burst %s | PROVED %d key(s) spent over %d send(s) | keys now %d"):format(
-            c.name, opened, sent, last))
+        log(("rift burst %s | PROVED %d key(s) spent over %d send(s) | keys now %d | %s"):format(
+            c.name, opened, sent, last, chestRateText(c)))
     elseif sent > 0 then
         log(("rift burst %s | REJECT %d send(s), no key spent | keys still %d"):format(
             c.name, sent, last))
@@ -4924,9 +4992,17 @@ function Bot.claimChests()
                 local fastSkip = false
                 if isRiftChest and CFG.ChestFast then
                     fastSkip = true
-                    local fastCap = math.min(limit, have, 20)
-                    if fastCap < 1 then fastCap = 1 end
-                    opened = Bot.chestRiftBurst(c, fastCap)
+                    -- Multi probe: one multi=true send, only when the
+                    -- hard cap is 2 keys, once per chest per session.
+                    local capNow = math.min(limit, have)
+                    if capNow == 2 and not Bot.chests.multiTried[c.name] then
+                        Bot.chests.multiTried[c.name] = true
+                        opened = Bot.chestRiftBurst(c, 2, true)
+                    else
+                        local fastCap = math.min(limit, have, 20)
+                        if fastCap < 1 then fastCap = 1 end
+                        opened = Bot.chestRiftBurst(c, fastCap)
+                    end
                     local leftNow = chestKeyCount(c)
                     if type(leftNow) == "number" then keysBefore = leftNow end
                 end
@@ -5087,6 +5163,7 @@ function Bot.claimChests()
                         break
                     end
                     opened = opened + 1
+                    if isRiftChest then chestRateAdd(c, spentIn) end
                     log(("key chest PROVED %s step %d | key spent x%d | keys now %s"):format(c.name, step, spentIn, tostring(keysBefore)))
                     task.wait(0.4)
                     local nowK2 = chestKeyCount(c)
@@ -5103,7 +5180,9 @@ function Bot.claimChests()
                 end
                 Bot.chests.nextAt[c.name] = os.clock() + waitNext
                 if opened > 0 then
-                    log(("key chest claimed %s x%d | %s | keys spent proved"):format(c.name, opened, callDesc))
+                    local rateTxt = isRiftChest and (" | " .. chestRateText(c)) or ""
+                    log(("key chest claimed %s x%d | %s | keys spent proved%s"):format(
+                        c.name, opened, callDesc, rateTxt))
                 end
             end
         end
