@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v87 - admin panel
+--[[ BGSI | YeonINFINITY v88 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -102,6 +102,10 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v88: Shrine tab - Bubble Shrine, Ice Palace Shrine, Dreamer
+             Shrine donations and a buff reroll that presses the game's
+             own Reroll button. Calls come from the reference script.
+             Every auto is off by default (a donation spends potions).
              v87: Pass tab button "DUMP CHALLENGE LABELS TO LOG" prints
              every percent label and task-like text in PlayerGui with
              its path, the counts, and the parsed tasks.
@@ -350,6 +354,19 @@ local CFG = {
     MasteryKeepCoins = 1000000,
     MasteryKeepGems  = 20000,
 
+    -- shrines (v88). Donations are a real spend, so every auto stays off.
+    -- A shrine takes one potion donation a day; auto tries every 4 h.
+    ShrinePotion    = "Lucky V",
+    ShrineAmount    = 400,
+    ShrinePotionIce = "Lucky V",
+    ShrineAmountIce = 400,
+    DreamerAmount   = 1,
+    ShrineTarget    = "",
+    AutoShrineBubble = false,
+    AutoShrineIce    = false,
+    AutoDreamer      = false,
+    AutoShrineReroll = false,
+
     -- game AFK script: it rejoins after 12 minutes idle
     BlockAFK    = true,
     -- Roblox itself drops the client after ~20 minutes with no real input.
@@ -363,11 +380,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v87/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v88/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 87
+local YEON_VERSION = 88
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -418,6 +435,11 @@ function Bot.saveSettings()
             AutoEggItems = CFG.AutoEggItems,
             Mastery = CFG.Mastery,
             MasteryKeep = { Coins = CFG.MasteryKeepCoins, Gems = CFG.MasteryKeepGems },
+            Shrines = { Potion = CFG.ShrinePotion, Amount = CFG.ShrineAmount,
+                        PotionIce = CFG.ShrinePotionIce, AmountIce = CFG.ShrineAmountIce,
+                        DreamerAmount = CFG.DreamerAmount, Target = CFG.ShrineTarget,
+                        Bubble = CFG.AutoShrineBubble, Ice = CFG.AutoShrineIce,
+                        Dreamer = CFG.AutoDreamer, Reroll = CFG.AutoShrineReroll },
             KeyCounts = { Golden = CFG.KeyGolden, Royal = CFG.KeyRoyal,
                           Super = CFG.KeySuper, Dice = CFG.KeyDice,
                           Season = CFG.KeySeason,
@@ -459,6 +481,19 @@ function Bot.loadSettings()
     if type(d.MasteryKeep) == "table" then
         local c = num(d.MasteryKeep.Coins) if c then CFG.MasteryKeepCoins = math.max(0, c) end
         local g = num(d.MasteryKeep.Gems) if g then CFG.MasteryKeepGems = math.max(0, g) end
+    end
+    if type(d.Shrines) == "table" then
+        local sh = d.Shrines
+        if type(sh.Potion) == "string" and sh.Potion ~= "" then CFG.ShrinePotion = sh.Potion end
+        if type(sh.PotionIce) == "string" and sh.PotionIce ~= "" then CFG.ShrinePotionIce = sh.PotionIce end
+        if type(sh.Target) == "string" then CFG.ShrineTarget = sh.Target end
+        local sa = num(sh.Amount) if sa then CFG.ShrineAmount = math.clamp(math.floor(sa), 1, 400) end
+        local si = num(sh.AmountIce) if si then CFG.ShrineAmountIce = math.clamp(math.floor(si), 1, 400) end
+        local sd = num(sh.DreamerAmount) if sd then CFG.DreamerAmount = math.clamp(math.floor(sd), 1, 100000) end
+        for tag, cfgKey in pairs({ Bubble = "AutoShrineBubble", Ice = "AutoShrineIce",
+                                   Dreamer = "AutoDreamer", Reroll = "AutoShrineReroll" }) do
+            local b = bool(sh[tag]) if b ~= nil then CFG[cfgKey] = b end
+        end
     end
     if type(d.KeyCounts) == "table" then
         local km = { Golden = "KeyGolden", Royal = "KeyRoyal", Super = "KeySuper",
@@ -1421,6 +1456,64 @@ Bot.masteryPlanBtn = button(Tab.Mastery.page, "SHOW PLAN IN LOG", COL.btn, funct
     log("mastery plan: " .. Bot.masteryPlanText())
     log("mastery state: " .. tostring(Bot.mastery.note))
 end)
+
+-- Shrines (v88)
+addTab("Shrine")
+local shrinePage = Tab.Shrine.page
+caption(shrinePage, "BUBBLE SHRINE")
+field(shrinePage, "Potion (name + level, e.g. Lucky V)", CFG.ShrinePotion, function(t)
+    CFG.ShrinePotion = t:gsub("%s+$", "")
+end)
+field(shrinePage, "Amount per donation (1-400)", CFG.ShrineAmount, function(t)
+    local n = tonumber(t)
+    if n then CFG.ShrineAmount = math.clamp(math.floor(n), 1, 400) end
+end)
+local shrineBubbleLbl = infoLabel(shrinePage, "bubble shrine: not tried", 28)
+shrineBubbleToggle = row(shrinePage, "Auto donate (every 4 h)", CFG.AutoShrineBubble, function(v)
+    CFG.AutoShrineBubble = v; Bot.saveSettings()
+end)
+shrineBubbleBtn = button(shrinePage, "DONATE BUBBLE SHRINE NOW", COL.btn, function()
+    pcall(Bot.shrineDonate, "bubble", true)
+end)
+caption(shrinePage, "ICE PALACE SHRINE")
+field(shrinePage, "Potion (name + level, e.g. Lucky V)", CFG.ShrinePotionIce, function(t)
+    CFG.ShrinePotionIce = t:gsub("%s+$", "")
+end)
+field(shrinePage, "Amount per donation (1-400)", CFG.ShrineAmountIce, function(t)
+    local n = tonumber(t)
+    if n then CFG.ShrineAmountIce = math.clamp(math.floor(n), 1, 400) end
+end)
+local shrineIceLbl = infoLabel(shrinePage, "ice shrine: not tried", 28)
+shrineIceToggle = row(shrinePage, "Auto donate (every 4 h)", CFG.AutoShrineIce, function(v)
+    CFG.AutoShrineIce = v; Bot.saveSettings()
+end)
+shrineIceBtn = button(shrinePage, "DONATE ICE SHRINE NOW", COL.btn, function()
+    pcall(Bot.shrineDonate, "ice", true)
+end)
+caption(shrinePage, "DREAMER SHRINE")
+field(shrinePage, "Dream Shards per donation", CFG.DreamerAmount, function(t)
+    local n = tonumber(t)
+    if n then CFG.DreamerAmount = math.clamp(math.floor(n), 1, 100000) end
+end)
+local shrineDreamerLbl = infoLabel(shrinePage, "dreamer shrine: not tried", 28)
+shrineDreamerToggle = row(shrinePage, "Auto donate (once a day, checked every 60 s)", CFG.AutoDreamer, function(v)
+    CFG.AutoDreamer = v; Bot.saveSettings()
+end)
+shrineDreamerBtn = button(shrinePage, "DONATE DREAM SHARDS NOW", COL.btn, function()
+    pcall(Bot.shrineDreamer, true)
+end)
+caption(shrinePage, "SHRINE BUFF REROLL")
+field(shrinePage, "Buff you want (empty = reroll without a stop)", CFG.ShrineTarget, function(t)
+    CFG.ShrineTarget = t:gsub("%s+$", "")
+end)
+local shrineRerollLbl = infoLabel(shrinePage, "reroll: not tried", 28)
+shrineRerollToggle = row(shrinePage, "Auto reroll with Shrine Tickets", CFG.AutoShrineReroll, function(v)
+    CFG.AutoShrineReroll = v; Bot.saveSettings()
+end)
+shrineRerollBtn = button(shrinePage, "PRESS REROLL NOW", COL.btn, function()
+    pcall(Bot.shrineReroll, true)
+end)
+Bot.shrineLbls = { bubble = shrineBubbleLbl, ice = shrineIceLbl, dreamer = shrineDreamerLbl, reroll = shrineRerollLbl }
 
 --------------------------------------------------------------------- inventory tab
 -- Bag items. Studio source pins the paths (v76):
@@ -4262,6 +4355,7 @@ local function tick(my)
     end
 
     if Bot.masteryTick then pcall(Bot.masteryTick) end
+    if Bot.shrineTick then pcall(Bot.shrineTick) end
 
     Bot.collectPickups()
     doChallenges()
@@ -5727,6 +5821,191 @@ function Bot.chestSpy(seconds)
         pcall(function() gm.__namecall = old setreadonly(gm, true) end)
         log(("spy done | %d FireServer call(s) seen"):format(count))
     end)
+end
+
+----------------------------------------------------------------------- shrines
+-- v88: Shrine tab. Calls copied from the reference script (Clauded-BGSI
+-- V1.1) and its spy notes (PlaceVersion 10774):
+--   Bubble Shrine: InvokeServer("DonateToShrine",
+--                  { Amount = n, Level = lv, Name = "Lucky", Type = "Potion" })
+--   Ice Palace:    InvokeServer("DonateToIceShrine", name, lv, n)
+--   Dreamer:       InvokeServer("DonateToDreamerShrine", shards). Data
+--                  DreamerShrine.LastDonationTime gates 24 h.
+--   Reroll:        the reference marks the remote UNKNOWN, so the bot
+--                  presses the shrine panel's own Reroll button instead.
+-- A shrine takes one potion donation a day, so auto waits 4 h between tries.
+Bot.shrine = { at = {}, note = {}, reroll = 0 }
+
+local SHRINE_ROMAN = { I = 1, II = 2, III = 3, IV = 4, V = 5, VI = 6, VII = 7 }
+
+-- "Lucky V" -> "Lucky", 5. "Secret Elixir" -> "Secret Elixir", 1.
+local function shrinePotion(text)
+    local s = tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if s == "" then return nil end
+    local name, lv = s:match("^(.-)%s+([IVX]+)$")
+    if name and SHRINE_ROMAN[lv] then return name, SHRINE_ROMAN[lv] end
+    return s, 1
+end
+
+local function shrineData(which)
+    local d = playerData()
+    if type(d) ~= "table" then return nil, nil end
+    if which == "bubble" then return d, d.BubbleShrine end
+    return d, d.IceShrine
+end
+
+function Bot.shrineDonate(which, manual)
+    local S = Bot.shrine
+    local label = (which == "bubble") and "Bubble Shrine" or "Ice Palace Shrine"
+    local name, lv = shrinePotion((which == "bubble") and CFG.ShrinePotion or CFG.ShrinePotionIce)
+    if not name then
+        S.note[which] = "potion text empty"
+        log("shrine " .. label .. ": potion text is empty - nothing sent")
+        return false
+    end
+    local rawN = (which == "bubble") and CFG.ShrineAmount or CFG.ShrineAmountIce
+    local n = math.clamp(math.floor(tonumber(rawN) or 400), 1, 400)
+    if not netModule or type(netModule.InvokeServer) ~= "function" then
+        S.note[which] = "no network module"
+        log("shrine " .. label .. ": no network module - nothing sent")
+        return false
+    end
+    local _, before = shrineData(which)
+    local xpBefore = type(before) == "table" and tonumber(before.Experience or before.XPOffered) or nil
+    local ok, err
+    if which == "bubble" then
+        ok, err = pcall(function()
+            netModule:InvokeServer("DonateToShrine", { Amount = n, Level = lv, Name = name, Type = "Potion" })
+        end)
+    else
+        ok, err = pcall(function()
+            netModule:InvokeServer("DonateToIceShrine", name, lv, n)
+        end)
+    end
+    if not ok then
+        S.note[which] = ("send failed: %s"):format(tostring(err):sub(1, 60))
+        S.at[which] = os.clock() + 600
+        log(("shrine %s FAILED: %s"):format(label, tostring(err):sub(1, 120)))
+        return false
+    end
+    S.at[which] = os.clock() + 4 * 3600
+    S.note[which] = ("sent %d x %s %d"):format(n, name, lv)
+    log(("shrine %s: sent %d x %s %d - reading the answer"):format(label, n, name, lv))
+    task.delay(1.5, function()
+        local _, after = shrineData(which)
+        local xp = type(after) == "table" and tonumber(after.Experience or after.XPOffered) or nil
+        if xp and (not xpBefore or xp > xpBefore) then
+            S.note[which] = ("donated %d x %s %d | shrine XP %s"):format(n, name, lv, fmtNum(xp))
+            log("shrine " .. S.note[which])
+        else
+            log(("shrine %s: no XP field changed after the send (may still be accepted)"):format(label))
+        end
+    end)
+    return true
+end
+
+function Bot.shrineDreamer(manual)
+    local S = Bot.shrine
+    local d = playerData()
+    if type(d) ~= "table" then return false end
+    local sd = type(d.DreamerShrine) == "table" and d.DreamerShrine or nil
+    local last = sd and tonumber(sd.LastDonationTime) or 0
+    local left = last + 86400 - os.time()
+    local want = math.clamp(math.floor(tonumber(CFG.DreamerAmount) or 1), 1, 100000)
+    local have = type(d.Powerups) == "table" and tonumber(d.Powerups["Dream Shard"]) or nil
+    if left > 0 and not manual then
+        S.note.dreamer = ("next donation in %dh %dm"):format(left // 3600, left % 3600 // 60)
+        return false
+    end
+    if have and have < want then
+        S.note.dreamer = ("need %d Dream Shards, have %s"):format(want, fmtNum(have))
+        return false
+    end
+    if not netModule or type(netModule.InvokeServer) ~= "function" then
+        S.note.dreamer = "no network module"
+        log("shrine Dreamer: no network module - nothing sent")
+        return false
+    end
+    local ok, err = pcall(function() netModule:InvokeServer("DonateToDreamerShrine", want) end)
+    if not ok then
+        S.note.dreamer = ("send failed: %s"):format(tostring(err):sub(1, 60))
+        S.at.dreamer = os.clock() + 600
+        log("shrine Dreamer FAILED: " .. tostring(err):sub(1, 120))
+        return false
+    end
+    S.at.dreamer = os.clock() + 60
+    S.note.dreamer = ("sent %d Dream Shard(s)"):format(want)
+    log("shrine Dreamer: " .. S.note.dreamer .. " - check DreamerShrine data for the new time")
+    return true
+end
+
+-- No proven remote name for the reroll, so this presses the game's own
+-- Reroll button in the Shrine screen. It stops when the wanted buff text
+-- shows up near it.
+function Bot.shrineReroll(manual)
+    local S = Bot.shrine
+    local want = tostring(CFG.ShrineTarget or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+    local btn = nil
+    for _, d in ipairs(playerGui:GetDescendants()) do
+        if d:IsA("GuiObject") and d.Visible and d:GetFullName():find("Shrine", 1, true) then
+            if d:IsA("TextLabel") and type(d.Text) == "string" and d.Text ~= "" then
+                local tx = d.Text:gsub("<[^>]->", "")
+                if want ~= "" and tx:lower():find(want, 1, true) then
+                    S.note.reroll = "wanted buff shows: " .. tx:sub(1, 40)
+                    if manual then log("shrine reroll: " .. S.note.reroll) end
+                    return false
+                end
+            end
+            if not btn and d:IsA("TextButton") and type(d.Text) == "string"
+                and d.Text:lower():find("reroll", 1, true) and d.AbsoluteSize.X > 8 then
+                btn = d
+            end
+        end
+    end
+    if not btn then
+        S.note.reroll = "no Reroll button in a Shrine frame (open the Shrine screen)"
+        if manual then log("shrine reroll: " .. S.note.reroll) end
+        return false
+    end
+    local d = playerData()
+    local tickets = type(d) == "table" and type(d.Powerups) == "table" and tonumber(d.Powerups["Shrine Ticket"]) or nil
+    if tickets == 0 and not manual then
+        S.note.reroll = "no Shrine Tickets"
+        return false
+    end
+    local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
+    local ok = pcall(function() VU:ClickButton1(pos) end)
+    if not ok then
+        S.note.reroll = "click failed"
+        return false
+    end
+    S.reroll += 1
+    S.note.reroll = ("pressed Reroll x%d | tickets %s"):format(S.reroll, tickets and fmtNum(tickets) or "?")
+    if manual then log("shrine reroll: " .. S.note.reroll) end
+    return true
+end
+
+-- Called from the main loop. Every auto is off by default.
+function Bot.shrineTick()
+    local now = os.clock()
+    local S = Bot.shrine
+    if CFG.AutoShrineBubble and now >= (S.at.bubble or 0) then pcall(Bot.shrineDonate, "bubble") end
+    if CFG.AutoShrineIce and now >= (S.at.ice or 0) then pcall(Bot.shrineDonate, "ice") end
+    if CFG.AutoDreamer and now >= (S.at.dreamer or 0) then
+        S.at.dreamer = now + 60
+        pcall(Bot.shrineDreamer)
+    end
+    if CFG.AutoShrineReroll and now >= (S.at.reroll or 0) then
+        S.at.reroll = now + 2
+        pcall(Bot.shrineReroll)
+    end
+    local L = Bot.shrineLbls
+    if L then
+        L.bubble.Text = "bubble shrine: " .. tostring(S.note.bubble or "not tried")
+        L.ice.Text = "ice shrine: " .. tostring(S.note.ice or "not tried")
+        L.dreamer.Text = "dreamer shrine: " .. tostring(S.note.dreamer or "not tried")
+        L.reroll.Text = "reroll: " .. tostring(S.note.reroll or "not tried")
+    end
 end
 
 ----------------------------------------------------------------------- mastery
