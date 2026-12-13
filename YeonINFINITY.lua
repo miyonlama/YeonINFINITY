@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v83 - admin panel
+--[[ BGSI | YeonINFINITY v84 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -102,6 +102,10 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v84: mastery tree names are read from Mastery.Upgrades at
+             runtime (names in MASTERY_WANT only match keys), and the
+             log prints the data-module state plus every tree's level
+             and next cost at load and when levels first arrive.
              v83: auto mastery. Spy proof (v82 log): the game's own
              Mastery Upgrade button sends UpgradeMastery(<tree>) with
              one string. Bot sends the same, in the default F2P order
@@ -347,11 +351,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v83/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v84/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 83
+local YEON_VERSION = 84
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -1397,6 +1401,7 @@ Bot.masteryNowBtn = button(Tab.Mastery.page, "BUY NEXT NOW", COL.btn, function()
 end)
 Bot.masteryPlanBtn = button(Tab.Mastery.page, "SHOW PLAN IN LOG", COL.btn, function()
     if dead() then return end
+    pcall(Bot.masteryLogTrees)
     log("mastery plan: " .. Bot.masteryPlanText())
     log("mastery state: " .. tostring(Bot.mastery.note))
 end)
@@ -5470,23 +5475,72 @@ end
 Bot.mastery = { at = 0, busy = false, fails = {}, buys = 0, note = "starting", spent = {} }
 
 local MasteryDef
-pcall(function()
+do
     local ok, m = pcall(function() return require(RS.Shared.Data.Mastery) end)
-    if ok and type(m) == "table" then MasteryDef = m end
-end)
+    if ok and type(m) == "table" then
+        MasteryDef = m
+        local n = 0
+        if type(m.Upgrades) == "table" then for _ in pairs(m.Upgrades) do n += 1 end end
+        Bot.mastery.dataNote = ("loaded | %d tree(s) in Mastery.Upgrades"):format(n)
+    else
+        Bot.mastery.dataNote = "NOT loaded (" .. tostring(m):sub(1, 140) .. ")"
+    end
+end
 
 -- Default path from bgsi-mastery-priority.md (F2P order, 2026-12-12):
 -- Pets 1-15 (equip slots, shiny, teams, map, multi egg, faster hatch),
 -- Buffs 1-6 cheap coin levels, Rifts 1 (shard summoning), Shops 1-9
 -- (nearly free), Buffs 7-15 QoL, Buffs 17-20 only when gems are steady.
-local MASTERY_PLAN = {
-    { tree = "Pets",  to = 15 },
-    { tree = "Buffs", to = 6 },
-    { tree = "Rifts", to = 1 },
-    { tree = "Shops", to = 9 },
-    { tree = "Buffs", to = 15 },
-    { tree = "Buffs", to = 20 },
+-- v84: these are wanted NAMES, not tree keys. The real keys are read
+-- from Mastery.Upgrades at runtime and the names are matched to them,
+-- so a renamed tree is logged and skipped, never sent blind.
+local MASTERY_WANT = {
+    { "Pets", 15 },
+    { "Buffs", 6 },
+    { "Rifts", 1 },
+    { "Shops", 9 },
+    { "Buffs", 15 },
+    { "Buffs", 20 },
 }
+
+-- Real tree key for a wanted name: exact match first, then a key that
+-- contains the name (case-insensitive).
+local function masteryTreeKey(name)
+    local U = MasteryDef and MasteryDef.Upgrades
+    if type(U) ~= "table" then return nil end
+    local want = tostring(name):lower()
+    local fuzzy = nil
+    for k in pairs(U) do
+        if type(k) == "string" then
+            local lk = k:lower()
+            if lk == want then return k end
+            if not fuzzy and lk:find(want, 1, true) then fuzzy = k end
+        end
+    end
+    return fuzzy
+end
+
+-- The plan the bot buys: wanted names mapped onto the real keys, in the
+-- wanted order, merged to the highest target per tree. Empty while the
+-- data module is missing.
+local function masteryPlan()
+    if Bot.mastery.plan then return Bot.mastery.plan end
+    local out, seen = {}, {}
+    for _, want in ipairs(MASTERY_WANT) do
+        local key = masteryTreeKey(want[1])
+        if key then
+            if seen[key] then
+                if want[2] > seen[key].to then seen[key].to = want[2] end
+            else
+                local st = { tree = key, to = want[2] }
+                seen[key] = st
+                out[#out + 1] = st
+            end
+        end
+    end
+    if #out > 0 then Bot.mastery.plan = out end
+    return out
+end
 
 local function masteryLevel(d, tree)
     if type(d) ~= "table" or type(d.MasteryLevels) ~= "table" then return nil end
@@ -5550,11 +5604,56 @@ local function masteryClickUnlock()
     return nil
 end
 
+-- Logs the data module state, every real tree with its level and next
+-- cost, and runs once from the log button, once on load, and once when
+-- player data first arrives (levels need data).
+function Bot.masteryLogTrees()
+    log("mastery data module: " .. tostring(Bot.mastery.dataNote or "?") )
+    local U = MasteryDef and MasteryDef.Upgrades
+    if type(U) ~= "table" then
+        log("mastery trees: none readable - no tree names, no cost, no buys")
+        return
+    end
+    local names = {}
+    for k, v in pairs(U) do
+        if type(k) == "string" then
+            local levels = type(v) == "table" and v.Levels or nil
+            local n = 0
+            if type(levels) == "table" then for _ in pairs(levels) do n += 1 end end
+            names[#names + 1] = { name = k, levels = n }
+        end
+    end
+    table.sort(names, function(a, b) return a.name < b.name end)
+    local bits = {}
+    for _, e in ipairs(names) do bits[#bits + 1] = ("%s(%d)"):format(e.name, e.levels) end
+    log(("mastery trees: %d readable [%s]"):format(#names, table.concat(bits, ", ")))
+    local plan = masteryPlan()
+    local want = {}
+    for _, st in ipairs(plan) do want[#want + 1] = ("%s->%d"):format(st.tree, st.to) end
+    if #want > 0 then
+        log("mastery plan: " .. table.concat(want, " | "))
+    else
+        log("mastery plan: EMPTY - no wanted name matched a real tree")
+    end
+    local d = playerData()
+    if type(d) ~= "table" or type(d.MasteryLevels) ~= "table" then
+        log("mastery levels: no data yet (locked until Outer Space)")
+        return
+    end
+    for _, e in ipairs(names) do
+        local lv = tonumber(d.MasteryLevels[e.name]) or 0
+        local c = masteryCost(d, e.name, lv)
+        log(("mastery tree %s: lv%d/%d | next %s"):format(e.name, lv, e.levels, masteryCostText(c)))
+    end
+end
+
 -- Plan text for the log button.
 function Bot.masteryPlanText()
     local d = playerData()
+    local plan = masteryPlan()
+    if #plan == 0 then return "none (mastery data module not readable)" end
     local parts = {}
-    for _, st in ipairs(MASTERY_PLAN) do
+    for _, st in ipairs(plan) do
         local lv = masteryLevel(d, st.tree)
         parts[#parts + 1] = ("%s -> %d%s"):format(st.tree, st.to, lv ~= nil and (" (now lv" .. lv .. ")") or "")
     end
@@ -5566,9 +5665,11 @@ function Bot.masteryStatus()
     local d = playerData()
     local M = Bot.mastery
     if type(d) ~= "table" then return "mastery: no data" end
-    if type(d.MasteryLevels) ~= "table" then return "mastery: locked (unlocks at Outer Space)" end
+    if type(d.MasteryLevels) ~= "table" then return "mastery: locked (unlocks at Outer Space) | data " .. tostring(Bot.mastery.dataNote or "?") end
+    local plan = masteryPlan()
+    if #plan == 0 then return "mastery: no plan (data module not readable) | data " .. tostring(Bot.mastery.dataNote or "?") end
     local parts = {}
-    for _, st in ipairs(MASTERY_PLAN) do
+    for _, st in ipairs(plan) do
         local lv = tonumber(d.MasteryLevels[st.tree]) or 0
         if lv < st.to then
             local c = masteryCost(d, st.tree, lv)
@@ -5596,8 +5697,20 @@ function Bot.masteryTick()
         M.at = now + 30
         return
     end
+    -- v84: log the real tree list, levels and next costs once, as soon
+    -- as levels exist (data is not ready at script load).
+    if not M.treesLogged then
+        M.treesLogged = true
+        pcall(Bot.masteryLogTrees)
+    end
+    local plan = masteryPlan()
+    if #plan == 0 then
+        M.note = "no plan (data module not readable)"
+        M.at = now + 120
+        return
+    end
     local tree, level, target
-    for _, st in ipairs(MASTERY_PLAN) do
+    for _, st in ipairs(plan) do
         local lv = tonumber(d.MasteryLevels[st.tree]) or 0
         if lv < st.to then tree, level, target = st.tree, lv, st.to break end
     end
@@ -5691,6 +5804,11 @@ function Bot.masteryTick()
         log(("mastery blocked %s | %d refusals. Parked 5 min."):format(tree, n))
     end
 end
+
+-- v84: log the data module state and every real tree + next cost at
+-- load. The level lines need player data, so masteryTick logs them
+-- again once levels exist.
+pcall(Bot.masteryLogTrees)
 
 function Bot.chestCheck()
     Bot.claimChests()
