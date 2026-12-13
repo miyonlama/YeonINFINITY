@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v77 - admin panel
+--[[ BGSI | YeonINFINITY v78 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -86,6 +86,11 @@
              destroys the model. A gift that leaves the live list
              is the proof. The folder count is wrong for far gifts
              (chunker unloads them), so the live list is used.
+             v78: a hatch that just ran made the tick look idle (the
+             egg is cooling then), so the idle stop fired after a few
+             hatches, and with gifts off it looked like eggs stopped.
+             A hatch now resets the idle count. The egg job never
+             reads the gift toggle; CFG.Gifts only picks the houses.
              v52 (Studio audit): world
              chests are Parts in workspace.Rendered.Chests and
              rift chests are Models in workspace.Rendered.Rifts;
@@ -315,11 +320,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v77/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v78/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 77
+local YEON_VERSION = 78
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -3826,6 +3831,9 @@ local function tick(my)
 
     -- 2. egg first: one hatch, then gifts run while the egg cooldown plays
     local hatched = false
+    -- v78: eggs do not depend on the gift toggle. CFG.Gifts only
+    -- picks the house list (empty when off); the egg job above still
+    -- runs on its own cooldown.
     if CFG.Hatch and hatchReady() then
         local egg = findEggByName(CFG.EggName)
         eggLbl.Text = "egg: " .. (egg and egg.Name or ("no " .. CFG.EggName))
@@ -3951,7 +3959,15 @@ function Bot.startBot()
                         log("no houses found - are you in the Christmas event?")
                         task.wait(2)
                     elseif r == 0 and not eggUp then
-                        idle += 1
+                        -- v78: a hatch that just ran lands here (the
+                        -- egg is now cooling), so the tick looked idle
+                        -- and the loop stopped after a few hatches.
+                        -- A hatch is work, so it resets the idle count.
+                        if hatched then
+                            idle = 0
+                        else
+                            idle += 1
+                        end
                         task.wait(CFG.ScanEvery + 0.75)
                     else
                         idle = 0
