@@ -342,6 +342,16 @@
              DECREASED, a press that does not spend shows UNCONFIRMED
              and sends nothing more that step. One spend action per
              step stays the rule.
+             v127: Pass tab in Infinite no longer shows the
+             standard-track count ("earned tier 27/15"); it
+             shows INFINITE level only, in the panel and the
+             logs. The panel also refreshes itself every 3s
+             now (own loop, also while the main tick is busy),
+             so CHECK PASS NOW is only for an instant try.
+             Ice Palace entry and the palace Northern stand
+             spot land by direct move, like the reference:
+             the old park() move lifted the player onto the
+             palace roof (its raycast finds the roof first).
              v126: Playtime tier 8 (and any tier) now claims via one
              ClaimAllPlaytime send - the same send the game's Claim All
              button uses (Frames.Playtime), and the one the reference
@@ -664,11 +674,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v126/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v127/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 126
+local YEON_VERSION = 127
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -5260,12 +5270,16 @@ end
 
 local function passLine()
     local info = passInfo()
+    -- v127: in Infinite the standard track is done. Do not show
+    -- its capped count (it read "earned tier 27/15"); level only.
+    local tierTxt = info and info.infinite and ("INFINITE level " .. (info.level or 0))
+        or (info and ("tier " .. info.tier .. "/" .. info.final) or "")
     if info and info.petBlocked and info.ready > 0 and inventoryFull() then
-        passLbl.Text = ("points %s | tier %d/%d | ready %d\nblocked: pet storage full - free space, then claim"):format(
-            fmtNum(info.points), info.tier, info.final, info.ready)
+        passLbl.Text = ("points %s | %s | ready %d\nblocked: pet storage full - free space, then claim"):format(
+            fmtNum(info.points), tierTxt, info.ready)
     else
         passLbl.Text = info
-            and (info.season and info.infinite and (("season points %s | INFINITE level %d | earned tier %d/%d | ready %d"):format(fmtNum(info.points), info.level or 0, info.tier, info.final, info.ready) .. ("\nnext infinite tier %s | needs %s points | have %s"):format(tostring(info.infNextTier or "?"), info.infNextReq ~= nil and fmtNum(info.infNextReq) or "unknown - fallback try", fmtNum(info.points))) or (info.season and ("season points %s | level %d | earned tier %d/%d | ready %d"):format(fmtNum(info.points), info.level or 0, info.tier, info.final, info.ready) or ("points %s | tier %d/%d | ready %d"):format(fmtNum(info.points), info.tier, info.final, info.ready)))
+            and (info.season and info.infinite and (("season points %s | INFINITE level %d | ready %d"):format(fmtNum(info.points), info.level or 0, info.ready) .. ("\nnext infinite tier %s | needs %s points | have %s"):format(tostring(info.infNextTier or "?"), info.infNextReq ~= nil and fmtNum(info.infNextReq) or "unknown - fallback try", fmtNum(info.points))) or (info.season and ("season points %s | level %d | earned tier %d/%d | ready %d"):format(fmtNum(info.points), info.level or 0, info.tier, info.final, info.ready) or ("points %s | tier %d/%d | ready %d"):format(fmtNum(info.points), info.tier, info.final, info.ready)))
             or "pass: reading data"
         if info and info.earnedPoints and info.earnedPoints > 0 then
             passLbl.Text = passLbl.Text .. ("\nready in challenges: +%s points (finished challenges, Season points)"):format(fmtNum(info.earnedPoints))
@@ -5370,7 +5384,7 @@ function Bot.claimPass()
                 totalGot += got
                 Rw.passGave += got
                 Rw.passFbFail, Rw.passFbAt = 0, 0
-                log(("season claimed x%d tier(s) via ClaimSeason | points %s | level %d/%d%s"):format(got, fmtNum(after.points), after.level, after.final, after.infinite and " | INFINITE" or ""))
+                log(("season claimed x%d tier(s) via ClaimSeason | points %s | %s"):format(got, fmtNum(after.points), after.infinite and ("INFINITE level " .. after.level) or ("level " .. after.level .. "/" .. after.final)))
                 if not after.infinite or isFallback then break end
             elseif (Rw.itemsN or 0) > beforeItems then
                 -- A tier paid out even if the level field did not move.
@@ -5621,8 +5635,8 @@ function Bot.passLogState(tag)
         end
         doneStr = "done: " .. table.concat(parts, " | ")
     end
-    log(("%s | points %s tier %d/%d ready %d [%s] claimed [%s] petBlocked=%s invFull=%s earnedInChallenges=%s | %s | challenges: %s | %s"):format(
-        tag, fmtNum(info.points), info.tier, info.final, info.ready, listStr, claimedStr,
+    log(("%s | points %s %s ready %d [%s] claimed [%s] petBlocked=%s invFull=%s earnedInChallenges=%s | %s | challenges: %s | %s"):format(
+        tag, fmtNum(info.points), info.infinite and ("INFINITE level " .. (info.level or 0)) or ("tier " .. info.tier .. "/" .. info.final), info.ready, listStr, claimedStr,
         tostring(info.petBlocked), tostring(inventoryFull()), fmtNum(info.earnedPoints or 0), rawStr, chalStr, doneStr))
 end
 
@@ -5934,13 +5948,25 @@ local function goIcePalaceTry()
         if hit then hitPos = hit.Position end
     end)
     local dest = (hitPos or spot.Position) + Vector3.new(0, 4, 0)
-    local wasBypass = Bot.moveBypass
-    Bot.moveBypass = true
-    local okM = nil
-    pcall(function() okM = goTo(dest, 0) end)
-    Bot.moveBypass = wasBypass
-    if okM ~= nil then return true, "moved to palace floor" end
-    return false, "move to palace floor failed"
+    -- v127: land by direct PivotTo, like the reference moveTo.
+    -- goTo -> park() raycasts from +80 studs up and lifts to the
+    -- first solid top; inside the roofed palace that top is the
+    -- roof, so the player ended up on top of the palace.
+    local char = LP.Character
+    if not char then return false, "no character" end
+    if not char.PrimaryPart then
+        local fp = char:FindFirstChildOfClass("BasePart")
+        if fp then pcall(function() char.PrimaryPart = fp end) end
+    end
+    local okRoot, root = pcall(function() return char.PrimaryPart end)
+    if okRoot and root then pcall(function() root.AssemblyLinearVelocity = Vector3.zero end) end
+    local okM = pcall(function() char:PivotTo(CFrame.new(dest)) end)
+    if not okM then return false, "direct move to palace floor failed" end
+    local nowP2 = here()
+    if nowP2 ~= Vector3.zero and (nowP2 - dest).Magnitude > 60 then
+        return false, "move to palace floor did not land (server may have pulled back)"
+    end
+    return true, "moved to palace floor"
 end
 local function hatchGoToEgg(eggName)
     eggName = eggName or CFG.EggName
@@ -6071,7 +6097,18 @@ local function hatchGoToEgg(eggName)
     if isNorthern then
         local spot = eggNorthernSpot(m, foundWhere)
         if not spot then return false, "egg not loaded: go near it once" end
-        if not goTo(spot, 0) then return false, "teleport: " .. tostring(Bot.parkWhy or "no reason set") end
+        if foundWhere == "Ice Palace" then
+            -- v127: park() would lift to the palace roof (see the
+            -- entry move). Land by direct PivotTo instead.
+            local charN = LP.Character
+            if not charN then return false, "teleport: no character" end
+            if not charN.PrimaryPart then
+                local fpN = charN:FindFirstChildOfClass("BasePart")
+                if fpN then pcall(function() charN.PrimaryPart = fpN end) end
+            end
+            local okN = pcall(function() charN:PivotTo(CFrame.new(spot)) end)
+            if not okN then return false, "teleport: direct move failed" end
+        elseif not goTo(spot, 0) then return false, "teleport: " .. tostring(Bot.parkWhy or "no reason set") end
         hs.pauseUntil = 0
         hs.lastPos = here()
         return true, nil
@@ -6761,7 +6798,7 @@ local function tick(my)
                 math.floor(held), tostring(Bot.moveOwner), tostring(Bot.moveWhy)))
             Bot.moveUntil = 0 Bot.moveOwner = nil Bot.lockFrom = nil
         end
-        if Rw.labelAt < os.clock() then Rw.labelAt = os.clock() + 3 if Bot.chestLine then pcall(Bot.chestLine) end end
+        if Rw.labelAt < os.clock() then Rw.labelAt = os.clock() + 3 pcall(passLine) if Bot.chestLine then pcall(Bot.chestLine) end end
         return -1, -1
     end
     Bot.lockFrom = nil
@@ -10284,3 +10321,12 @@ Bot.claimLoopStart("chest", "YeonChestLoop", Bot.claimChests, 5)
 Bot.claimLoopStart("rain", "YeonRainLoop", Bot.claimPresentRain, 2)
 Bot.claimLoopStart("inventory", "YeonInvLoop", Bot.openInventory, 2)
 Bot.claimLoopStart("potions", "YeonPotionLoop", Bot.potionTick, 5)
+-- v127: the Pass panel refreshes itself every 3s, also while the
+-- main tick is busy (onboarding, gifts, a chest walk), so CHECK
+-- PASS NOW is not needed just to see the numbers move.
+task.spawn(function()
+    while not dead() do
+        task.wait(3)
+        if not dead() then pcall(passLine) end
+    end
+end)
