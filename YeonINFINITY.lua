@@ -342,6 +342,14 @@
              DECREASED, a press that does not spend shows UNCONFIRMED
              and sends nothing more that step. One spend action per
              step stays the rule.
+             v134: Infinity Chest is VIP only. At load the
+             script checks the 50% OFF VIP game pass
+             (1110079647) once with MarketplaceService.
+             Owned: Infinity Chest auto claim runs.
+             Not owned: Infinity Chest is never claimed
+             again this session. The check runs once
+             only; a new buyer must reload to be seen.
+             All other chests are unchanged.
              v133: MAX ANTI-LAG toggle on the Main tab.
              On: the 3D view is turned off (black screen,
              like Clauded's RenderOff), quality drops to
@@ -745,7 +753,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 133
+local YEON_VERSION = 134
 
 local Bot = { running = false, LightingSvc = game:GetService("Lighting"), RunSvc = game:GetService("RunService"), given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -7349,6 +7357,31 @@ Bot.chests.keySeen = Bot.chests.keySeen or {}
 Bot.chests.confirming = Bot.chests.confirming or {}
 Bot.chests.multiTried = Bot.chests.multiTried or {}
 Bot.chests.rate = Bot.chests.rate or {}
+-- v134: Infinity Chest is paid VIP access (game pass
+-- 1110079647, "50% OFF VIP"). The pass is checked once at
+-- load, in the background. Owned: the Infinity Chest auto
+-- claim runs. Not owned: the chest is never claimed again
+-- this session. The result is stored once and never
+-- re-checked; buying the pass mid-session needs a reload.
+Bot.infinityVIP = nil
+Bot.infinityVIPPending = false
+function Bot.infinityVIPStart()
+    if Bot.infinityVIP ~= nil or Bot.infinityVIPPending then return end
+    Bot.infinityVIPPending = true
+    task.spawn(function()
+        local ok, owned = pcall(function()
+            return game:GetService("MarketplaceService"):UserOwnsGamePassAsync(LP.UserId, 1110079647)
+        end)
+        Bot.infinityVIPPending = false
+        Bot.infinityVIP = (ok and owned == true)
+        if Bot.infinityVIP then
+            log("Infinity Chest: VIP pass 1110079647 owned - auto claim allowed")
+        else
+            log("Infinity Chest: VIP pass 1110079647 not owned - Infinity Chest will not be claimed this session (check error: " .. tostring(ok and "no" or owned) .. ")")
+        end
+    end)
+end
+Bot.infinityVIPStart()
 
 -- Cooldown fallbacks are the game values (Shared.Data.Chests);
 -- the real gate is LocalData.Cooldowns[name], these only cover a
@@ -7950,6 +7983,13 @@ local function chestFindWorld(name)
 end
 
 function Bot.chestSendWorld(c, label)
+    -- v134: Infinity Chest needs the VIP pass, checked once
+    -- at load (Bot.infinityVIPStart). Not owned, or the check
+    -- is still running: skip this chest, all others run.
+    if c.name == "Infinity Chest" then
+        Bot.infinityVIPStart()
+        if Bot.infinityVIP ~= true then return end
+    end
     local now = os.clock()
     -- Game gate first: Cooldowns[name] is the ready-at time. While it
     -- is in the future the chest is cooling and the send is skipped
