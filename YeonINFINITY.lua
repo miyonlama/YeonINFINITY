@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v94 - admin panel
+--[[ BGSI | YeonINFINITY v95 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -102,6 +102,14 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v95: fast hatch is strict. A batch counts only the pets
+             in the HatchEgg payload the tap saw after that send.
+             No cooldown fallback, no send-count fallback, no
+             unproven fallback. A send with no fresh payload is
+             never counted as hatched. The hatch loop also waits
+             during pickup trips, and a missing egg model is cached
+             for 3 s in the hatch loop instead of a full world scan
+             every second.
              v94: fast hatch counts a batch only when the pet payload
              proves it (short wait for the payload after the send;
              an unproven send logs once and is not counted). The hatch
@@ -432,14 +440,14 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v94/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v95/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 94
+local YEON_VERSION = 95
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
-              hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, unprovenAt = 0 },
+              hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0 },
               hatchHoldUntil = 0, hatchHoldWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
               blows = 0, hatches = 0, gums = 0, climbs = 0, climbBlows = 0, stall = 0,
@@ -1441,7 +1449,7 @@ Bot.eggPickLbl = eggPickLbl
 row(hatchPage, "Go to egg (off = hatch only when already at the egg)", CFG.HatchGoTo, function(v)
     CFG.HatchGoTo = v; Bot.saveSettings()
 end)
-row(hatchPage, "Fast hatch (fire blind, count only pet-payload proof)", CFG.FastHatch, function(v)
+row(hatchPage, "Fast hatch (fire blind, count only payload pets)", CFG.FastHatch, function(v)
     CFG.FastHatch = v; Bot.saveSettings()
 end)
 field(hatchPage, "Time between hatches (fast mode, seconds)", CFG.HatchDelay, function(s)
@@ -4494,13 +4502,11 @@ local function hatch(egg)
         if not goTo(base, CFG.HatchStand) then return false, "teleport: " .. tostring(Bot.parkWhy or "no reason set") end
     end
     if CFG.FastHatch then
-        -- v94: fast still fires blind on its timer, but a batch
-        -- counts only when the pet payload proves it. The wait
-        -- loop below gives the tap a short window (payloads land
-        -- in the same beat as the send); NextEggOpenAt is the
-        -- fallback proof when the tap has not seen a payload.
+        -- v95 strict: fire blind on the timer, then count only the
+        -- pets in a FRESH HatchEgg payload (the tap stamps
+        -- Bot.hatchLast.at on arrival). No cooldown proof, no
+        -- sent-count fallback: no fresh payload = not counted.
         local beforeAt = Bot.hatchLast.at or 0
-        local beforeCD = LP:GetAttribute("NextEggOpenAt") or 0
         local ok = pcall(function() remoteEvent:FireServer("HatchEgg", egg.Name, CFG.HatchCount) end)
         if not ok then return false, "send failed" end
         local t0 = os.clock()
@@ -4508,18 +4514,11 @@ local function hatch(egg)
             if (Bot.hatchLast.at or 0) > beforeAt then
                 local n = #(Bot.hatchLast.pets or {})
                 if n > 0 then return true, n end
-                return true, CFG.HatchCount
-            end
-            local cd = LP:GetAttribute("NextEggOpenAt")
-            if type(cd) == "number" and cd > beforeCD then
-                return true, #(Bot.hatchLast.pets or {}) > 0 and #(Bot.hatchLast.pets or {}) or CFG.HatchCount
+                return false, "payload with no pets - not counted"
             end
             task.wait(0.05)
         end
-        -- No proof: do not count the send as hatched. Log once per
-        -- 30 s (throttled in hatchLoopStep) so a refused egg does
-        -- not spam, and park the loop on the HatchDelay timer.
-        return false, "unproven (no pet payload - not counted)"
+        return false, "no pet payload - not counted"
     end
     task.wait(0.15)
     for _, count in ipairs({ CFG.HatchCount, 1 }) do
@@ -4545,7 +4544,7 @@ end
 -- the HatchDelay timer like the reference. A hatch the user walks
 -- away from pauses the loop for 15 s (portal guard, like the
 -- reference), so farming teleports never fight the egg stand.
-Bot.hatchState = Bot.hatchState or { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, unprovenAt = 0 }
+Bot.hatchState = Bot.hatchState or { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0 }
 local function hatchLoopStep()
     if not CFG.Hatch then
         if eggLbl then eggLbl.Text = "egg: off" end
@@ -4566,7 +4565,21 @@ local function hatchLoopStep()
         if eggLbl then eggLbl.Text = "egg: cooling down" end
         return 0.5
     end
-    local egg = findEggByName(CFG.EggName)
+    -- v95: a missing egg model is cached for 3 s. findEggByName
+    -- walks all of Workspace on a miss, so the old one-second
+    -- loop re-scanned every pass while the egg was not in this map.
+    local egg = nil
+    local nowC = os.clock()
+    if Bot._eggMissName == CFG.EggName and nowC - (Bot._eggMissAt or 0) < 3 then
+        egg = nil
+    else
+        egg = findEggByName(CFG.EggName)
+        if not egg then
+            Bot._eggMissName, Bot._eggMissAt = CFG.EggName, nowC
+        else
+            Bot._eggMissName, Bot._eggMissAt = nil, 0
+        end
+    end
     if not egg then
         if eggLbl then eggLbl.Text = "egg: no " .. CFG.EggName end
         if CFG.HatchGoTo then
@@ -4623,15 +4636,6 @@ local function hatchLoopStep()
         return CFG.FastHatch and (CFG.HatchDelay or 0.25) or 0.15
     end
     if eggLbl then eggLbl.Text = "egg: " .. tostring(n or "failed") end
-    -- v94: log an unproven fast send at most once per 30 s.
-    if type(n) == "string" and n:find("unproven", 1, true) then
-        local now = os.clock()
-        if now - (Bot.hatchState.unprovenAt or 0) >= 30 then
-            Bot.hatchState.unprovenAt = now
-            log(("hatch %s: send unproven - not counted (no pet payload in 0.8s)"):format(egg.Name))
-        end
-        return CFG.HatchDelay or 0.25
-    end
     return 1
 end
 function Bot.hatchLoopStart(my)
@@ -4682,7 +4686,11 @@ function Bot.collectPickups()
     Bot.picked = Pick.got
 
     if best and bestDist and bestDist > 6 then
+        -- v95: hold the hatch loop for the pickup trip, so it cannot
+        -- teleport back to the egg while the walk collects.
+        hatchHoldTap("pickups", 6)
         if goTo(best, CFG.StandOffset) then Pick.moved += 1 end
+        hatchHoldRelease("pickups")
     end
     if pickLabel then
         pickLabel.Text = ("pickups: %d on ground | %d collected | %d walked"):format(
