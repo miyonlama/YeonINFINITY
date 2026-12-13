@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v84 - admin panel
+--[[ BGSI | YeonINFINITY v85 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -102,6 +102,9 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v85: Season claim proof also accepts ItemsReceived (the
+             reference script found Season.Level unreliable); a paid
+             tier no longer logs as FAILED.
              v84: mastery tree names are read from Mastery.Upgrades at
              runtime (names in MASTERY_WANT only match keys), and the
              log prints the data-module state plus every tree's level
@@ -351,11 +354,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v84/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v85/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 84
+local YEON_VERSION = 85
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -3486,6 +3489,20 @@ local function passLine()
     chalLbl.Text = table.concat(rows, "\n")
 end
 
+-- v85: the server answers a paid Season tier with ItemsReceived. The
+-- reference script (Clauded-BGSI V1.1) found Season.Level unreliable as
+-- a claim signal, so count the ItemReceived answers too. No send and no
+-- money is touched here: this is a read-only listener.
+Rw.itemsN, Rw.itemsAt = 0, 0
+if netModule and type(netModule.Event) == "function" then
+    pcall(function()
+        netModule.Event("ItemsReceived"):Connect(function(...)
+            Rw.itemsN = (Rw.itemsN or 0) + 1
+            Rw.itemsAt = os.clock()
+        end)
+    end)
+end
+
 function Bot.claimPass()
     if not CFG.AutoPass then return end
     local info = passInfo()
@@ -3506,6 +3523,7 @@ function Bot.claimPass()
     if info.season then
         local beforeLevel = info.level or 0
         local beforeReady = info.ready
+        local beforeItems = Rw.itemsN or 0
         if not fire("ClaimSeason") then
             log("season claim send FAILED - will retry")
             Rw.passAt = os.clock() + 10
@@ -3524,8 +3542,14 @@ function Bot.claimPass()
             Rw.passGave += got
             log(("season claimed x%d tier(s) via ClaimSeason | points %s | level %d/%d"):format(got, fmtNum(after.points), after.level, after.final))
             if after.ready > 0 then Rw.passAt = os.clock() + 2 end
+        elseif (Rw.itemsN or 0) > beforeItems then
+            -- A tier paid out even if the level field did not move.
+            Rw.passGave += 1
+            log(("season tier PAID (ItemsReceived) | level %d | %d tier(s) still ready"):format(
+                (after and after.season and after.level) or beforeLevel, (after and after.season and after.ready) or 0))
+            Rw.passAt = os.clock() + (((after and after.season and after.ready) or 0) > 0 and 2 or 300)
         else
-            log(("season claim FAILED: ClaimSeason no (%d ready) - will retry"):format(beforeReady))
+            log(("season claim FAILED: ClaimSeason no (%d ready, no reward back) - will retry"):format(beforeReady))
             Rw.passAt = os.clock() + 10
         end
         return
