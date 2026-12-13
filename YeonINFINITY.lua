@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v114 - admin panel
+--[[ BGSI | YeonINFINITY v115 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -332,6 +332,11 @@
              UnlockEventChest(Season Chest, true) and the Season Key
              count changed only then; the bot now sends true first
              and keeps false as a fallback (A/B/C proof loop).
+             v115: Astra v114 review - the false fallback can spend a
+             second key if the count update is slow, so event chests
+             send true once per step and then stop. Log words now say
+             UNCONFIRMED / BALANCE DECREASED, and claimed/PROVED/REJECT
+             stay only for the old rift/obby paths.
              v52 (Studio audit): world
              chests are Parts in workspace.Rendered.Chests and
              rift chests are Models in workspace.Rendered.Rifts;
@@ -591,11 +596,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v114/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v115/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 114
+local YEON_VERSION = 115
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -7257,28 +7262,11 @@ function Bot.claimChests()
                             end
                         end
                     elseif spentIn == nil and not isObby and not isRiftChest then
-                        -- v114: true did not spend. Try the v81 form
-                        -- once, then stop. No ClaimChest fallbacks.
-                        log(("key chest proof %s step %d NO SPEND with UnlockEventChest(%s, true) - retry once with false"):format(c.name, step, callArg))
-                        if not Bot.botLive() then break end
-                        Bot.moveUntil = os.clock() + 10 Bot.moveOwner = "chest"
-                        local sentFalse = fire("UnlockEventChest", callArg, false)
-                        Bot.moveUntil = os.clock() + 10 Bot.moveOwner = "chest"
-                        callDesc = ("UnlockEventChest(%s, false)"):format(callArg)
-                        log(("key chest proof %s step %d SENT via %s (fallback) | fireOk=%s"):format(c.name, step, callDesc, tostring(sentFalse)))
-                        if sentFalse then
-                            for _ = 1, 8 do
-                                task.wait(0.4)
-                                if dead() then break end
-                                if Bot.moveOwner == "chest" then Bot.moveUntil = os.clock() + 10 end
-                                local nowK = chestKeyCount(c)
-                                if type(nowK) == "number" and nowK < keysBefore then
-                                    spentIn = keysBefore - nowK
-                                    keysBefore = nowK
-                                    break
-                                end
-                            end
-                        end
+                        -- v115 (Astra): no balance change seen in 3.2s
+                        -- can mean a slow update, not a failed send.
+                        -- A second send could spend a second key.
+                        -- Stop here; outcome stays UNCONFIRMED below.
+                        log(("key chest UNCONFIRMED %s step %d | no balance change after UnlockEventChest(%s, true) | keys still %s | not resent"):format(c.name, step, callArg, tostring(keysBefore)))
                     elseif spentIn == nil and not isObby and c.riftkey and callArg == c.riftkey then
                         log(("key chest proof %s step %d NO SPEND with key %s - retry once with display name"):format(c.name, step, callArg))
                         callArg = c.name
@@ -7328,13 +7316,21 @@ function Bot.claimChests()
                         local triedTxt = ("ClaimChest(%s) then (%s) then (%s, true)"):format(tostring(c.riftkey), c.name, c.name)
                         if isObby then triedTxt = "ClaimObbyChest(false)" end
                         if isRiftChest then triedTxt = ("UnlockRiftChest(%s, false) then (%s, true)"):format(callArg, callArg) end
-                        if not isObby and not isRiftChest then triedTxt = ("UnlockEventChest(%s, true) then (%s, false) then ClaimChest(%s) then (%s, true)"):format(callArg, callArg, c.name, c.name) end
-                        log(("key chest REJECT %s | no key spent | keys still %s | %s | tried %s at dist %s"):format(c.name, tostring(keysBefore), cd2, triedTxt, tostring(math.floor(dist))))
+                        if not isObby and not isRiftChest then triedTxt = ("UnlockEventChest(%s, true) once"):format(callArg) end
+                        if not isObby and not isRiftChest then
+                            log(("key chest UNCONFIRMED %s | no balance change observed | keys still %s | %s | tried %s at dist %s"):format(c.name, tostring(keysBefore), cd2, triedTxt, tostring(math.floor(dist))))
+                        else
+                            log(("key chest REJECT %s | no key spent | keys still %s | %s | tried %s at dist %s"):format(c.name, tostring(keysBefore), cd2, triedTxt, tostring(math.floor(dist))))
+                        end
                         break
                     end
                     opened = opened + 1
                     if isRiftChest then chestRateAdd(c, spentIn) end
-                    log(("key chest PROVED %s step %d | key spent x%d | keys now %s"):format(c.name, step, spentIn, tostring(keysBefore)))
+                    if not isObby and not isRiftChest then
+                        log(("key chest BALANCE DECREASED %s step %d | key spent x%d | keys now %s | reward unconfirmed"):format(c.name, step, spentIn, tostring(keysBefore)))
+                    else
+                        log(("key chest PROVED %s step %d | key spent x%d | keys now %s"):format(c.name, step, spentIn, tostring(keysBefore)))
+                    end
                     task.wait(0.4)
                     local nowK2 = chestKeyCount(c)
                     if type(nowK2) == "number" then keysBefore = nowK2 end
@@ -7351,8 +7347,13 @@ function Bot.claimChests()
                 Bot.chests.nextAt[c.name] = os.clock() + waitNext
                 if opened > 0 then
                     local rateTxt = isRiftChest and (" | " .. chestRateText(c)) or ""
-                    log(("key chest claimed %s x%d | %s | keys spent proved%s"):format(
-                        c.name, opened, callDesc, rateTxt))
+                    if not isObby and not isRiftChest then
+                        log(("key chest balance decreased %s x%d | %s | keys decreased%s | reward unconfirmed"):format(
+                            c.name, opened, callDesc, rateTxt))
+                    else
+                        log(("key chest claimed %s x%d | %s | keys spent proved%s"):format(
+                            c.name, opened, callDesc, rateTxt))
+                    end
                 end
             end
         end
