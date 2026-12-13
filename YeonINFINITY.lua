@@ -354,6 +354,13 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v138: fix v137 load fault. Luau string.char
+             takes bytes (0-255) only; the v137 glyph text
+             used code points 8734/8211, so the chunk threw
+             "invalid argument to 'char'" while building
+             the floating button and nothing ran. Glyph
+             text is now plain ASCII: infinity button
+             "Y", minimize "-", close "X".
              v137: Astra sidebar redesign (PanelPreview).
              Left sidebar holds all 13 tabs in a vertical
              list with icons, dark navy theme with lavender
@@ -783,7 +790,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 137
+local YEON_VERSION = 138
 
 local Bot = { running = false, LightingSvc = game:GetService("Lighting"), RunSvc = game:GetService("RunService"), given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1385,7 +1392,7 @@ local fab = new("TextButton", {
     Size = UDim2.fromOffset(52, 52),
     Position = UDim2.new(0, 20, 0.5, -26),
     BackgroundColor3 = COL.panel,
-    Text = string.char(8734),
+    Text = "Y",
     TextColor3 = COL.accent,
     Font = Enum.Font.GothamBold,
     TextSize = 16,
@@ -1519,7 +1526,7 @@ Bot.minBtn = new("TextButton", {
     Size = UDim2.fromOffset(30, 30),
     Position = UDim2.new(1, -74, 0, 10),
     BackgroundColor3 = COL.btn,
-    Text = string.char(8211),
+    Text = "-",
     TextColor3 = COL.text,
     Font = Enum.Font.GothamBold,
     TextSize = 14,
@@ -1532,7 +1539,7 @@ local closeBtn = new("TextButton", {
     Size = UDim2.fromOffset(30, 30),
     Position = UDim2.new(1, -38, 0, 10),
     BackgroundColor3 = COL.btn,
-    Text = string.char(215),
+    Text = "X",
     TextColor3 = COL.text,
     Font = Enum.Font.GothamBold,
     TextSize = 15,
@@ -1570,7 +1577,7 @@ end
 Bot.toggleMini = function()
     Bot.uiMini = not Bot.uiMini
     panel.Size = UDim2.fromOffset(PANEL_W, Bot.uiMini and 52 or PANEL_H)
-    if Bot.minBtn then Bot.minBtn.Text = Bot.uiMini and "+" or string.char(8211) end
+    if Bot.minBtn then Bot.minBtn.Text = Bot.uiMini and "+" or "-" end
     if Bot.uiRelayout then pcall(Bot.uiRelayout) end
 end
 Bot.minBtn.MouseButton1Click:Connect(function()
