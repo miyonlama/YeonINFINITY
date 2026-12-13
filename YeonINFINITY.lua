@@ -342,6 +342,15 @@
              DECREASED, a press that does not spend shows UNCONFIRMED
              and sends nothing more that step. One spend action per
              step stays the rule.
+             v122: Infinite Season track claims. Studio
+             SeasonUtil.GetInfiniteSegment + Frames.Season:
+             after the 15 standard tiers, IsInfinite keeps
+             Level counting up; each next tier has its own
+             cumulative points Requirement (0 = free tier).
+             The same ClaimSeason send takes one tier, so
+             the claim loop now drains while the next tier
+             is ready and the Pass tab shows the next
+             infinite tier and its points need.
              v121: the Northern Egg stand spot now uses the copy
              found for that trip (palace or main), passed in by
              the travel code, instead of re-picking the palace
@@ -633,11 +642,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v121/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v122/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 121
+local YEON_VERSION = 122
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -4757,8 +4766,51 @@ local function seasonPassInfo(d)
     local ready = math.max(0, earned - level)
     local readyList = {}
     for t = level + 1, earned do readyList[#readyList + 1] = t end
+    -- v122 Infinite track (Studio SeasonUtil.GetInfiniteSegment +
+    -- Frames.Season): once IsInfinite, Level keeps counting past
+    -- the track and points are compared to each segment's own
+    -- cumulative Requirement, not the track formula. Requirement
+    -- is 0 on free tiers (every 4th segment), else the running
+    -- cost. Level is the last claimed tier, so the next tier is
+    -- claimable when points >= its Requirement (0 always ready).
+    -- Claimed InfinityTiers rows (Tier/Free/Premium) name the
+    -- next rewards for the pet check below.
+    local infinite = sn.IsInfinite == true
+    local infNextReq, infNextTier, infRewards = nil, nil, nil
+    if infinite and SeasonUtil and type(SeasonUtil.GetInfiniteSegment) == "function" and cur then
+        infNextTier = level + 1
+        local okInf, seg = pcall(function() return SeasonUtil:GetInfiniteSegment(d, cur, infNextTier, true) end)
+        if okInf and type(seg) == "table" then
+            infNextReq = tonumber(seg.Requirement)
+            if type(seg.Rewards) == "table" then infRewards = seg.Rewards end
+        end
+        if infRewards == nil and type(sn.InfinityTiers) == "table" then
+            for _, row in ipairs(sn.InfinityTiers) do
+                if type(row) == "table" and tonumber(row.Tier) == infNextTier then
+                    infRewards = row
+                    break
+                end
+            end
+        end
+        if infNextReq ~= nil then
+            if points >= infNextReq then
+                ready = 1
+                readyList = { infNextTier }
+            else
+                ready = 0
+                readyList = {}
+            end
+        end
+    end
     local petBlocked = false
-    if type(cur) == "table" and type(cur.Track) == "table" and ready > 0 then
+    if infinite and infRewards and type(infRewards) == "table" then
+        local cand = { infRewards.Free }
+        if sn.Premium then cand[#cand + 1] = infRewards.Premium end
+        for _, r in ipairs(cand) do
+            if type(r) == "table" and r.Type == "Pet" then petBlocked = true break end
+        end
+    end
+    if not petBlocked and type(cur) == "table" and type(cur.Track) == "table" and ready > 0 then
         for _, t in ipairs(readyList) do
             local row = cur.Track[t]
             local cand = {}
@@ -4782,7 +4834,7 @@ local function seasonPassInfo(d)
     return { season = true, points = points, tier = earned, ready = ready, final = finalTier,
              readyList = readyList, petBlocked = petBlocked, rawPoints = sn.Points,
              claimedList = claimedList, freeSkips = nil, premium = sn.Premium,
-             level = level, infinite = sn.IsInfinite == true,
+             level = level, infinite = infinite, infNextReq = infNextReq, infNextTier = infNextTier,
              earnedPoints = finishedChallengePoints(d), seasonId = sn.ID }
 end
 
@@ -5151,7 +5203,7 @@ local function passLine()
             fmtNum(info.points), info.tier, info.final, info.ready)
     else
         passLbl.Text = info
-            and (info.season and ("season points %s | level %d | earned tier %d/%d | ready %d"):format(fmtNum(info.points), info.level or 0, info.tier, info.final, info.ready) or ("points %s | tier %d/%d | ready %d"):format(fmtNum(info.points), info.tier, info.final, info.ready))
+            and (info.season and info.infinite and (("season points %s | INFINITE level %d | earned tier %d/%d | ready %d"):format(fmtNum(info.points), info.level or 0, info.tier, info.final, info.ready) .. ("\nnext infinite tier %s | needs %s points | have %s"):format(tostring(info.infNextTier or "?"), info.infNextReq ~= nil and fmtNum(info.infNextReq) or "?", fmtNum(info.points))) or (info.season and ("season points %s | level %d | earned tier %d/%d | ready %d"):format(fmtNum(info.points), info.level or 0, info.tier, info.final, info.ready) or ("points %s | tier %d/%d | ready %d"):format(fmtNum(info.points), info.tier, info.final, info.ready)))
             or "pass: reading data"
         if info and info.earnedPoints and info.earnedPoints > 0 then
             passLbl.Text = passLbl.Text .. ("\nready in challenges: +%s points (finished challenges, Season points)"):format(fmtNum(info.earnedPoints))
@@ -5218,37 +5270,64 @@ function Bot.claimPass()
         return
     end
     if info.season then
-        local beforeLevel = info.level or 0
-        local beforeReady = info.ready
-        local beforeItems = Rw.itemsN or 0
-        if not fire("ClaimSeason") then
-            log("season claim send FAILED - will retry")
-            Rw.passAt = os.clock() + 10
-            return
-        end
-        Rw.passAt = now + 8
-        log(("season claim sent (ClaimSeason, %d tier(s) ready) - waiting for data confirm"):format(beforeReady))
-        local after = nil
-        for _ = 1, 6 do
-            task.wait(0.5)
+        -- v122: in Infinite, each ClaimSeason takes one more tier
+        -- (same send as standard tiers; Studio Frames.Season).
+        -- Drain while the next tier stays ready, proof per tier
+        -- is Level rising or an ItemsReceived answer. Cap the
+        -- sends per pass so a fast free-tier run cannot spin.
+        local beforeLevelAll = info.level or 0
+        local totalGot = 0
+        for sendN = 1, 20 do
             if not Bot.botLive() then return end
-            after = passInfo()
-            if after and after.season and (after.level or 0) > beforeLevel then break end
+            local curInfo = sendN == 1 and info or passInfo()
+            if not curInfo or not curInfo.season or curInfo.ready == 0 then break end
+            local beforeLevel = curInfo.level or 0
+            local beforeReady = curInfo.ready
+            local beforeItems = Rw.itemsN or 0
+            local tagInf = curInfo.infinite and (" | INFINITE next tier " .. tostring(curInfo.infNextTier or "?") .. " needs " .. (curInfo.infNextReq ~= nil and fmtNum(curInfo.infNextReq) or "?")) or ""
+            if not fire("ClaimSeason") then
+                log("season claim send FAILED - will retry" .. tagInf)
+                Rw.passAt = os.clock() + 10
+                return
+            end
+            Rw.passAt = os.clock() + 8
+            log(("season claim sent (ClaimSeason, %d tier(s) ready) - waiting for data confirm%s"):format(beforeReady, tagInf))
+            local after = nil
+            for _ = 1, 6 do
+                task.wait(0.5)
+                if not Bot.botLive() then return end
+                after = passInfo()
+                if after and after.season and (after.level or 0) > beforeLevel then break end
+            end
+            if after and after.season and (after.level or 0) > beforeLevel then
+                local got = after.level - beforeLevel
+                totalGot += got
+                Rw.passGave += got
+                log(("season claimed x%d tier(s) via ClaimSeason | points %s | level %d/%d%s"):format(got, fmtNum(after.points), after.level, after.final, after.infinite and " | INFINITE" or ""))
+                if not after.infinite then break end
+            elseif (Rw.itemsN or 0) > beforeItems then
+                -- A tier paid out even if the level field did not move.
+                totalGot += 1
+                Rw.passGave += 1
+                log(("season tier PAID (ItemsReceived) | level %d | %d tier(s) still ready%s"):format(
+                    (after and after.season and after.level) or beforeLevel, (after and after.season and after.ready) or 0, after and after.infinite and " | INFINITE" or ""))
+                if not (after and after.infinite) then break end
+            else
+                log(("season claim FAILED: ClaimSeason no (%d ready, no reward back) - will retry in 60s%s"):format(beforeReady, tagInf))
+                Rw.passAt = os.clock() + 60
+                return
+            end
         end
-        if after and after.season and (after.level or 0) > beforeLevel then
-            local got = after.level - beforeLevel
-            Rw.passGave += got
-            log(("season claimed x%d tier(s) via ClaimSeason | points %s | level %d/%d"):format(got, fmtNum(after.points), after.level, after.final))
-            if after.ready > 0 then Rw.passAt = os.clock() + 2 end
-        elseif (Rw.itemsN or 0) > beforeItems then
-            -- A tier paid out even if the level field did not move.
-            Rw.passGave += 1
-            log(("season tier PAID (ItemsReceived) | level %d | %d tier(s) still ready"):format(
-                (after and after.season and after.level) or beforeLevel, (after and after.season and after.ready) or 0))
-            Rw.passAt = os.clock() + (((after and after.season and after.ready) or 0) > 0 and 2 or 300)
-        else
-            log(("season claim FAILED: ClaimSeason no (%d ready, no reward back) - will retry in 60s"):format(beforeReady))
-            Rw.passAt = os.clock() + 60
+        if totalGot > 0 then
+            local finInfo = passInfo()
+            if finInfo and finInfo.season and finInfo.ready > 0 then
+                Rw.passAt = os.clock() + 2
+            elseif finInfo and finInfo.season and finInfo.infinite then
+                Rw.passAt = os.clock() + 300
+            end
+            if totalGot > 1 then
+                log(("season pass session: claimed x%d tier(s) this pass | level %s -> %s"):format(totalGot, tostring(beforeLevelAll), finInfo and finInfo.season and tostring(finInfo.level) or "?"))
+            end
         end
         return
     end
@@ -5435,8 +5514,8 @@ function Bot.passLogState(tag)
             tostring(info.freeSkips), tostring(info.premium), table.concat(keys, " "))
     end
     if info.season then
-        rawStr = rawStr .. (" | seasonPoints=%s level=%s premium=%s infinite=%s id=%s"):format(
-            tostring(info.rawPoints), tostring(info.level), tostring(info.premium), tostring(info.infinite), tostring(info.seasonId))
+        rawStr = rawStr .. (" | seasonPoints=%s level=%s premium=%s infinite=%s id=%s infNextTier=%s infNextReq=%s"):format(
+            tostring(info.rawPoints), tostring(info.level), tostring(info.premium), tostring(info.infinite), tostring(info.seasonId), tostring(info.infNextTier), tostring(info.infNextReq))
     end
     local doneChals = Bot.challengeDoneList()
     local doneStr = "none done"
