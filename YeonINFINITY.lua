@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v68 - admin panel
+--[[ BGSI | YeonINFINITY v69 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -264,6 +264,9 @@ local CFG = {
 
     -- game AFK script: it rejoins after 12 minutes idle
     BlockAFK    = true,
+    -- Roblox itself drops the client after ~20 minutes with no real input.
+    -- This sends one harmless click so that timer resets. BlockAFK stays on.
+    KeepAlive   = true,
 
     -- webhook
     WebhookURL  = "",
@@ -272,11 +275,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v68/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v69/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 68
+local YEON_VERSION = 69
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -313,7 +316,8 @@ function Bot.saveSettings()
                      HatchStand = CFG.HatchStand, Hatch = CFG.Hatch },
             Gifts = { StandOffset = CFG.StandOffset, IdleCycles = CFG.IdleCycles },
             Onboarding = CFG.Onboarding, AutoPickups = CFG.AutoPickups,
-            BlockAFK = CFG.BlockAFK, AutoPrizes = CFG.AutoPrizes,
+            BlockAFK = CFG.BlockAFK, KeepAlive = CFG.KeepAlive,
+            AutoPrizes = CFG.AutoPrizes,
             AutoMiles = CFG.AutoMiles, AutoDaily = CFG.AutoDaily,
             AutoPlay = CFG.AutoPlay, AutoPass = CFG.AutoPass,
             AutoChal = CFG.AutoChal, WebhookURL = CFG.WebhookURL,
@@ -352,7 +356,7 @@ function Bot.loadSettings()
         local so = num(d.Gifts.StandOffset) if so then CFG.StandOffset = so end
         local ic = num(d.Gifts.IdleCycles) if ic and ic >= 1 then CFG.IdleCycles = math.floor(ic) end
     end
-    for _, k in ipairs({ "Onboarding", "AutoPickups", "BlockAFK", "AutoPrizes",
+    for _, k in ipairs({ "Onboarding", "AutoPickups", "BlockAFK", "KeepAlive", "AutoPrizes",
                          "AutoMiles", "AutoDaily", "AutoPlay", "AutoPass", "AutoChal",
                          "AutoChests", "AutoPeppermint", "AutoPresentRain",
                          "KeyNoLimit" }) do
@@ -1021,10 +1025,19 @@ local function infoLabel(parent, text, height)
 end
 
 ------------------------------------------------------------------ AFK guard
--- The game runs a LocalScript named "AFK" in PlayerScripts. After 12 minutes
--- idle it fires "AutoRejoinTeleport" and teleports the player out. We stop it
--- before it starts, and a watchdog keeps it off while BlockAFK is on.
+-- Two different idle systems are at work here.
+--   1) The game runs a LocalScript named "AFK" in PlayerScripts. After 12
+--      minutes idle it fires "AutoRejoinTeleport" and teleports the player
+--      out. BlockAFK stops it before it starts, and a watchdog keeps it off.
+--   2) Roblox itself drops the client after ~20 minutes with no real
+--      keyboard or mouse input. No game code controls that. This is the
+--      kick the user sees. KeepAlive sends one harmless click every 4
+--      minutes, at the bottom-right corner of the screen, so the engine
+--      counts fresh input. BlockAFK stays on the whole time.
 local afkLabel
+local aliveLabel
+local aliveAt, aliveN = 0, 0
+local VU = game:GetService("VirtualUser")
 local function afkNode()
     local ps = LP:FindFirstChild("PlayerScripts")
     return ps and ps:FindFirstChild("AFK")
@@ -1045,6 +1058,26 @@ local function applyAFK()
     if afkLabel then afkLabel.Text = afkState() end
 end
 
+local function aliveState()
+    if not CFG.KeepAlive then return "keep alive: off | 20 min idle kick can hit" end
+    if aliveN == 0 then return "keep alive: on | no ping yet" end
+    return string.format("keep alive: on | %d pings | %ds ago", aliveN,
+        math.floor(os.clock() - aliveAt))
+end
+
+local function alivePing()
+    if not CFG.KeepAlive then return end
+    if os.clock() - aliveAt < 240 then return end
+    aliveAt = os.clock()
+    local ok = pcall(function()
+        local cam = WS.CurrentCamera
+        local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+        VU:CaptureController()
+        VU:ClickButton1(Vector2.new(math.max(vp.X - 8, 2), math.max(vp.Y - 8, 2)))
+    end)
+    if ok then aliveN = aliveN + 1 end
+end
+
 task.spawn(function()
     while true do
         if dead() then break end
@@ -1057,6 +1090,9 @@ task.spawn(function()
         end
         local text = afkState()
         if afkLabel and afkLabel.Text ~= text then afkLabel.Text = text end
+        pcall(alivePing)
+        local atext = aliveState()
+        if aliveLabel and aliveLabel.Text ~= atext then aliveLabel.Text = atext end
         task.wait(2)
     end
 end)
@@ -1102,6 +1138,13 @@ afkToggle = row(mainPage, "Block AFK auto-rejoin", CFG.BlockAFK, function(v)
     applyAFK()
 end)
 afkLabel = infoLabel(mainPage, "afk script: scanning", 16)
+aliveToggle = row(mainPage, "Keep alive (stops Roblox 20 min idle kick)", CFG.KeepAlive, function(v)
+    CFG.KeepAlive = v
+    Bot.saveSettings()
+    aliveAt = 0
+    if aliveLabel then aliveLabel.Text = aliveState() end
+end)
+aliveLabel = infoLabel(mainPage, "keep alive: on | no ping yet", 16)
 applyAFK()
 spacer(mainPage, 2)
 caption(mainPage, "LOG")
