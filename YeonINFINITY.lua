@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v111 - admin panel
+--[[ BGSI | YeonINFINITY v112 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -145,6 +145,14 @@
              area folder in Workspace and its Spawn is the
              Teleport target. The self-test shows the event area
              and spawn it resolved.
+             v112: three faults from a code review fixed. STOP now stops the
+             prize, pass, chest, rain and inventory background loops
+             (they checked only their toggles, not Bot.running), and
+             instant pickup sends from announcements queue while
+             stopped. AutoBoxes and AutoEggItems now default OFF,
+             so a fresh load spends nothing. CHECK INVENTORY NOW is
+             read-only now: it logs counts and spends nothing (it
+             used to call openInventory after logging).
              v111: auto fragment use in the Inventory tab. The
              four fragments (Blue, Green, Purple, Rainbow) are
              read from the game's Powerups data; counts come
@@ -515,9 +523,9 @@ local CFG = {
     -- rift chests: walk once, then send the key opens back to back
     ChestFast   = true,
     -- inventory items (bag, not chests)
-    AutoBoxes   = true,
+    AutoBoxes   = false,
     GiftAnywhere = false,
-    AutoEggItems = true,
+    AutoEggItems = false,
     AutoFragments = false,
     -- key chests: spend at most this many stored keys. 0 = never.
     KeyGolden   = 0,
@@ -563,11 +571,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v111/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v112/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 111
+local YEON_VERSION = 112
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -5485,7 +5493,7 @@ task.spawn(function()
             sp.OnClientEvent:Connect(function(list)
                 if dead() then return end
                 if type(list) ~= "table" then return end
-                local on = CFG.AutoPickups or CFG.AutoIceShards
+                local on = Bot.running and (CFG.AutoPickups or CFG.AutoIceShards)
                 local r = on and Pickups.remote() or nil
                 for _, p in ipairs(list) do
                     if type(p) == "table" and type(p.Id) == "string" then
@@ -8826,9 +8834,9 @@ function Bot.openInventory()
 end
 
 function Bot.invCheck()
-    log("CHECK INVENTORY | " .. Bot.invLine():gsub("\n", " | "))
+    -- Read-only. This must never open, use, or spend any item.
     Bot.inv.cache = nil
-    Bot.openInventory()
+    log("CHECK INVENTORY | " .. Bot.invLine():gsub("\n", " | "))
     setFooter("inventory checked")
 end
 
@@ -8845,8 +8853,8 @@ function Bot.claimLoopStart(name, tokenAttr, fn, waitS)
                     local okAttr, cur = pcall(function() return LP:GetAttribute(tokenAttr) end)
                     if okAttr and cur ~= state.token then break end
                     state.stamp = os.clock()
-                    if CFG.AutoPrizes or CFG.AutoPass or CFG.AutoChests or CFG.AutoPresentRain
-                        or CFG.AutoBoxes or CFG.AutoEggItems or CFG.AutoFragments then
+                    if Bot.running and (CFG.AutoPrizes or CFG.AutoPass or CFG.AutoChests or CFG.AutoPresentRain
+                        or CFG.AutoBoxes or CFG.AutoEggItems or CFG.AutoFragments) then
                         local ok, err = pcall(fn)
                         if not ok then log(name .. " loop error: " .. tostring(err)) end
                         -- Lock safety (v62): only the chest pass clears, only its own lock.
