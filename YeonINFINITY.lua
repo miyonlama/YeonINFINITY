@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v110 - admin panel
+--[[ BGSI | YeonINFINITY v111 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -145,6 +145,13 @@
              area folder in Workspace and its Spawn is the
              Teleport target. The self-test shows the event area
              and spawn it resolved.
+             v111: auto fragment use in the Inventory tab. The
+             four fragments (Blue, Green, Purple, Rainbow) are
+             read from the game's Powerups data; counts come
+             from LocalData.Powerups. Send is the spy-confirmed
+             UseFragment(shortName, 1), so a count over zero is
+             a send and a count drop is the proof. Off by
+             default.
              v110: event-area lookup also checks the known event
              eggs' home areas by name, and the self-test says
              "NO AREA FOUND" when no folder matches instead of
@@ -511,6 +518,7 @@ local CFG = {
     AutoBoxes   = true,
     GiftAnywhere = false,
     AutoEggItems = true,
+    AutoFragments = false,
     -- key chests: spend at most this many stored keys. 0 = never.
     KeyGolden   = 0,
     KeyRoyal    = 0,
@@ -555,11 +563,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v110/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v111/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 110
+local YEON_VERSION = 111
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -615,6 +623,7 @@ function Bot.saveSettings()
             AutoBoxes = CFG.AutoBoxes,
             GiftAnywhere = CFG.GiftAnywhere,
             AutoEggItems = CFG.AutoEggItems,
+            AutoFragments = CFG.AutoFragments,
             Mastery = CFG.Mastery,
             MasteryKeep = { Coins = CFG.MasteryKeepCoins, Gems = CFG.MasteryKeepGems },
             Shrines = { Potion = CFG.ShrinePotion, Amount = CFG.ShrineAmount,
@@ -661,7 +670,7 @@ function Bot.loadSettings()
                          "AutoIndex", "AutoGuild",
                          "AutoChests", "AutoPeppermint", "AutoPresentRain",
                          "KeyNoLimit", "ChestFast",
-                         "AutoBoxes", "GiftAnywhere", "AutoEggItems", "Mastery" }) do
+                         "AutoBoxes", "GiftAnywhere", "AutoEggItems", "AutoFragments", "Mastery" }) do
         local b = bool(d[k]) if b ~= nil then CFG[k] = b end
     end
     if type(d.MasteryKeep) == "table" then
@@ -1812,6 +1821,7 @@ local invPage = Tab.Inventory.page
 invBoxesToggle = row(invPage, "Auto open all boxes", CFG.AutoBoxes, function(v) CFG.AutoBoxes = v; Bot.saveSettings() end)
 invGiftWalkToggle = row(invPage, "Gift taps need no walk (hit far gifts first)", CFG.GiftAnywhere, function(v) CFG.GiftAnywhere = v; Bot.saveSettings() end)
 invEggsToggle = row(invPage, "Auto open all eggs", CFG.AutoEggItems, function(v) CFG.AutoEggItems = v; Bot.saveSettings() end)
+invFragToggle = row(invPage, "Auto use fragments (when count > 0)", CFG.AutoFragments, function(v) CFG.AutoFragments = v; Bot.saveSettings() end)
 caption(invPage, "BAG")
 local invLbl = infoLabel(invPage, "inventory: reading data", 104)
 invNowBtn = button(invPage, "CHECK INVENTORY NOW", COL.btn, function()
@@ -8720,6 +8730,56 @@ function Bot.invOpenEgg()
     return false
 end
 
+
+-- Fragments (v111). The send is spy-confirmed:
+-- RemoteEvent(UseFragment, <shortName>, 1), e.g. Green, 1.
+-- Names and counts: Shared.Data.Powerups names the items; the
+-- counts live in LocalData.Powerups, read only here.
+local FRAG_NAMES = {
+    { Name = "Blue Fragment", Short = "Blue" },
+    { Name = "Green Fragment", Short = "Green" },
+    { Name = "Purple Fragment", Short = "Purple" },
+    { Name = "Rainbow Fragment", Short = "Rainbow" },
+}
+function Bot.fragmentCounts()
+    local out = {}
+    for _, f in ipairs(FRAG_NAMES) do
+        out[f.Short] = invCount(f.Name) or 0
+    end
+    return out
+end
+-- Use up to 5 fragments of each kind with a count above zero.
+-- One send, then a short proof wait: the count must drop by 1.
+-- A send with no count drop is logged REJECT, never counted.
+function Bot.useFragments()
+    local used = 0
+    for _, f in ipairs(FRAG_NAMES) do
+        for _ = 1, 5 do
+            if dead() then break end
+            local n = invCount(f.Name) or 0
+            if n <= 0 then break end
+            local sent = fire("UseFragment", f.Short, 1)
+            log(("fragment use %s | have=%d send=%d | fireOk=%s"):format(f.Name, n, 1, tostring(sent)))
+            if not sent then break end
+            local after, t0 = nil, os.clock()
+            while os.clock() - t0 < 1.2 do
+                task.wait(0.2)
+                local nowN = invCount(f.Name) or 0
+                if nowN < n then after = nowN break end
+            end
+            if after then
+                Bot.inv.fragsUsed = (Bot.inv.fragsUsed or 0) + 1
+                used += 1
+                log(("fragment used %s | count %d -> %d (proof)"):format(f.Name, n, after))
+            else
+                log(("fragment use %s REJECT | count still %s"):format(f.Name, tostring(invCount(f.Name))))
+                break
+            end
+        end
+    end
+    return used
+end
+
 function Bot.invLine()
     local lists = Bot.invLists()
     local d = playerData()
@@ -8728,6 +8788,7 @@ function Bot.invLine()
         ("eggs: %s | egg items owned: %d"):format(CFG.AutoEggItems and "ON" or "OFF", 0),
         ("opened %d box(es) | gifts claimed %d | egg batches %d"):format(
             Bot.inv.opened or 0, Bot.inv.giftsGot or 0, Bot.inv.eggsGot or 0),
+        ("fragments: %s | used %d"):format(CFG.AutoFragments and "ON" or "OFF", Bot.inv.fragsUsed or 0),
         ("gifts on the ground: %d"):format(invGiftCount()),
     }
     local bOwned, eOwned = 0, 0
@@ -8743,6 +8804,12 @@ function Bot.invLine()
     end
     rows[1] = ("boxes: %s | box items owned: %d"):format(CFG.AutoBoxes and "ON" or "OFF", bOwned)
     rows[2] = ("eggs: %s | egg items owned: %d"):format(CFG.AutoEggItems and "ON" or "OFF", eOwned)
+    if type(d) == "table" and type(d.Powerups) == "table" then
+        local fc = Bot.fragmentCounts()
+        rows[5] = ("fragments: %s | Blue %d Green %d Purple %d Rainbow %d | used %d"):format(
+            CFG.AutoFragments and "ON" or "OFF", fc.Blue or 0, fc.Green or 0, fc.Purple or 0, fc.Rainbow or 0,
+            Bot.inv.fragsUsed or 0)
+    end
     return table.concat(rows, "\n")
 end
 
@@ -8753,6 +8820,7 @@ function Bot.openInventory()
         if invGiftCount() == 0 and Bot.invOpenBox() then did = true end
     end
     if CFG.AutoEggItems and Bot.invOpenEgg() then did = true end
+    if CFG.AutoFragments and Bot.useFragments() > 0 then did = true end
     pcall(function() if invLbl then invLbl.Text = Bot.invLine() end end)
     return did
 end
@@ -8778,7 +8846,7 @@ function Bot.claimLoopStart(name, tokenAttr, fn, waitS)
                     if okAttr and cur ~= state.token then break end
                     state.stamp = os.clock()
                     if CFG.AutoPrizes or CFG.AutoPass or CFG.AutoChests or CFG.AutoPresentRain
-                        or CFG.AutoBoxes or CFG.AutoEggItems then
+                        or CFG.AutoBoxes or CFG.AutoEggItems or CFG.AutoFragments then
                         local ok, err = pcall(fn)
                         if not ok then log(name .. " loop error: " .. tostring(err)) end
                         -- Lock safety (v62): only the chest pass clears, only its own lock.
