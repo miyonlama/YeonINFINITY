@@ -615,11 +615,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v117/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v118/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 117
+local YEON_VERSION = 118
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1744,6 +1744,58 @@ field(hatchPage, "Stand height above egg (studs)", CFG.HatchStand, function(s)
 end)
 local eggLbl = infoLabel(hatchPage, "egg: scanning", 18)
 
+-- v118 rifts (from reference): SCAN RIFTS reads Workspace.Rendered.Rifts,
+-- best luck first; TELEPORT TO RIFT sends you 8 studs above the picked rift.
+caption(hatchPage, "RIFTS (BEST LUCK FIRST)")
+Bot._riftLbl = infoLabel(hatchPage, "Press SCAN RIFTS.", 18)
+Bot._riftDropFrame = card(hatchPage, 34)
+Bot._riftDropBtn = new("TextButton", {
+    Size = UDim2.new(1, -8, 0, 30),
+    Position = UDim2.fromOffset(4, 2),
+    BackgroundColor3 = COL.btn,
+    Text = "Rift: scan first   v",
+    TextColor3 = COL.text,
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+    BorderSizePixel = 0,
+    ZIndex = 13,
+    AutoButtonColor = false,
+}, Bot._riftDropFrame)
+corner(Bot._riftDropBtn, 6)
+Bot._riftDropList = new("ScrollingFrame", {
+    Size = UDim2.new(1, -8, 0, 150),
+    Position = UDim2.fromOffset(4, 36),
+    BackgroundColor3 = COL.bg,
+    BorderSizePixel = 0,
+    ScrollBarThickness = 4,
+    CanvasSize = UDim2.new(0, 0, 0, 0),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    Visible = false,
+    ZIndex = 13,
+}, Bot._riftDropFrame)
+new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, Bot._riftDropList)
+new("UIPadding", { PaddingBottom = UDim.new(0, 6) }, Bot._riftDropList)
+Bot._riftDropOpen = false
+Bot._riftList = {}
+Bot._riftPicked = nil
+Bot._riftDropBtn.MouseButton1Click:Connect(function()
+    if dead() then return end
+    Bot._riftDropOpen = not Bot._riftDropOpen
+    Bot._riftDropList.Visible = Bot._riftDropOpen
+    Bot._riftDropFrame.Size = UDim2.new(1, -4, 0, Bot._riftDropOpen and 192 or 34)
+end)
+Bot._riftScanBtn = button(hatchPage, "SCAN RIFTS", COL.btn, function()
+    if dead() then return end
+    if Bot.riftScan then pcall(Bot.riftScan) end
+end)
+Bot._riftGoBtn = button(hatchPage, "TELEPORT TO RIFT", COL.good, function()
+    if dead() then return end
+    task.spawn(function()
+        if Bot.riftGo then pcall(Bot.riftGo, Bot._riftPicked) end
+    end)
+end)
+spacer(hatchPage, 4)
+
 -- Rewards
 addTab("Rewards")
 local rewPage = Tab.Rewards.page
@@ -2455,6 +2507,111 @@ function here()
         if ok then return p end
     end
     return Vector3.zero
+end
+
+-- v118 rifts (reference Rifts.scan + TELEPORT TO RIFT): rifts are the
+-- Model children of Workspace.Rendered.Rifts. Luck and time-left come
+-- from billboard TextLabels ("x25", "12:34"). Best luck first.
+Bot._riftList = Bot._riftList or {}
+function Bot.riftScan()
+    local out = {}
+    local rendered = WS:FindFirstChild("Rendered")
+    local folder = rendered and rendered:FindFirstChild("Rifts")
+    if folder then
+        for _, d in ipairs(folder:GetChildren()) do
+            if d:IsA("Model") then
+                local luck, timer
+                for _, t in ipairs(d:GetDescendants()) do
+                    if t:IsA("TextLabel") then
+                        local txt = t.Text
+                        luck = luck or tonumber(txt:match("[xX](%d+)") or txt:match("(%d+)[xX]"))
+                        timer = timer or txt:match("%d+:%d%d")
+                    end
+                end
+                local okP, pos = pcall(function() return d:GetPivot().Position end)
+                table.insert(out, { model = d, name = d.Name, luck = luck, timer = timer,
+                    pos = okP and pos or nil })
+            end
+        end
+    end
+    table.sort(out, function(a, b) return (a.luck or 0) > (b.luck or 0) end)
+    Bot._riftList = out
+    local names, lines = {}, {}
+    for i, r in ipairs(out) do
+        names[i] = ("%d. %s%s"):format(i, r.name, r.luck and (" x" .. r.luck) or "")
+        lines[i] = names[i] .. (r.timer and ("  -  " .. r.timer .. " left") or "")
+    end
+    if Bot._riftLbl then
+        Bot._riftLbl.Text = #out == 0 and "No rifts loaded near you." or table.concat(lines, "\n")
+        Bot._riftLbl.Size = UDim2.new(1, -8, 0, math.clamp(math.max(#lines, 1) * 15, 18, 165))
+    end
+    Bot._riftPicked = out[1] or nil
+    if Bot._riftDropBtn then
+        Bot._riftDropBtn.Text = Bot._riftPicked
+            and ("Rift: %s  %s"):format(names[1], "^")
+            or "Rift: scan first   v"
+    end
+    if Bot._riftDropList then
+        for _, c in ipairs(Bot._riftDropList:GetChildren()) do c:Destroy() end
+        new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, Bot._riftDropList)
+        for i, r in ipairs(out) do
+            local entry, disp = r, names[i]
+            local b = new("TextButton", {
+                Size = UDim2.new(1, -6, 0, 26),
+                BackgroundColor3 = COL.panel,
+                Text = "  " .. disp,
+                TextColor3 = COL.text,
+                Font = Enum.Font.Gotham,
+                TextSize = 12,
+                TextXAlignment = Enum.TextXAlignment.Left,
+                BorderSizePixel = 0,
+                ZIndex = 14,
+                AutoButtonColor = false,
+            }, Bot._riftDropList)
+            corner(b, 5)
+            b.MouseButton1Click:Connect(function()
+                if dead() then return end
+                Bot._riftPicked = entry
+                if Bot._riftDropBtn then Bot._riftDropBtn.Text = "Rift: " .. disp .. "  v" end
+                Bot._riftDropOpen = false
+                Bot._riftDropList.Visible = false
+                if Bot._riftDropFrame then Bot._riftDropFrame.Size = UDim2.new(1, -4, 0, 34) end
+                log("rift picked: " .. disp)
+            end)
+        end
+    end
+    log(("rift scan: %d rifts | best: %s"):format(#out,
+        out[1] and (names[1] .. (out[1].timer and (" " .. out[1].timer .. " left") or "")) or "none loaded"))
+    return out
+end
+
+function Bot.riftGo(pick)
+    if dead() then return false end
+    if not pick or not pick.model or not pick.model.Parent then
+        log("rift teleport: no rift picked or rift is gone - press SCAN RIFTS first")
+        return false
+    end
+    local okP, pos = pcall(function() return pick.model:GetPivot().Position end)
+    if not okP or not pos then
+        log(("rift teleport: %s | could not read its position"):format(tostring(pick.name)))
+        return false
+    end
+    local wasBypass = Bot.moveBypass
+    Bot.moveBypass = true
+    local okGo, res = pcall(goTo, pos, 8)
+    Bot.moveBypass = wasBypass
+    local sent = okGo and res ~= nil
+    local distTxt = "?"
+    if sent then
+        local okH, hp = pcall(here)
+        if okH and hp and hp.Magnitude > 0 then
+            local okD, dv = pcall(function() return (hp - pos).Magnitude end)
+            if okD and dv then distTxt = tostring(math.floor(dv + 0.5)) end
+        end
+    end
+    log(("rift teleport: %s%s | sent=%s | now %s studs away"):format(
+        tostring(pick.name), pick.luck and (" x" .. pick.luck) or "", tostring(sent), distTxt))
+    return sent
 end
 
 local function fire(key, ...)
