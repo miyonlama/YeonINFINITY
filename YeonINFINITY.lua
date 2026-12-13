@@ -342,6 +342,10 @@
              DECREASED, a press that does not spend shows UNCONFIRMED
              and sends nothing more that step. One spend action per
              step stays the rule.
+             v121: the Northern Egg stand spot now uses the copy
+             found for that trip (palace or main), passed in by
+             the travel code, instead of re-picking the palace
+             copy inside the spot helper.
              v120: Northern Egg has two copies (Ice Palace +
              main Christmas egg area, reference spy). Travel now
              tries the Ice Palace copy first (game Teleport to a
@@ -629,11 +633,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v120/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v121/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 120
+local YEON_VERSION = 121
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -5716,19 +5720,22 @@ end
 -- in front of its bounding box. Main area copy: next to the
 -- Hollygala Egg (right of it), like the reference spot. Returns
 -- a Vector3 or nil.
-local function eggNorthernSpot()
-    local m = eggNorthernModel("Ice Palace")
-    if m then
-        local cf, size = m:GetBoundingBox()
+local function eggNorthernSpot(foundModel, foundWhere)
+    -- v121: stand by the copy actually found for this trip. The
+    -- caller passes the model it found and the place it found it
+    -- ("Ice Palace" or "Main Egg Area"); this helper must not
+    -- re-pick the palace copy on its own. With no model given it
+    -- falls back to the main area spot next to the Hollygala Egg.
+    if foundModel and foundWhere == "Ice Palace" then
+        local cf, size = foundModel:GetBoundingBox()
         return cf.Position + cf.LookVector * (size.Z / 2 + 6) - Vector3.new(0, size.Y / 2 - 3, 0)
     end
     local holly = findEggByName("Hollygala Egg")
     if not holly then return nil end
-    local m2 = eggNorthernModel("Main Egg Area")
     local cf2 = holly:GetPivot()
     local base = nil
-    if m2 then
-        pcall(function() base = m2:GetPivot().Position end)
+    if foundModel then
+        pcall(function() base = foundModel:GetPivot().Position end)
     end
     if not base or (base - cf2.Position).Magnitude > 30 then
         base = cf2.Position + cf2.RightVector * 13
@@ -5793,7 +5800,18 @@ local function hatchGoToEgg(eggName)
         hs.travelParkUntil, hs.travelFailN = nil, 0
     end
     local isNorthern = (eggName == "Northern Egg")
-    local m = isNorthern and (eggNorthernModel("Ice Palace") or eggNorthernModel("Main Egg Area")) or findEggByName(eggName)
+    local foundWhere = nil
+    local m = nil
+    if isNorthern then
+        m = eggNorthernModel("Ice Palace")
+        if m then foundWhere = "Ice Palace" end
+        if not m then
+            m = eggNorthernModel("Main Egg Area")
+            if m then foundWhere = "Main Egg Area" end
+        end
+    else
+        m = findEggByName(eggName)
+    end
     local r = here()
     local dist = nil
     if m then
@@ -5834,6 +5852,7 @@ local function hatchGoToEgg(eggName)
             Bot._eggMissName, Bot._eggMissAt = nil, 0
             task.wait(0.5)
             m = eggNorthernModel("Ice Palace")
+            if m then foundWhere = "Ice Palace" end
             if not m then
                 local xs = eggPathPart("Christmas26.Spawn")
                 if xs and xs:IsA("BasePart") then
@@ -5848,6 +5867,7 @@ local function hatchGoToEgg(eggName)
                     local midPos = here()
                     whereTxt = whereTxt .. (" | christmas try spawn=%s | player after=%s"):format(xsName, midPos ~= Vector3.zero and tostring(midPos) or "?")
                     m = eggNorthernModel("Main Egg Area")
+                    if m then foundWhere = "Main Egg Area" end
                 end
             end
             local afterPos = here()
@@ -5890,7 +5910,7 @@ local function hatchGoToEgg(eggName)
     end
     if not m then return false, "egg not loaded: go near it once" end
     if isNorthern then
-        local spot = eggNorthernSpot()
+        local spot = eggNorthernSpot(m, foundWhere)
         if not spot then return false, "egg not loaded: go near it once" end
         if not goTo(spot, 0) then return false, "teleport: " .. tostring(Bot.parkWhy or "no reason set") end
         hs.pauseUntil = 0
