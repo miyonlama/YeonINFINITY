@@ -102,6 +102,15 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v91: Rewards tab parity with the reference free-rewards group.
+             New: free wheel spin ("ClaimFreeWheelSpin"), egg index rewards
+             ("EggPrizeClaim", egg, false, skipped when the egg is in
+             Data.EggPrizesClaimed) and guild rewards
+             ("GuildClaimReward", track, tier) for tracks Guild and Global,
+             skipped when Guild.Claims[season]["track:n"] holds the tier.
+             Egg names come from RS.Shared.Data.Eggs, so no list to drift.
+             The code count on the Onboarding button is now the real list
+             length (#REDEEM_CODES), not a typed 55.
              v90: Onboarding tab gets "USE ALL CODES (55)". It sends
              InvokeServer("RedeemCode", code) once per known code, 0.6 s
              apart, like the reference script. Used or expired codes are
@@ -333,6 +342,8 @@ local CFG = {
     AutoMiles   = true,
     AutoDaily   = true,
     AutoPlay    = true,
+    AutoIndex   = true,
+    AutoGuild   = false,
     AutoPass    = true,
     AutoChal    = true,
     AutoChests  = true,
@@ -388,11 +399,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v90/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v91/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 90
+local YEON_VERSION = 91
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -433,6 +444,7 @@ function Bot.saveSettings()
             AutoPrizes = CFG.AutoPrizes,
             AutoMiles = CFG.AutoMiles, AutoDaily = CFG.AutoDaily,
             AutoPlay = CFG.AutoPlay, AutoPass = CFG.AutoPass,
+            AutoIndex = CFG.AutoIndex, AutoGuild = CFG.AutoGuild,
             AutoChal = CFG.AutoChal, WebhookURL = CFG.WebhookURL,
             AutoChests = CFG.AutoChests,
             AutoPresentRain = CFG.AutoPresentRain,
@@ -481,6 +493,7 @@ function Bot.loadSettings()
     end
     for _, k in ipairs({ "Onboarding", "AutoPickups", "BlockAFK", "KeepAlive", "AutoPrizes",
                          "AutoMiles", "AutoDaily", "AutoPlay", "AutoPass", "AutoChal",
+                         "AutoIndex", "AutoGuild",
                          "AutoChests", "AutoPeppermint", "AutoPresentRain",
                          "KeyNoLimit", "ChestFast",
                          "AutoBoxes", "AutoEggItems", "Mastery" }) do
@@ -1238,6 +1251,17 @@ task.spawn(function()
     end
 end)
 
+-- v90 codes, kept here so the UI can read the real count. One
+-- InvokeServer("RedeemCode", code) per entry, 0.6 s apart (see Bot.useCodes).
+local REDEEM_CODES = {
+    "Halloween2026", "600M", "summer", "anniversary", "spring", "flowers", "valentine", "hell", "heaven", "circus",
+    "2xinfinity", "elf", "christmas", "jolly", "sorryshutdown", "ogbgs", "maidnert", "ripsoulofplant", "adminabuse",
+    "obby", "fishfix", "halloween", "cornmaze", "superpuff", "autumn", "retroslop", "bugfix", "plasma", "season6",
+    "milestones", "season7", "update16", "onemorebonus", "update15", "world3", "fishe", "update13", "update12",
+    "update11", "update10", "update9", "update8", "update7", "update6", "update5", "update4", "update3",
+    "sylentlyssorry", "update2", "easter", "lucky", "release", "throwback", "7egg7", "update19",
+}
+
 --------------------------------------------------------------------- pages
 -- Onboarding (highest priority)
 addTab("Onboarding")
@@ -1263,9 +1287,9 @@ worldThreeBtn = button(onbPage, "UNLOCK + VISIT WORLD 3 (2.5B COINS)", COL.btn, 
 end)
 Bot.worldLbl = worldLbl
 spacer(onbPage, 2)
-caption(onbPage, "CODES")
-local codesLbl = infoLabel(onbPage, "codes: not tried", 34)
-codesBtn = button(onbPage, ("USE ALL CODES (%d)"):format(55), COL.btn, function()
+caption(onbPage, ("CODES (%d)"):format(#REDEEM_CODES))
+local codesLbl = infoLabel(onbPage, ("codes: %d known - not tried"):format(#REDEEM_CODES), 34)
+codesBtn = button(onbPage, ("USE ALL CODES (%d)"):format(#REDEEM_CODES), COL.btn, function()
     if dead() then return end
     task.spawn(function()
         pcall(Bot.useCodes, function(text)
@@ -1383,8 +1407,10 @@ addTab("Rewards")
 local rewPage = Tab.Rewards.page
 prizeToggle = row(rewPage, "Auto claim Prizes", CFG.AutoPrizes, function(v) CFG.AutoPrizes = v; Bot.saveSettings() end)
 milesToggle = row(rewPage, "Auto claim Milestones", CFG.AutoMiles, function(v) CFG.AutoMiles = v; Bot.saveSettings() end)
-dailyToggle = row(rewPage, "Auto claim Daily gift", CFG.AutoDaily, function(v) CFG.AutoDaily = v; Bot.saveSettings() end)
+dailyToggle = row(rewPage, "Auto claim Daily gift + free wheel spin", CFG.AutoDaily, function(v) CFG.AutoDaily = v; Bot.saveSettings() end)
 playToggle = row(rewPage, "Auto claim Playtime gifts", CFG.AutoPlay, function(v) CFG.AutoPlay = v; Bot.saveSettings() end)
+Bot.rwIndexToggle = row(rewPage, "Auto claim Egg index rewards", CFG.AutoIndex, function(v) CFG.AutoIndex = v; Bot.saveSettings() end)
+Bot.rwGuildToggle = row(rewPage, "Auto claim Guild rewards (Guild + Global)", CFG.AutoGuild, function(v) CFG.AutoGuild = v; Bot.saveSettings() end)
 spacer(rewPage, 2)
 caption(rewPage, "PRIZES")
 local prizeLbl = infoLabel(rewPage, "prizes: reading data", 32)
@@ -1392,6 +1418,9 @@ caption(rewPage, "MILESTONES")
 local milesLbl = infoLabel(rewPage, "milestones: reading data", 46)
 caption(rewPage, "DAILY + PLAYTIME")
 local dailyLbl = infoLabel(rewPage, "daily: reading data", 48)
+caption(rewPage, "EGG INDEX + GUILD")
+Bot.rwIndexLbl = infoLabel(rewPage, "egg index: reading data", 34)
+Bot.rwGuildLbl = infoLabel(rewPage, "guild: reading data", 34)
 rewardNowBtn = button(rewPage, "CHECK REWARDS NOW", COL.btn, function()
     if Rw.check then Rw.check() end
 end)
@@ -3240,6 +3269,9 @@ Rw.check = function()
     milestoneLine()
     if CFG.AutoDaily then claimDaily() end
     if CFG.AutoPlay then claimPlaytime() end
+    if CFG.AutoDaily and Bot.claimFreeSpin then Bot.claimFreeSpin() end
+    if CFG.AutoIndex and Bot.claimIndex then pcall(Bot.claimIndex) end
+    if CFG.AutoGuild and Bot.claimGuild then pcall(Bot.claimGuild) end
     dailyLine()
     -- Full state line for the log. Fresh data, read now.
     local d = playerData()
@@ -4284,6 +4316,9 @@ local function tick(my)
     -- this tick can be busy with onboarding, eggs and houses for minutes.
     if CFG.AutoDaily then claimDaily() end
     if CFG.AutoPlay then claimPlaytime() end
+    if CFG.AutoDaily and Bot.claimFreeSpin then Bot.claimFreeSpin() end
+    if CFG.AutoIndex and Bot.claimIndex then pcall(Bot.claimIndex) end
+    if CFG.AutoGuild and Bot.claimGuild then pcall(Bot.claimGuild) end
     -- no claimPass() here: it has its own guarded loop at the bottom.
     -- A second call from this tick raced the loop's throttle.
 
@@ -6092,15 +6127,6 @@ end
 -- InvokeServer("RedeemCode", code) per code, 0.6 s apart. Used or expired
 -- codes are refused by the server, so the game's own popup is the proof.
 -- A send with no error only means "sent".
-local REDEEM_CODES = {
-    "Halloween2026", "600M", "summer", "anniversary", "spring", "flowers", "valentine", "hell", "heaven", "circus",
-    "2xinfinity", "elf", "christmas", "jolly", "sorryshutdown", "ogbgs", "maidnert", "ripsoulofplant", "adminabuse",
-    "obby", "fishfix", "halloween", "cornmaze", "superpuff", "autumn", "retroslop", "bugfix", "plasma", "season6",
-    "milestones", "season7", "update16", "onemorebonus", "update15", "world3", "fishe", "update13", "update12",
-    "update11", "update10", "update9", "update8", "update7", "update6", "update5", "update4", "update3",
-    "sylentlyssorry", "update2", "easter", "lucky", "release", "throwback", "7egg7", "update19",
-}
-
 Bot.codes = Bot.codes or { running = false, sent = 0, total = #REDEEM_CODES, note = "codes: not tried" }
 
 function Bot.useCodes(onLine)
@@ -6146,6 +6172,104 @@ function Bot.useCodes(onLine)
     log("codes: " .. C.note)
     if onLine then pcall(onLine, C.note) end
     return true
+end
+
+----------------------------------------------------------------------- free rewards
+-- v91: free reward claims the reference runs, added to the Rewards tab.
+-- All three are RemoteEvent sends (not InvokeServer):
+--   free wheel spin  ("ClaimFreeWheelSpin")   - Frames.WheelSpin
+--   egg index        ("EggPrizeClaim", egg, false)
+--   guild            ("GuildClaimReward", track, tier), tracks Guild, Global
+-- The server refuses an egg or a tier that is not ready. A send with no
+-- error is not a claim; Data.EggPrizesClaimed and
+-- Data.Guild.Claims[season]["track:n"] are the only proof.
+Bot.freeSpinAt = Bot.freeSpinAt or 0
+Bot.indexAt = Bot.indexAt or 0
+Bot.guildAt = Bot.guildAt or 0
+
+function Bot.claimFreeSpin(force)
+    local now = os.clock()
+    if not force and (Bot.freeSpinAt or 0) > now then return false end
+    Bot.freeSpinAt = now + 300
+    local ok = fire("ClaimFreeWheelSpin")
+    log("free wheel spin: claim " .. (ok and "sent" or "FAILED"))
+    return ok
+end
+
+function Bot.eggPrizeNames()
+    local names = {}
+    local ok, defs = pcall(function() return require(RS.Shared.Data.Eggs) end)
+    if ok and type(defs) == "table" then
+        for k in pairs(defs) do
+            if type(k) == "string" then names[#names + 1] = k end
+        end
+    end
+    table.sort(names)
+    return names
+end
+
+function Bot.claimIndex(force)
+    local now = os.clock()
+    if not force and (Bot.indexAt or 0) > now then return 0 end
+    local d = playerData()
+    if not d then return 0 end
+    local done = type(d.EggPrizesClaimed) == "table" and d.EggPrizesClaimed or {}
+    local names = Bot.eggPrizeNames()
+    if #names == 0 then
+        if Bot.rwIndexLbl then Bot.rwIndexLbl.Text = "egg index: no egg list from data" end
+        log("egg index: RS.Shared.Data.Eggs gave no names - nothing sent")
+        return 0
+    end
+    Bot.indexAt = now + 120
+    local sent, left = 0, 0
+    for _, egg in ipairs(names) do
+        if done[egg] == nil then
+            left = left + 1
+            local ok = fire("EggPrizeClaim", egg, false)
+            if ok then sent = sent + 1 end
+            task.wait(0.3)
+        end
+    end
+    if Bot.rwIndexLbl then
+        Bot.rwIndexLbl.Text = ("egg index: %d eggs | %d claimed in data | %d sent"):format(
+            #names, #names - left, sent)
+    end
+    log(("egg index: %d eggs known, %d unclaimed, %d claim sends"):format(#names, left, sent))
+    return sent
+end
+
+function Bot.guildTierCount() return 50 end
+
+function Bot.claimGuild(force)
+    local now = os.clock()
+    if not force and (Bot.guildAt or 0) > now then return 0 end
+    local d = playerData()
+    if not d then return 0 end
+    local g = type(d.Guild) == "table" and d.Guild or {}
+    local season = type(g.Season) == "table" and g.Season.Id or nil
+    local claims = (season ~= nil and type(g.Claims) == "table" and type(g.Claims[season]) == "table")
+        and g.Claims[season] or {}
+    Bot.guildAt = now + 60
+    local sent, skipped = 0, 0
+    local cap = Bot.guildTierCount()
+    for _, track in ipairs({ "Guild", "Global" }) do
+        for tier = 1, cap do
+            if claims[track .. ":" .. tier] ~= nil then
+                skipped = skipped + 1
+            else
+                local ok = fire("GuildClaimReward", track, tier)
+                if ok then sent = sent + 1 end
+                task.wait(0.25)
+            end
+        end
+    end
+    if Bot.rwGuildLbl then
+        Bot.rwGuildLbl.Text = ("guild: season %s | %d claimed in data | %d sent"):format(
+            tostring(season or "?"), skipped, sent)
+    end
+    log(("guild: season %s, %d tiers in data, %d claim sends (server refuses unreached tiers)"):format(
+        tostring(season or "?"), skipped, sent))
+    return sent
 end
 
 ----------------------------------------------------------------------- shrines
