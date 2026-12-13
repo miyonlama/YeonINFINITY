@@ -342,6 +342,18 @@
              DECREASED, a press that does not spend shows UNCONFIRMED
              and sends nothing more that step. One spend action per
              step stays the rule.
+             v133: MAX ANTI-LAG toggle on the Main tab.
+             On: the 3D view is turned off (black screen,
+             like Clauded's RenderOff), quality drops to
+             Level01, and every pass turns off particle
+             emitters, beams, trails, smoke, fire,
+             sparkles, decorative lights and world-space
+             billboards in the whole place; global shadows
+             also go off. The game keeps running. New
+             effects that spawn later are turned off on
+             the next pass too. Off: everything saved is
+             put back. Loads OFF each session, like the
+             spend toggles. No FPS limit.
              v132: one permanent load link from now on.
              SCRIPT_URL and LOADER.txt now fetch the main
              branch, not a version tag, so the same link
@@ -716,6 +728,11 @@ local CFG = {
     -- Roblox itself drops the client after ~20 minutes with no real input.
     -- This sends one harmless click so that timer resets. BlockAFK stays on.
     KeepAlive   = true,
+    -- v133 MAX ANTI-LAG: black screen + effects off +
+    -- lowest quality. Off restores all saved values.
+    -- Loads OFF each session (a saved ON must not darken
+    -- a fresh load until the user asks again).
+    AntiLag     = false,
 
     -- webhook
     WebhookURL  = "",
@@ -728,9 +745,9 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 132
+local YEON_VERSION = 133
 
-local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
+local Bot = { running = false, LightingSvc = game:GetService("Lighting"), RunSvc = game:GetService("RunService"), given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
               hatchHoldUntil = 0, hatchHoldWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -788,6 +805,7 @@ function Bot.saveSettings()
             Onboarding = CFG.Onboarding, AutoPickups = CFG.AutoPickups,
             AutoIceShards = CFG.AutoIceShards, HatchFailBackoff = CFG.HatchFailBackoff,
             BlockAFK = CFG.BlockAFK, KeepAlive = CFG.KeepAlive,
+            AntiLag = CFG.AntiLag,
             AutoPrizes = CFG.AutoPrizes,
             AutoMiles = CFG.AutoMiles, AutoDaily = CFG.AutoDaily,
             AutoPlay = CFG.AutoPlay, AutoPass = CFG.AutoPass,
@@ -866,7 +884,7 @@ function Bot.loadSettings()
                          "AutoIndex", "AutoGuild",
                          "AutoChests", "AutoPeppermint", "AutoPresentRain",
                          "KeyNoLimit", "ChestFast",
-                         "AutoBoxes", "GiftAnywhere", "AutoEggItems", "AutoFragments", "Mastery" }) do
+                         "AutoBoxes", "GiftAnywhere", "AutoEggItems", "AutoFragments", "Mastery", "AntiLag" }) do
         local b = bool(d[k]) if b ~= nil then CFG[k] = b end
     end
     if type(d.MasteryKeep) == "table" then
@@ -949,6 +967,11 @@ function Bot.loadSettings()
     -- fragments and potions spend items, so a saved ON from an old
     -- session loads as OFF. The user turns them ON again by hand.
     CFG.AutoBoxes, CFG.AutoEggItems, CFG.AutoFragments, CFG.AutoPotions, CFG.RiftAuto = false, false, false, false, false
+    -- v133: MAX ANTI-LAG also loads OFF each session. The
+    -- saved value is read above only so the row can show
+    -- it; a fresh load must never darken the screen by
+    -- itself. Turning it on again re-saves the old values.
+    CFG.AntiLag = false
     return true
 end
 
@@ -1743,6 +1766,93 @@ aliveToggle = row(mainPage, "Keep alive (stops Roblox 20 min idle kick)", CFG.Ke
     if aliveLabel then aliveLabel.Text = aliveState() end
 end)
 aliveLabel = infoLabel(mainPage, "keep alive: on | no ping yet", 16)
+-- v133 MAX ANTI-LAG. On: 3D view off (black screen, the
+-- biggest saver - Clauded's RenderOff), graphics quality
+-- to Level01, and one pass over the whole place turns off
+-- particle emitters, beams, trails, smoke, fire,
+-- sparkles, decorative lights and world-space billboards;
+-- global shadows off too. Every saved value (quality,
+-- each effect, each light, global shadows) is put back
+-- when the toggle goes off. The apply runs right away
+-- and then on an own 10 s loop (like Clauded's perf
+-- rescan), so effects that spawn later get turned off
+-- too. The loop only ever turns things off while the
+-- toggle is on; the restore runs once, on toggle-off.
+local antiLagSaved = Bot.antiLagSaved or { fx = {}, lights = {} }
+Bot.antiLagSaved = antiLagSaved
+function Bot.antiLagApply()
+    if CFG.AntiLag then
+        pcall(function() Bot.RunSvc:Set3dRenderingEnabled(false) end)
+        if antiLagSaved.quality == nil then
+            local okQ, q = pcall(function() return settings().Rendering.QualityLevel end)
+            if okQ then antiLagSaved.quality = q end
+        end
+        pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+        if antiLagSaved.shadows == nil then
+            local okS, sh = pcall(function() return Bot.LightingSvc.GlobalShadows end)
+            if okS and type(sh) == "boolean" then antiLagSaved.shadows = sh end
+        end
+        pcall(function() Bot.LightingSvc.GlobalShadows = false end)
+        local nFx, nLi = 0, 0
+        for _, d in ipairs(workspace:GetDescendants()) do
+            local cn = d.ClassName
+            if (cn == "ParticleEmitter" or cn == "Beam" or cn == "Trail"
+                or cn == "Smoke" or cn == "Fire" or cn == "Sparkles")
+                and d.Enabled then
+                antiLagSaved.fx[d] = true
+                pcall(function() d.Enabled = false end)
+                nFx += 1
+            elseif (cn == "PointLight" or cn == "SpotLight" or cn == "SurfaceLight")
+                and d.Enabled then
+                antiLagSaved.lights[d] = true
+                pcall(function() d.Enabled = false end)
+                nLi += 1
+            elseif cn == "BillboardGui" and d.Enabled then
+                antiLagSaved.fx[d] = true
+                pcall(function() d.Enabled = false end)
+                nFx += 1
+            end
+        end
+        if Bot.antiLagLbl then
+            Bot.antiLagLbl.Text = ("anti-lag: ON (3D off, lowest quality) | turned off this pass: %d effects, %d lights"):format(nFx, nLi)
+        end
+    else
+        pcall(function() Bot.RunSvc:Set3dRenderingEnabled(true) end)
+        if antiLagSaved.quality ~= nil then
+            local q0 = antiLagSaved.quality
+            pcall(function() settings().Rendering.QualityLevel = q0 end)
+            antiLagSaved.quality = nil
+        end
+        if antiLagSaved.shadows ~= nil then
+            local sh0 = antiLagSaved.shadows
+            pcall(function() Bot.LightingSvc.GlobalShadows = sh0 end)
+            antiLagSaved.shadows = nil
+        end
+        local nFx, nLi = 0, 0
+        for d in pairs(antiLagSaved.fx) do
+            if d.Parent then pcall(function() d.Enabled = true end) nFx += 1 end
+        end
+        for d in pairs(antiLagSaved.lights) do
+            if d.Parent then pcall(function() d.Enabled = true end) nLi += 1 end
+        end
+        antiLagSaved.fx, antiLagSaved.lights = {}, {}
+        if Bot.antiLagLbl then
+            Bot.antiLagLbl.Text = ("anti-lag: OFF (restored %d effects, %d lights)"):format(nFx, nLi)
+        end
+    end
+end
+local antiLagToggle = row(mainPage, "MAX ANTI-LAG (3D off, effects off, lowest quality)", CFG.AntiLag, function(v)
+    CFG.AntiLag = v
+    Bot.saveSettings()
+    task.spawn(function() pcall(Bot.antiLagApply) end)
+end)
+Bot.antiLagLbl = infoLabel(mainPage, "anti-lag: off", 16)
+task.spawn(function()
+    while not dead() do
+        task.wait(10)
+        if not dead() and CFG.AntiLag then pcall(Bot.antiLagApply) end
+    end
+end)
 applyAFK()
 spacer(mainPage, 2)
 caption(mainPage, "LOG")
@@ -2065,7 +2175,7 @@ field(shrinePage, "Amount per donation (1-400)", CFG.ShrineAmount, function(t)
     local n = tonumber(t)
     if n then CFG.ShrineAmount = math.clamp(math.floor(n), 1, 400) end
 end)
-local shrineBubbleLbl = infoLabel(shrinePage, "bubble shrine: not tried", 28)
+shrineBubbleLbl = infoLabel(shrinePage, "bubble shrine: not tried", 28)
 shrineBubbleToggle = row(shrinePage, "Auto donate (every 4 h)", CFG.AutoShrineBubble, function(v)
     CFG.AutoShrineBubble = v; Bot.saveSettings()
 end)
@@ -2080,7 +2190,7 @@ field(shrinePage, "Amount per donation (1-400)", CFG.ShrineAmountIce, function(t
     local n = tonumber(t)
     if n then CFG.ShrineAmountIce = math.clamp(math.floor(n), 1, 400) end
 end)
-local shrineIceLbl = infoLabel(shrinePage, "ice shrine: not tried", 28)
+shrineIceLbl = infoLabel(shrinePage, "ice shrine: not tried", 28)
 shrineIceToggle = row(shrinePage, "Auto donate (every 4 h)", CFG.AutoShrineIce, function(v)
     CFG.AutoShrineIce = v; Bot.saveSettings()
 end)
