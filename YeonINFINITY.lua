@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v89 - admin panel
+--[[ BGSI | YeonINFINITY v93 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -102,6 +102,18 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v93: hatch moves to its own loop, so an egg can no longer
+             stall gifts, chests and challenges (the tick used to wait
+             up to 4 s per try and re-teleport to the egg every hatch).
+             Fast hatch fires with no wait and no cooldown proof, like
+             the reference; safe mode keeps the old proof. The egg
+             picker is now built live from RS.Shared.Data.Eggs keys,
+             filtered to eggs the player can afford in any currency
+             in the def and can reach in loaded/unlocked areas; the
+             name box goes, selection is by prev/next buttons. The old
+             text-ok hatch (onboarding, challenge eggs) is checked
+             against the live picker or the loaded egg model before
+             it fires, so the bot never fires a blind egg name.
              v92: guild claimer stops a track at its first refused tier
              (data is re-read after each send; a tier that does not land
              in Guild.Claims ends that track for the pass). Free spin,
@@ -329,9 +341,12 @@ local CFG = {
     -- eggs
     Hatch       = true,
     EggName     = "Hollygala Egg",
-    HatchCount  = 3,
+    HatchCount  = 6,
     HatchStand  = 4,
     HatchWait   = 2.0,
+    HatchDelay  = 0.25,
+    FastHatch   = true,
+    HatchGoTo   = true,
 
     -- onboarding
     Onboarding  = true,
@@ -404,13 +419,14 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v92/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v93/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 92
+local YEON_VERSION = 93
 
-local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
+local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
+              hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0 } }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
               blows = 0, hatches = 0, gums = 0, climbs = 0, climbBlows = 0, stall = 0,
               lastProg = nil, progress = nil, unlocked = false, buyAt = 0,
@@ -442,7 +458,9 @@ function Bot.saveSettings()
     local ok, data = pcall(function()
         return Http:JSONEncode({
             Eggs = { EggName = CFG.EggName, HatchCount = CFG.HatchCount,
-                     HatchStand = CFG.HatchStand, Hatch = CFG.Hatch },
+                     HatchStand = CFG.HatchStand, Hatch = CFG.Hatch,
+                     HatchDelay = CFG.HatchDelay, FastHatch = CFG.FastHatch,
+                     HatchGoTo = CFG.HatchGoTo },
             Gifts = { StandOffset = CFG.StandOffset, IdleCycles = CFG.IdleCycles },
             Onboarding = CFG.Onboarding, AutoPickups = CFG.AutoPickups,
             BlockAFK = CFG.BlockAFK, KeepAlive = CFG.KeepAlive,
@@ -488,9 +506,12 @@ function Bot.loadSettings()
     local function bool(v) if type(v) == "boolean" then return v end end
     if type(d.Eggs) == "table" then
         if type(d.Eggs.EggName) == "string" and d.Eggs.EggName ~= "" then CFG.EggName = d.Eggs.EggName end
-        local hc = num(d.Eggs.HatchCount) if hc then CFG.HatchCount = math.clamp(math.floor(hc), 1, 10) end
+        local hc = num(d.Eggs.HatchCount) if hc then CFG.HatchCount = math.clamp(math.floor(hc), 1, 99) end
         local hs = num(d.Eggs.HatchStand) if hs then CFG.HatchStand = hs end
         local hb = bool(d.Eggs.Hatch) if hb ~= nil then CFG.Hatch = hb end
+        local hd = num(d.Eggs.HatchDelay) if hd then CFG.HatchDelay = math.clamp(hd, 0.05, 3) end
+        local hf = bool(d.Eggs.FastHatch) if hf ~= nil then CFG.FastHatch = hf end
+        local hg = bool(d.Eggs.HatchGoTo) if hg ~= nil then CFG.HatchGoTo = hg end
     end
     if type(d.Gifts) == "table" then
         local so = num(d.Gifts.StandOffset) if so then CFG.StandOffset = so end
@@ -1394,12 +1415,28 @@ addTab("Hatch")
 local hatchPage = Tab.Hatch.page
 hatchToggle = row(hatchPage, "Hatch eggs", CFG.Hatch, function(v) CFG.Hatch = v; Bot.saveSettings() end)
 spacer(hatchPage, 4)
-field(hatchPage, "Egg name", CFG.EggName, function(s)
-    if #s > 0 then CFG.EggName = s Bot.saveSettings() end
+caption(hatchPage, "EGG (LIVE LIST)")
+local eggPickLbl = infoLabel(hatchPage, "egg list: reading game data...", 30)
+local eggPickPrev = button(hatchPage, "< PREV EGG", COL.btn, function()
+    if Bot.eggPrev then Bot.eggPrev() end
 end)
-field(hatchPage, "Hatch count (tries this first, then 1)", CFG.HatchCount, function(s)
+local eggPickNext = button(hatchPage, "NEXT EGG >", COL.btn, function()
+    if Bot.eggNext then Bot.eggNext() end
+end)
+Bot.eggPickLbl = eggPickLbl
+row(hatchPage, "Go to egg (off = hatch only when already at the egg)", CFG.HatchGoTo, function(v)
+    CFG.HatchGoTo = v; Bot.saveSettings()
+end)
+row(hatchPage, "Fast hatch (fire with no wait - like the reference)", CFG.FastHatch, function(v)
+    CFG.FastHatch = v; Bot.saveSettings()
+end)
+field(hatchPage, "Time between hatches (fast mode, seconds)", CFG.HatchDelay, function(s)
     local n = tonumber(s)
-    if n and n >= 1 then CFG.HatchCount = math.clamp(math.floor(n), 1, 10) Bot.saveSettings() end
+    if n and n > 0 then CFG.HatchDelay = math.clamp(n, 0.05, 3) Bot.saveSettings() end
+end)
+field(hatchPage, "Eggs per hatch (fast mode) / first try (safe mode)", CFG.HatchCount, function(s)
+    local n = tonumber(s)
+    if n and n >= 1 then CFG.HatchCount = math.clamp(math.floor(n), 1, 99) Bot.saveSettings() end
 end)
 field(hatchPage, "Stand height above egg (studs)", CFG.HatchStand, function(s)
     local n = tonumber(s)
@@ -2025,6 +2062,129 @@ local function eggPosition(egg)
     return ok and p or nil
 end
 
+-- v93 live egg list. Names come from RS.Shared.Data.Eggs at run time,
+-- never a typed list. An egg shows when the player can pay for it in
+-- any currency its def names, and stands in an area the player has
+-- loaded or unlocked. Event eggs (Santa/Starlight/Hollygala/Northern)
+-- are in that same data table, so they appear on their own when the
+-- event is on; there is no second or third hatch area to keep.
+local EggLive = { names = nil, at = 0, sig = "" }
+local function eggDefCost(def)
+    if type(def) ~= "table" then return nil, nil end
+    local c = def.Cost
+    if type(c) == "table" then
+        local amt = tonumber(c.Amount)
+        if amt then return amt, (type(c.Currency) == "string" and c.Currency or "Coins") end
+        return nil, nil
+    end
+    local n = tonumber(c)
+    if n then return n, "Coins" end
+    local pr = tonumber(def.Price)
+    if pr then return pr, "Coins" end
+    return nil, nil
+end
+local function eggLiveNames()
+    local now = os.clock()
+    if EggLive.names and now - EggLive.at < 10 then return EggLive.names end
+    local d = playerData()
+    local bal = {}
+    if type(d) == "table" then
+        for _, cur in ipairs({ "Coins", "Gems", "Candycanes", "CandyCanes", "Tickets", "Stars" }) do
+            local v = d[cur]
+            if type(v) == "table" then v = v.Amount end
+            local n = tonumber(v)
+            if n then bal[cur] = n end
+        end
+        -- any other top-level numeric balance the game may use for eggs
+        for k, v in pairs(d) do
+            if type(k) == "string" and bal[k] == nil then
+                if type(v) == "table" then v = v.Amount end
+                local n = tonumber(v)
+                if n and n > 0 then bal[k] = n end
+            end
+        end
+    end
+    local unlocked = (type(d) == "table" and type(d.AreasUnlocked) == "table") and d.AreasUnlocked or {}
+    local ok, defs = pcall(function() return require(RS.Shared.Data.Eggs) end)
+    local out = {}
+    if ok and type(defs) == "table" then
+        for name, def in pairs(defs) do
+            if type(name) == "string" and type(def) == "table" then
+                local amt, cur = eggDefCost(def)
+                -- no readable cost: keep the egg, the server decides
+                local afford = (amt == nil) or (bal[cur] ~= nil and bal[cur] >= amt)
+                local isl = def.Island
+                if type(isl) ~= "string" or isl == "" then isl = def.Area end
+                if type(isl) ~= "string" or isl == "" then isl = def.World end
+                if type(isl) ~= "string" or isl == "" then isl = nil end
+                local loaded = findEggByName(name) ~= nil
+                local inWorld = false
+                if isl then
+                    local ow = WS:FindFirstChild("Worlds") and WS.Worlds:FindFirstChild("The Overworld")
+                    local islands = ow and ow:FindFirstChild("Islands")
+                    inWorld = islands ~= nil and islands:FindFirstChild(isl) ~= nil
+                end
+                local reach = loaded or inWorld or (isl ~= nil and unlocked[isl] ~= nil) or isl == nil
+                if afford and reach then out[#out + 1] = name end
+            end
+        end
+    end
+    table.sort(out)
+    EggLive.names, EggLive.at = out, now
+    return out
+end
+local function eggLiveHas(name)
+    if type(name) ~= "string" or name == "" then return false end
+    if findEggByName(name) then return true end
+    for _, n in ipairs(eggLiveNames()) do if n == name then return true end end
+    return false
+end
+
+-- v93 picker: prev/next walk the live list; the label always shows
+-- the real count, so the UI can never drift from game data.
+function Bot.eggPickRefresh()
+    if not Bot.eggPickLbl then return end
+    local names = eggLiveNames()
+    local idx = nil
+    for i, n in ipairs(names) do if n == CFG.EggName then idx = i break end end
+    if not idx and #names > 0 then
+        CFG.EggName = names[1]
+        idx = 1
+        Bot.saveSettings()
+    end
+    local costTxt = ""
+    local okD, defs = pcall(function() return require(RS.Shared.Data.Eggs) end)
+    if okD and type(defs) == "table" and type(defs[CFG.EggName]) == "table" then
+        local amt, cur = eggDefCost(defs[CFG.EggName])
+        if amt then costTxt = (" | cost %s %s"):format(fmtNum(amt), cur or "Coins") end
+    end
+    Bot.eggPickLbl.Text = ("egg %d/%d: %s%s"):format(idx or 0, #names, CFG.EggName, costTxt)
+end
+local function eggPickMove(d)
+    local names = eggLiveNames()
+    if #names == 0 then return end
+    local idx = 1
+    for i, n in ipairs(names) do if n == CFG.EggName then idx = i break end end
+    idx = idx + d
+    if idx < 1 then idx = #names end
+    if idx > #names then idx = 1 end
+    CFG.EggName = names[idx]
+    EggLive.at = 0
+    Bot.saveSettings()
+    Bot.eggPickRefresh()
+    log(("egg picked: %s (%d/%d live)"):format(CFG.EggName, idx, #names))
+end
+function Bot.eggPrev() eggPickMove(-1) end
+function Bot.eggNext() eggPickMove(1) end
+task.spawn(function()
+    while true do
+        if dead() then break end
+        local okR, errR = pcall(Bot.eggPickRefresh)
+        if not okR then log("egg picker refresh error: " .. tostring(errR):sub(1, 140)) end
+        task.wait(10)
+    end
+end)
+
 ------------------------------------------------------------------ onboarding
 local ONB_ACTION = {
     ["tutorial-1"] = "blow",
@@ -2399,7 +2559,8 @@ local function onbHatch(eggName)
             Onb.detail = ("travelling to %s egg on %s"):format(eggName, islandName or "?")
             return true
         end
-        Onb.detail = ("egg missing, firing by name: %s"):format(eggName)
+        Onb.detail = ("egg missing, firing by name refused (not in live list): %s"):format(eggName)
+        return true
     end
     Onb.buyAt = now + 1.5
     fire("HatchEgg", eggName, 1)
@@ -3752,6 +3913,13 @@ function Bot.chalGuiStep(list)
     end
     if pick.kind == "Hatch" then
         local wantEgg = pick.egg or CFG.EggName
+        if not eggLiveHas(wantEgg) then
+            if ChalGui.skip ~= pick.text then
+                ChalGui.skip = pick.text
+                log(("challenge egg not in live list, not firing: %s"):format(tostring(wantEgg)))
+            end
+            return true
+        end
         local egg = findEggByName(wantEgg)
         if egg then
             local pos = eggPosition(egg)
@@ -4057,6 +4225,10 @@ local function doChallenges()
         Rw.chalDone += 1
         return
     elseif pick then
+        if not eggLiveHas(pick.task.Egg) then
+            log(("challenge egg not in live list, not firing: %s"):format(tostring(pick.task.Egg)))
+            return
+        end
         local egg = findEggByName(pick.task.Egg)
         if egg then
             local pos = eggPosition(egg)
@@ -4250,13 +4422,22 @@ local function hatch(egg)
     if not remoteEvent or not egg then return false, "no egg" end
     local base = eggPosition(egg)
     if not base then return false, "no pivot" end
-
-    for _, count in ipairs({ CFG.HatchCount, 1 }) do
+    -- stand at the egg once; staying there costs no teleport per hatch
+    local me = here()
+    if (base - me).Magnitude > 12 then
         if not goTo(base, CFG.HatchStand) then return false, "teleport: " .. tostring(Bot.parkWhy or "no reason set") end
-        task.wait(0.15)
+    end
+    if CFG.FastHatch then
+        -- fast mode: fire and go. The reference sends blind on its
+        -- delay timer; the server refuses anything it cannot hatch.
+        local ok = pcall(function() remoteEvent:FireServer("HatchEgg", egg.Name, CFG.HatchCount) end)
+        if ok then return true, CFG.HatchCount end
+        return false, "send failed"
+    end
+    task.wait(0.15)
+    for _, count in ipairs({ CFG.HatchCount, 1 }) do
         local before = LP:GetAttribute("NextEggOpenAt") or 0
         remoteEvent:FireServer("HatchEgg", egg.Name, count)
-
         local t0 = os.clock()
         while os.clock() - t0 < CFG.HatchWait do
             local at = LP:GetAttribute("NextEggOpenAt")
@@ -4266,6 +4447,98 @@ local function hatch(egg)
         log(("hatch %s x%d: no cooldown jump"):format(egg.Name, count))
     end
     return false, "no hatch"
+end
+
+-- v93 hatch loop: its OWN thread, started with the bot. The old egg
+-- job sat inside the main tick, so one hatch held up gifts, chests
+-- and challenges for seconds, and a far egg dragged the tick into
+-- travelling. Now the tick never touches eggs; this loop only waits
+-- on the egg while every other job keeps running. Safe mode still
+-- proves each hatch by the NextEggOpenAt jump; fast mode fires on
+-- the HatchDelay timer like the reference. A hatch the user walks
+-- away from pauses the loop for 15 s (portal guard, like the
+-- reference), so farming teleports never fight the egg stand.
+Bot.hatchState = Bot.hatchState or { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0 }
+local function hatchLoopStep()
+    if not CFG.Hatch then
+        if eggLbl then eggLbl.Text = "egg: off" end
+        return CFG.ScanEvery
+    end
+    if not hatchReady() and not CFG.FastHatch then
+        if eggLbl then eggLbl.Text = "egg: cooling down" end
+        return 0.5
+    end
+    local egg = findEggByName(CFG.EggName)
+    if not egg then
+        if eggLbl then eggLbl.Text = "egg: no " .. CFG.EggName end
+        if CFG.HatchGoTo then
+            local now = os.clock()
+            if now - (Bot.hatchState.travelAt or 0) > 8 then
+                Bot.hatchState.travelAt = now
+                local dest, islandName = eggTravelPos(CFG.EggName)
+                if dest then
+                    goTo(dest, CFG.HatchStand)
+                    if eggLbl then eggLbl.Text = ("egg: travelling to %s on %s"):format(CFG.EggName, islandName or "?") end
+                end
+            end
+        end
+        return 1
+    end
+    local base = eggPosition(egg)
+    local me = here()
+    if base and me and me ~= Vector3.zero then
+        local st = Bot.hatchState
+        if st.lastPos and (me - st.lastPos).Magnitude > 150 then
+            st.pauseUntil = math.max(st.pauseUntil or 0, os.clock() + 15)
+        end
+        st.lastPos = me
+    end
+    if os.clock() < (Bot.hatchState.pauseUntil or 0) then
+        if eggLbl then eggLbl.Text = "egg: paused 15s (you teleported away)" end
+        return 0.5
+    end
+    if not CFG.HatchGoTo and base and (base - me).Magnitude > 40 then
+        if eggLbl then eggLbl.Text = CFG.EggName .. ": walk to the egg (or turn on Go to egg)" end
+        return 1
+    end
+    local wasAt = Bot.hatchState.at or 0
+    local ok, n = hatch(egg)
+    if ok then
+        Bot.hatched += n
+        Bot.hatchState.at = os.clock()
+        if refreshStats then refreshStats() end
+        local petLine = ""
+        local hp = Bot.hatchLast and Bot.hatchLast.pets
+        if hp and #hp > 0 then
+            local parts = {}
+            for _, e in ipairs(hp) do
+                local pet = type(e) == "table" and (e.Pet or e) or e
+                local nm = type(pet) == "string" and pet or (type(pet) == "table" and pet.Name) or "?"
+                local r = petRarity(e) or "?"
+                local sh = type(pet) == "table" and pet.Shiny and " Shiny" or ""
+                parts[#parts + 1] = ("%s (%s%s)"):format(nm, r, sh)
+            end
+            petLine = " | " .. table.concat(parts, ", ")
+        end
+        log(("hatched %s x%d%s"):format(egg.Name, n, petLine))
+        if eggLbl then eggLbl.Text = "egg: hatching " .. egg.Name end
+        return CFG.FastHatch and (CFG.HatchDelay or 0.25) or 0.15
+    end
+    if eggLbl then eggLbl.Text = "egg: " .. tostring(n or "failed") end
+    return 1
+end
+function Bot.hatchLoopStart(my)
+    if Bot.hatchLoopOn then return end
+    Bot.hatchLoopOn = true
+    task.spawn(function()
+        while Bot.hatchLoopOn and Bot.running and my == Bot.gen do
+            local waitS = 0.5
+            local ok, err = pcall(function() waitS = hatchLoopStep() end)
+            if not ok then log("hatch loop error: " .. tostring(err):sub(1, 160)) waitS = 2 end
+            task.wait(math.clamp(tonumber(waitS) or 0.5, 0.05, 5))
+        end
+        Bot.hatchLoopOn = false
+    end)
 end
 
 ------------------------------------------------------------- ground pickups
@@ -4352,51 +4625,12 @@ local function tick(my)
     end
     Bot.lockFrom = nil
 
-    -- 2. egg first: one hatch, then gifts run while the egg cooldown plays
-    local hatched = false
-    -- v78: eggs do not depend on the gift toggle. CFG.Gifts only
-    -- picks the house list (empty when off); the egg job above still
-    -- runs on its own cooldown.
-    if CFG.Hatch and hatchReady() then
-        local egg = findEggByName(CFG.EggName)
-        eggLbl.Text = "egg: " .. (egg and egg.Name or ("no " .. CFG.EggName))
-        if not egg then
-            -- model not loaded here (higher-island egg): travel to its stand
-            -- so the client spawns it, then the next tick finds and hatches it
-            local dest, islandName = eggTravelPos(CFG.EggName)
-            if dest then
-                goTo(dest, CFG.HatchStand)
-                eggLbl.Text = ("egg: travelling to %s on %s"):format(CFG.EggName, islandName or "?")
-            end
-        end
-        if egg then
-            local ok, n = hatch(egg)
-            if not Bot.running_now(my) then return 0, 0 end
-            if ok then
-                hatched = true
-                Bot.hatched += n
-                refreshStats()
-                local petLine = ""
-                local hp = Bot.hatchLast and Bot.hatchLast.pets
-                if hp and #hp > 0 then
-                    local parts = {}
-                    for _, e in ipairs(hp) do
-                        local pet = type(e) == "table" and (e.Pet or e) or e
-                        local nm = type(pet) == "string" and pet or (type(pet) == "table" and pet.Name) or "?"
-                        local r = petRarity(e) or "?"
-                        local sh = type(pet) == "table" and pet.Shiny and " Shiny" or ""
-                        parts[#parts + 1] = ("%s (%s%s)"):format(nm, r, sh)
-                    end
-                    petLine = " | " .. table.concat(parts, ", ")
-                end
-                log(("hatched %s x%d%s"):format(egg.Name, n, petLine))
-            else
-                task.wait(0.5)
-            end
-        end
-    elseif CFG.Hatch then
-        eggLbl.Text = "egg: cooling down"
-    end
+    -- 2. eggs run on their own loop (v93, Bot.hatchLoopStart below):
+    --    the tick never waits on an egg again, so gifts, chests and
+    --    challenges keep running while a hatch is cooling or the bot
+    --    is travelling to a far egg.
+    local hatched = (Bot.hatchState and Bot.hatchState.at or 0) > os.clock() - 3
+    local hatchRecent = (Bot.hatchState and Bot.hatchState.at or 0) > os.clock() - 30
 
     -- 3. gifts, only while no egg is waiting
     local list = CFG.Gifts and houses() or {}
@@ -4407,6 +4641,7 @@ local function tick(my)
     end
     setFooter(("houses %d | ready %d | egg %s"):format(#list, ready,
         CFG.Hatch and (hatched and "hatched" or (hatchReady() and "ready" or "cooling")) or "off"))
+    -- (idle reset for a recent hatch lives in Bot.startBot below)
 
     for _, h in ipairs(list) do
         if not Bot.running or my ~= Bot.gen then return #list, ready end
@@ -4452,6 +4687,8 @@ function Bot.startBot()
     Bot.gen += 1
     local my = Bot.gen
     Bot.running, Bot.given, Bot.hatched = true, 0, 0
+    if Bot.fastFxWrap then pcall(Bot.fastFxWrap) end
+    if Bot.hatchLoopStart then Bot.hatchLoopStart(my) end
     startBtn.Text = "STOP"
     startBtn.BackgroundColor3 = COL.bad
     refreshStats()
@@ -4486,10 +4723,12 @@ function Bot.startBot()
                         log("no houses found - are you in the Christmas event?")
                         task.wait(2)
                     elseif r == 0 and not eggUp then
-                        -- v78: a hatch that just ran lands here (the
+                        -- v78/v93: a hatch that just ran lands here (the
                         -- egg is now cooling), so the tick looked idle
                         -- and the loop stopped after a few hatches.
                         -- A hatch is work, so it resets the idle count.
+                        -- v93: eggs run in their own loop, so read its stamp.
+                        local hatched = (Bot.hatchState and Bot.hatchState.at or 0) > os.clock() - 30
                         if hatched then
                             idle = 0
                         else
@@ -4527,6 +4766,43 @@ startBtn.MouseButton1Click:Connect(function()
 end)
 
 ---------------------------------------------------------------- hatch events
+-- Fast hatch part 2 (v93): the reference wraps the client hatch
+-- effect module so the animation does nothing while its toggle is
+-- on. Same wrap here, gated on CFG.FastHatch. The hit/miss names in
+-- the log tell the user if this build wraps nothing: the server
+-- send still runs, only the visual effect may stay.
+local hatchFxOff = { done = false, n = 0 }
+function Bot.fastFxWrap()
+    if hatchFxOff.done then return end
+    local root = RS:FindFirstChild("Client") and RS.Client:FindFirstChild("Effects") and RS.Client.Effects:FindFirstChild("HatchEgg")
+    if not root or not root:IsA("ModuleScript") then return end
+    hatchFxOff.done = true
+    local mods = { root }
+    for _, c in ipairs(root:GetChildren()) do
+        if c:IsA("ModuleScript") then mods[#mods + 1] = c end
+    end
+    for _, mod in ipairs(mods) do
+        local ok, m = pcall(require, mod)
+        if ok and type(m) == "table" then
+            for k, f in pairs(m) do
+                if type(f) == "function" then
+                    m[k] = function(...) if CFG.FastHatch then return end return f(...) end
+                    hatchFxOff.n += 1
+                end
+            end
+        elseif ok and type(m) == "function" and hookfunction then
+            local orig
+            orig = hookfunction(m, function(...) if CFG.FastHatch then return end return orig(...) end)
+            hatchFxOff.n += 1
+        end
+    end
+    if hatchFxOff.n > 0 then
+        log(("fast hatch: %d hatch effect functions wrapped (silent while Fast hatch is on)"):format(hatchFxOff.n))
+    else
+        log("fast hatch: hatch effect module found but nothing wrapped - animation may still play")
+    end
+end
+
 function Bot.onHatchPayload(payload)
     if type(payload) ~= "table" or type(payload.Pets) ~= "table" then return end
     Bot.hatchLast.at = os.clock()
