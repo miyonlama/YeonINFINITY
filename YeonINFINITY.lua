@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v86 - admin panel
+--[[ BGSI | YeonINFINITY v87 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -102,6 +102,9 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v87: Pass tab button "DUMP CHALLENGE LABELS TO LOG" prints
+             every percent label and task-like text in PlayerGui with
+             its path, the counts, and the parsed tasks.
              v86: hourly/daily Season challenges are read from the
              Season window (ScreenGui.Season...Challenges), not from
              Data.Quests, which never holds them. The window is opened
@@ -360,11 +363,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v86/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v87/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 86
+local YEON_VERSION = 87
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -1336,6 +1339,10 @@ local passLbl = infoLabel(passPage, "pass: reading data", 18)
 caption(passPage, "CHALLENGES (live list)")
 local chalLbl = infoLabel(passPage, "challenges: reading data", 64)
 local passNowBtn = button(passPage, "CHECK PASS NOW", COL.btn, function() end)
+local chalDumpBtn = button(passPage, "DUMP CHALLENGE LABELS TO LOG", COL.btn, function()
+    if dead() then return end
+    pcall(Bot.chalDump)
+end)
 
 --------------------------------------------------------------------- chests tab
 -- World chests (cooldown, free when ready) under one master toggle.
@@ -3514,6 +3521,49 @@ function Bot.seasonGuiTasks(force)
     ChalGui.list = list
     ChalGui.note = ("%d GUI task(s)"):format(#list)
     return list
+end
+
+-- Raw dump for the log: every percent label and every task-like text
+-- the reader can see, plus the count. For the case where it finds nothing.
+function Bot.chalDump()
+    local list = Bot.seasonGuiTasks(true)
+    if #list < 3 and not ChalGui.opened then
+        Bot.openSeasonWindow()
+        task.wait(1.5)
+        list = Bot.seasonGuiTasks(true)
+    end
+    log(("challenge dump: %d task(s) read | season window pressed=%s | %s"):format(
+        #list, tostring(ChalGui.opened), tostring(ChalGui.note)))
+    local pcts, tasks = 0, 0
+    local seasonGui = playerGui:FindFirstChild("Season")
+    log("challenge dump: PlayerGui.Season = " .. (seasonGui
+        and ((seasonGui.ClassName .. ", " .. #seasonGui:GetDescendants() .. " descendant(s)"))
+        or "missing"))
+    for _, d in ipairs(playerGui:GetDescendants()) do
+        if d:IsA("TextLabel") then
+            local tx = chalPlain(d)
+            local path = d:GetFullName():sub(-100)
+            if tx:find("%%") then
+                pcts += 1
+                if pcts <= 40 then
+                    log(("challenge dump pct %d: %s = '%s'"):format(pcts, path, tx:sub(1, 50)))
+                end
+            elseif tx:match("^%s*%a+%s+[%d,%.]+%s*[KMBTkmbt]?%s+%a") or tx:match("^%s*Completed") then
+                tasks += 1
+                if tasks <= 30 then
+                    log(("challenge dump task %d: %s = '%s'"):format(tasks, path, tx:sub(1, 50)))
+                end
+            end
+        end
+    end
+    log(("challenge dump: %d percent label(s), %d task text(s) in all of PlayerGui"):format(pcts, tasks))
+    if pcts == 0 then
+        log("challenge dump: no percent label anywhere - the Season window is not built in this session")
+    end
+    for i, t in ipairs(list) do
+        log(("challenge dump parsed %d: [%s] '%s' %s/%s egg=%s"):format(
+            i, t.kind, t.text:sub(1, 50), fmtNum(t.have), fmtNum(t.need), tostring(t.egg or "-")))
+    end
 end
 
 -- One action for the first task the bot can do from the GUI list.
