@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v112 - admin panel
+--[[ BGSI | YeonINFINITY v113 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -145,6 +145,22 @@
              area folder in Workspace and its Spawn is the
              Teleport target. The self-test shows the event area
              and spawn it resolved.
+             v113: STOP now stops work that is already waiting. Every
+             send path re-checks the run number after a wait, so a
+             stopped or restarted run sends nothing more, and the
+             button text is set at once. CHECK INVENTORY NOW writes
+             its counts to the Bag label, sums item stacks, and keeps
+             the fragment row apart from the ground-gift row. The
+             UPDATE SCRIPT button no longer reads a nil button.
+             Failed saves are logged, fields save once, and a bad
+             settings file is named in the load line. Gifts on/off
+             and the default cooldown now save and load; a saved
+             zero beats the old shared obby limit. The webhook queue
+             is capped, one delivery runs at a time, test messages
+             send apart, and a retired load drops its events. Old
+             gift and rain ids expire. Worker restarts retire the
+             old worker. Auto boxes, eggs and fragments need a
+             fresh ON each load.
              v112: three faults from a code review fixed. STOP now stops the
              prize, pass, chest, rain and inventory background loops
              (they checked only their toggles, not Bot.running), and
@@ -571,11 +587,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v112/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v113/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 112
+local YEON_VERSION = 113
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -587,6 +603,21 @@ local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
               portalArea = nil, portalAt = 0, firstBounce = false,
               portalDone = {}, zenStall = 0, zenAt = 0 }
 local Pick = { near = {}, got = 0, moved = 0, sold = 0, at = 0 }
+
+-- Run identity (v113). Bot.genGen only grows. A pass captures
+-- Bot.jobGen = Bot.gen at its start; botLive() is true only while
+-- running is on and the capture still equals Bot.gen. STOP bumps
+-- Bot.gen, so a captured pass goes quiet at its next check, even
+-- when a wait ends after STOP. A quick START makes a new capture,
+-- so the old pass stays dead.
+Bot.genGen = 0
+Bot.jobGen = nil
+Bot.settingsStatus = "defaults (no file IO)"
+Bot.settingsLoadOk = false
+Bot.settingsLoadErr = nil
+function Bot.botLive()
+    return Bot.running and Bot.jobGen ~= nil and Bot.jobGen == Bot.gen
+end
 
 -- The Debug tab update button re-runs this whole file in place. Set a
 -- fresh run token first: every background loop checks it and exits, so
@@ -607,14 +638,14 @@ local function hasFileIO()
     return type(writefile) == "function" and type(readfile) == "function"
 end
 function Bot.saveSettings()
-    if not CFG.SaveSettings or not hasFileIO() then return end
+    if not CFG.SaveSettings or not hasFileIO() then return false end
     local ok, data = pcall(function()
         return Http:JSONEncode({
             Eggs = { EggName = CFG.EggName, HatchCount = CFG.HatchCount,
                      HatchStand = CFG.HatchStand, Hatch = CFG.Hatch,
                      HatchDelay = CFG.HatchDelay, FastHatch = CFG.FastHatch,
                      HatchGoTo = CFG.HatchGoTo },
-            Gifts = { StandOffset = CFG.StandOffset, IdleCycles = CFG.IdleCycles },
+            Gifts = { Enabled = CFG.Gifts, DefaultCD = CFG.DefaultCD, StandOffset = CFG.StandOffset, IdleCycles = CFG.IdleCycles },
             Onboarding = CFG.Onboarding, AutoPickups = CFG.AutoPickups,
             AutoIceShards = CFG.AutoIceShards, HatchFailBackoff = CFG.HatchFailBackoff,
             BlockAFK = CFG.BlockAFK, KeepAlive = CFG.KeepAlive,
@@ -648,16 +679,30 @@ function Bot.saveSettings()
             GiftCDs = Bot.giftCDs,
         })
     end)
-    if ok and type(data) == "string" then
-        pcall(function() writefile(SAVE_PATH, data) end)
+    if not ok or type(data) ~= "string" then return false end
+    local wrote = pcall(function() writefile(SAVE_PATH, data) end)
+    if not wrote then
+        Bot.settingsStatus = "settings save FAILED (file write denied)"
+        return false
     end
+    Bot.settingsStatus = "saved to file"
+    return true
 end
 function Bot.loadSettings()
-    if not hasFileIO() then return end
+    if not hasFileIO() then return false end
     local ok, raw = pcall(function() return readfile(SAVE_PATH) end)
-    if not ok or type(raw) ~= "string" or raw == "" then return end
+    if not ok or type(raw) ~= "string" or raw == "" then
+        Bot.settingsStatus = "defaults (no saved settings file)"
+        return false
+    end
     local ok2, d = pcall(function() return Http:JSONDecode(raw) end)
-    if not ok2 or type(d) ~= "table" then return end
+    if not ok2 or type(d) ~= "table" then
+        Bot.settingsStatus = "settings load FAILED (bad settings file - defaults in use)"
+        Bot.settingsLoadErr = "bad settings file"
+        return false
+    end
+    Bot.settingsStatus = "saved to file"
+    Bot.settingsLoadOk = true
     local function num(v) local n = tonumber(v) if n then return n end end
     local function bool(v) if type(v) == "boolean" then return v end end
     if type(d.Eggs) == "table" then
@@ -670,6 +715,8 @@ function Bot.loadSettings()
         local hg = bool(d.Eggs.HatchGoTo) if hg ~= nil then CFG.HatchGoTo = hg end
     end
     if type(d.Gifts) == "table" then
+        local ge = bool(d.Gifts.Enabled) if ge ~= nil then CFG.Gifts = ge end
+        local dcd = num(d.Gifts.DefaultCD) if dcd and dcd >= 1 then CFG.DefaultCD = dcd end
         local so = num(d.Gifts.StandOffset) if so then CFG.StandOffset = so end
         local ic = num(d.Gifts.IdleCycles) if ic and ic >= 1 then CFG.IdleCycles = math.floor(ic) end
     end
@@ -707,13 +754,14 @@ function Bot.loadSettings()
             local n = tonumber(d.KeyCounts[tag])
             if n then CFG[cfgKey] = math.clamp(math.floor(n), 0, 999) end
         end
-        -- Legacy single obby cap migrates to all three difficulties.
+        -- Legacy single obby cap migrates only where the newer
+        -- field is absent. An explicit 0 (never) stays 0.
         local legacyObby = tonumber(d.KeyCounts.Obby)
         if legacyObby then
             local lv = math.clamp(math.floor(legacyObby), 0, 999)
-            if CFG.KeyObbyEasy == 0 then CFG.KeyObbyEasy = lv end
-            if CFG.KeyObbyMedium == 0 then CFG.KeyObbyMedium = lv end
-            if CFG.KeyObbyHard == 0 then CFG.KeyObbyHard = lv end
+            if d.KeyCounts.ObbyEasy == nil then CFG.KeyObbyEasy = lv end
+            if d.KeyCounts.ObbyMedium == nil then CFG.KeyObbyMedium = lv end
+            if d.KeyCounts.ObbyHard == nil then CFG.KeyObbyHard = lv end
         end
     end
     if type(d.WebhookURL) == "string" then CFG.WebhookURL = d.WebhookURL end
@@ -733,6 +781,11 @@ function Bot.loadSettings()
             end
         end
     end
+    -- Fresh consent each load (v113): auto boxes, eggs and
+    -- fragments spend items, so a saved ON from an old session
+    -- loads as OFF. The user turns them ON again by hand.
+    CFG.AutoBoxes, CFG.AutoEggItems, CFG.AutoFragments = false, false, false
+    return true
 end
 
 -- Stamp a house cooldown in Bot.busy (os.clock) and in the saved
@@ -1129,6 +1182,12 @@ end
 local logLines = {}
 local logLabel
 local function log(s)
+    if Bot.settingsStatus and Bot.settingsStatus:find("save FAILED", 1, true) then
+        local msg = Bot.settingsStatus
+        Bot.settingsStatus = "settings save FAILED (see log)"
+        table.insert(logLines, 1, msg)
+        if #logLines > 200 then table.remove(logLines) end
+    end
     if FetchDiag then
         local d = FetchDiag
         FetchDiag = nil
@@ -1313,7 +1372,9 @@ local function field(parent, text, init, onCommit)
     new("UIPadding", { PaddingLeft = UDim.new(0, 6) }, box)
     box.FocusLost:Connect(function()
         if dead() then return end
-        if onCommit then onCommit(box.Text) Bot.saveSettings() end
+        -- One save owner: the commit callback saves (returns its
+        -- result where it must report). The field never saves too.
+        if onCommit then onCommit(box.Text) end
     end)
     return box
 end
@@ -1403,6 +1464,7 @@ end
 
 local function alivePing()
     if not CFG.KeepAlive then return end
+    if not Bot.running then return end
     if os.clock() - aliveAt < 240 then return end
     aliveAt = os.clock()
     local ok = pcall(function()
@@ -1842,8 +1904,13 @@ addTab("Webhook")
 local webPage = Tab.Webhook.page
 field(webPage, "Discord webhook URL", CFG.WebhookURL, function(s)
     CFG.WebhookURL = s:gsub("%s+$", "")
-    Bot.saveSettings()
-    setFooter("url saved")
+    local okSave = Bot.saveSettings()
+    if okSave then
+        setFooter("url saved", true)
+    else
+        setFooter("url save FAILED (file write denied)", false)
+        log("url save FAILED (file write denied) - check the executor file folder")
+    end
 end)
 caption(webPage, "RARITIES TO SEND")
 local rarityRow = new("Frame", {
@@ -2031,7 +2098,7 @@ local function updateCheckText(ok, msg)
     if type(msg) == "string" and msg:find("newest version", 1, true) then return "UP TO DATE" end
     return "FAILED: " .. tostring(msg):sub(1, 40)
 end
-local updateBtn = button(debugPage, "UPDATE SCRIPT", COL.btn, function()
+updateBtn = button(debugPage, "UPDATE SCRIPT", COL.btn, function()
     updateBtn.Text = "CHECKING..."
     task.spawn(function()
         local ok, msg = updateSelf(false)
@@ -2125,8 +2192,21 @@ local flushBtn = button(webPage, "CLEAR QUEUE", COL.btn, function() end)
 
 --------------------------------------------------------------------- webhook
 local queue = {}
+local queueDropped = 0
+local flushing = false
+local WEBHOOK_CAP = 50
 local function refreshWebStatus(msg)
     webStatus.Text = ("queue %d%s"):format(#queue, msg and ("  |  " .. msg) or "")
+end
+local function enqueueHook(text)
+    if CFG.WebhookURL == "" then return end
+    if dead() then return end
+    queue[#queue + 1] = text
+    while #queue > WEBHOOK_CAP do
+        table.remove(queue, 1)
+        queueDropped += 1
+    end
+    refreshWebStatus()
 end
 
 local function post(content)
@@ -2145,11 +2225,18 @@ local function post(content)
 end
 
 local function flush()
+    if flushing then return end
     if #queue == 0 then return end
-    local ok, err = post(table.concat(queue, "\n"))
+    flushing = true
+    local batch = {}
+    for i = 1, #queue do batch[i] = queue[i] end
+    local ok, err = post(table.concat(batch, "\n"))
+    flushing = false
     if ok then
-        queue = {}
-        refreshWebStatus("sent")
+        local left = {}
+        for i = #batch + 1, #queue do left[#left + 1] = queue[i] end
+        queue = left
+        refreshWebStatus("sent" .. (queueDropped > 0 and (" | dropped " .. queueDropped) or ""))
         setFooter("webhook sent", true)
     else
         refreshWebStatus("failed: " .. (err or "?"))
@@ -2159,7 +2246,15 @@ end
 
 testBtn.MouseButton1Click:Connect(function()
     if dead() then return end
-    queue = { ("YeonINFINITY test at %s"):format(os.date("%H:%M:%S")) }
+    -- Test sends apart. The pending queue is never replaced.
+    local ok, err = post(("YeonINFINITY test at %s"):format(os.date("%H:%M:%S")))
+    if ok then
+        refreshWebStatus("test sent")
+        setFooter("webhook test sent", true)
+    else
+        refreshWebStatus("queue kept | test failed: " .. (err or "?"))
+        setFooter("webhook test failed: " .. (err or "?"), false)
+    end
     flush()
 end)
 flushBtn.MouseButton1Click:Connect(function()
@@ -3737,6 +3832,7 @@ function Bot.wirePrizeEcho()
 end
 
 local function claimPrizes()
+    Bot.jobGen = Bot.gen
     prizeLine()
     if not CFG.AutoPrizes or not PrizesDef or not PrizesUtil then return end
     local d = playerData()
@@ -3744,6 +3840,7 @@ local function claimPrizes()
     local now = os.clock()
     local sentAny, landed, failed = false, 0, 0
     for rowIdx, p in ipairs(PrizesDef.data) do
+        if not Bot.botLive() then return end
         -- Fresh data each prize: the send below updates ClaimedPrizes on
         -- the server, and our next check must see that. Re-reading per
         -- prize also stops one stale snapshot hiding every claim.
@@ -3773,6 +3870,7 @@ local function claimPrizes()
                     local landedThis = false
                     for _ = 1, 3 do
                         task.wait(0.35)
+                        if not Bot.botLive() then return end
                         local after = playerData()
                         local afterClaimed = after and after.ClaimedPrizes or {}
                         if afterClaimed[p.Key] ~= nil then landedThis = true break end
@@ -3885,6 +3983,8 @@ local function dailyLine()
 end
 
 local function claimDaily()
+    Bot.jobGen = Bot.gen
+    if not Bot.botLive() then return false end
     local d = playerData()
     if not d or type(d.DailyRewards) ~= "table" then return false end
     local now = os.clock()
@@ -3902,6 +4002,7 @@ local function claimDaily()
 end
 
 local function claimPlaytime()
+    Bot.jobGen = Bot.gen
     local list, elapsed = playtimeInfo()
     if not list then return 0 end
     local now = os.clock()
@@ -3914,12 +4015,13 @@ local function claimPlaytime()
     local got = 0
     if netModule and type(netModule.InvokeServer) == "function" then
         for _, i in ipairs(ready) do
+            if not Bot.botLive() then return got end
             local ok = pcall(function() netModule:InvokeServer("ClaimPlaytime", i) end)
             if ok then got += 1 else break end
             task.wait(0.25)
         end
     end
-    if got == 0 then
+    if got == 0 and Bot.botLive() then
         fire("ClaimAllPlaytime")
         got = #ready
     end
@@ -3930,6 +4032,7 @@ local function claimPlaytime()
 end
 
 Rw.check = function()
+    Bot.jobGen = Bot.gen
     claimPrizes()
     milestoneLine()
     if CFG.AutoDaily then claimDaily() end
@@ -4564,6 +4667,7 @@ if netModule and type(netModule.Event) == "function" then
 end
 
 function Bot.claimPass()
+    Bot.jobGen = Bot.gen
     if not CFG.AutoPass then return end
     local info = passInfo()
     if not info or info.ready == 0 then return end
@@ -4594,6 +4698,7 @@ function Bot.claimPass()
         local after = nil
         for _ = 1, 6 do
             task.wait(0.5)
+            if not Bot.botLive() then return end
             after = passInfo()
             if after and after.season and (after.level or 0) > beforeLevel then break end
         end
@@ -4634,6 +4739,7 @@ function Bot.claimPass()
     local after, afterClaimed = nil, beforeClaimed
     if sentAll then for _ = 1, 6 do
         task.wait(0.5)
+        if not Bot.botLive() then return end
         after = passInfo()
         local dA = playerData()
         local cpA = dA and dA.ChallengePass
@@ -4649,6 +4755,7 @@ function Bot.claimPass()
     end
     -- ChallengePassClaimAll did not grow fresh Claimed. Try the
     -- single-tier claim once, then log exactly what landed.
+    if not Bot.botLive() then return end
     local nextTier = info.readyList and info.readyList[1] or "?"
     log(("pass ClaimAll NOT landed (%d ready) - trying single-tier claim once (next tier %s)"):format(before, tostring(nextTier)))
     if not fire("ChallengePassClaimReward") then
@@ -4719,6 +4826,7 @@ local function doChallenges()
         end
     end
 
+    if not Bot.botLive() then return end
     if pick and pick.task.Type == "Bubbles" then
         fire("BlowBubble")
         Rw.chalDone += 1
@@ -4733,6 +4841,7 @@ local function doChallenges()
             local pos = eggPosition(egg)
             if pos and goTo(pos, CFG.HatchStand) then
                 task.wait(0.12)
+                if not Bot.botLive() then return end
                 fire("HatchEgg", pick.task.Egg, 1)
                 Rw.chalDone += 1
             end
@@ -4894,6 +5003,7 @@ local function claim(h)
     if not char or not char.Parent then return false, nil, "no character" end
     if not goTo(h.pad.Position, CFG.StandOffset) then return false, nil, "teleport: " .. tostring(Bot.parkWhy or "no reason set") end
     task.wait(0.15)
+    if not Bot.botLive() then return false, nil, "stopped" end
     remoteEvent:FireServer("GiveGifts", h.name)
 
     local t0 = os.clock()
@@ -4904,8 +5014,9 @@ local function claim(h)
         task.wait(0.1)
     end
 
-    if goTo(h.pad.Position, CFG.StandOffset) then
+    if Bot.botLive() and goTo(h.pad.Position, CFG.StandOffset) then
         task.wait(CFG.RetryGap)
+        if not Bot.botLive() then return false, nil, "stopped" end
         remoteEvent:FireServer("GiveGifts", h.name)
     end
     t0 = os.clock()
@@ -5075,6 +5186,7 @@ local function hatchGoToEgg()
 end
 
 local function hatch(egg)
+    Bot.jobGen = Bot.gen
     if not remoteEvent or not egg then return false, "no egg" end
     -- The send always uses the egg def name, never a model name.
     -- A model that is not the exact def-named Model is a false egg.
@@ -5090,6 +5202,7 @@ local function hatch(egg)
         -- Bot.hatchLast.at on arrival). No cooldown proof, no
         -- sent-count fallback: no fresh payload = not counted.
         local beforeAt = Bot.hatchLast.at or 0
+        if not Bot.botLive() then return false, "stopped" end
         local ok = pcall(function() remoteEvent:FireServer("HatchEgg", CFG.EggName, CFG.HatchCount) end)
         if not ok then return false, "send failed" end
         local t0 = os.clock()
@@ -5105,6 +5218,7 @@ local function hatch(egg)
     end
     task.wait(0.15)
     for _, count in ipairs({ CFG.HatchCount, 1 }) do
+        if not Bot.botLive() then return false, "stopped" end
         local before = LP:GetAttribute("NextEggOpenAt") or 0
         remoteEvent:FireServer("HatchEgg", CFG.EggName, count)
         local t0 = os.clock()
@@ -5119,6 +5233,7 @@ local function hatch(egg)
 end
 
 local function hatchLoopStep()
+    Bot.jobGen = Bot.gen
     if not CFG.Hatch then
         if eggLbl then eggLbl.Text = "egg: off" end
         return CFG.ScanEvery
@@ -5186,6 +5301,7 @@ local function hatchLoopStep()
                 return 2
             end
             task.wait(0.5)
+            if not Bot.botLive() then return 0.5 end
             egg = findEggByName(CFG.EggName)
             if not egg then
                 if eggLbl then eggLbl.Text = "egg: no " .. CFG.EggName end
@@ -5237,6 +5353,7 @@ local function hatchLoopStep()
     return 1
 end
 function Bot.hatchLoopStart(my)
+    Bot.jobGen = my
     if Bot.hatchLoopOn then return end
     Bot.hatchLoopOn = true
     task.spawn(function()
@@ -5439,6 +5556,7 @@ local function isUuid(s)
 end
 -- Send one pickup id (once), then strip its ghost at once.
 local function collectId(r, id)
+    if not Bot.botLive() then return false end
     if Pickups.sentIds[id] or Pickups.gifts[id] then return false end
     Pickups.sentIds[id] = true
     local ok = pcall(function() r:FireServer(id) end)
@@ -5520,8 +5638,13 @@ task.spawn(function()
                 end
             end)
             netModule.Event("RenderGifts"):Connect(function(list)
+                if dead() then return end
                 if type(list) ~= "table" then return end
-                for id in pairs(list) do Pickups.gifts[id] = true end
+                -- Replace, do not grow forever: ids absent from the
+                -- new live list are gone (claimed or expired).
+                local nextSet = {}
+                for id in pairs(list) do nextSet[id] = true end
+                Pickups.gifts = nextSet
             end)
         end
     end)
@@ -5582,7 +5705,9 @@ end)
 -- and nothing is created. The hatch hold is released by the strip
 -- watch below, never by waiting in the tick.
 function Bot.collectPickups()
+    Bot.jobGen = Bot.gen
     if not CFG.AutoPickups and not CFG.AutoIceShards then return 0 end
+    if not Bot.botLive() then return 0 end
     local now = os.clock()
     if Pick.at > now then return 0 end
     Pick.at = now + CFG.PickupEvery
@@ -5600,6 +5725,7 @@ function Bot.collectPickups()
     local qn = 0
     for id in pairs(Pickups.queue) do
         Pickups.queue[id] = nil
+        if not Bot.botLive() then break end
         if collectId(r, id) then qn += 1 end
         if qn >= 300 then break end
     end
@@ -5616,6 +5742,7 @@ function Bot.collectPickups()
             for id in pairs(Pickups.sentIds) do if gt[id] ~= nil then Pickups.drop(id) end end
         end
         for _, f in ipairs(pickupFolders()) do
+            if not Bot.botLive() then break end
             for _, c in ipairs(f:GetChildren()) do
                 ground += 1
                 if isUuid(c.Name) and not Pickups.gifts[c.Name] then
@@ -5638,8 +5765,13 @@ end
 function Bot.running_now(my)
     return Bot.running and my == Bot.gen
 end
+-- Captured-pass check (v113). See Bot.botLive above.
+function Bot.botLive()
+    return Bot.running and Bot.jobGen ~= nil and Bot.jobGen == Bot.gen
+end
 
 local function tick(my)
+    Bot.jobGen = my
     -- prizes run on their own loop at the bottom of this file, not here:
     -- this tick can be busy with onboarding, eggs and houses for minutes.
     if CFG.AutoDaily then claimDaily() end
@@ -5751,6 +5883,7 @@ function Bot.startBot()
     refreshStats()
     log("started")
     task.spawn(function()
+        Bot.jobGen = my
         local idle = 0
         while Bot.running and my == Bot.gen do
             if not LP.Character or not LP.Character:FindFirstChildOfClass("Humanoid") then
@@ -5803,11 +5936,13 @@ function Bot.startBot()
                 end
             end
         end
-        if my == Bot.gen then Bot.running = false end
-        startBtn.Text = "START"
-        startBtn.BackgroundColor3 = COL.good
-        log(("stopped - %d gifts, %d hatches"):format(Bot.given, Bot.hatched))
-        setFooter("stopped")
+        if my == Bot.gen then
+            Bot.running = false
+            startBtn.Text = "START"
+            startBtn.BackgroundColor3 = COL.good
+            log(("stopped - %d gifts, %d hatches"):format(Bot.given, Bot.hatched))
+            setFooter("stopped")
+        end
     end)
 end
 
@@ -5815,6 +5950,12 @@ function Bot.stopBot()
     if not Bot.running then return end
     Bot.running = false
     Bot.gen += 1
+    Bot.jobGen = Bot.gen
+    if startBtn then
+        startBtn.Text = "START"
+        startBtn.BackgroundColor3 = COL.good
+    end
+    pcall(function() setFooter("stopped") end)
 end
 
 startBtn.MouseButton1Click:Connect(function()
@@ -5861,6 +6002,7 @@ function Bot.fastFxWrap()
 end
 
 function Bot.onHatchPayload(payload)
+    if dead() then return end
     if type(payload) ~= "table" or type(payload.Pets) ~= "table" then return end
     Bot.hatchLast.at = os.clock()
     Bot.hatchLast.egg = payload.Name
@@ -5876,9 +6018,8 @@ function Bot.onHatchPayload(payload)
         end
     end
     if #lines == 0 then return end
-    queue[#queue + 1] = ("__%s__ from %s\n%s"):format(
-        os.date("%H:%M:%S"), tostring(payload.Name or CFG.EggName), table.concat(lines, "\n"))
-    refreshWebStatus()
+    enqueueHook(("__%s__ from %s\n%s"):format(
+        os.date("%H:%M:%S"), tostring(payload.Name or CFG.EggName), table.concat(lines, "\n")))
     flush()
 end
 
@@ -5928,7 +6069,7 @@ select("Onboarding")
 applyAFK()
 refreshStats()
 print("[Yeon] script chunk reached end, version " .. tostring(YEON_VERSION))
-log(("loaded - press G | egg: %s | settings %s"):format((function() local e=findEggByName(CFG.EggName) return e and e.Name end)() or "not in this map", hasFileIO() and "saved to file" or "defaults (no file IO)"))
+log(("loaded - press G | egg: %s | settings %s"):format((function() local e=findEggByName(CFG.EggName) return e and e.Name end)() or "not in this map", Bot.settingsStatus or (hasFileIO() and "saved to file" or "defaults (no file IO)")))
 Bot.restoreGiftCDs()
 prizeLine()
 -- One prize loop only: the self-restarting claimLoopStart loop at the
@@ -6726,6 +6867,7 @@ end
 -- between sends. A send that spends no key stops the burst (the
 -- chest is busy or gated), so nothing is claimed without proof.
 function Bot.chestRiftBurst(c, maxOpens, probeMulti)
+    Bot.jobGen = Bot.gen
     local have = chestKeyCount(c)
     if type(have) ~= "number" then
         log(("rift burst %s | key field missing - skipped"):format(c.name))
@@ -6748,6 +6890,7 @@ function Bot.chestRiftBurst(c, maxOpens, probeMulti)
     -- runs only when the hard cap is exactly 2 keys, so one call can
     -- spend at most the 2 keys that exist. The log states what one
     -- call spent, so multi is either a real batch or not.
+    if not Bot.botLive() then return 0 end
     if probeMulti then
         local before = have
         log(("rift multi probe %s | hard cap 2 keys | keys before=%d"):format(c.name, before))
@@ -6787,6 +6930,7 @@ function Bot.chestRiftBurst(c, maxOpens, probeMulti)
     while opened < goal and last > 0 and sent < goal * 3 do
         if dead() then break end
         task.wait(gap)
+        if not Bot.botLive() then break end
         if not fire("UnlockRiftChest", c.riftkey, false) then
             log(("rift burst %s | local send failed at send %d"):format(c.name, sent + 1))
             break
@@ -6832,6 +6976,7 @@ function Bot.chestRiftBurst(c, maxOpens, probeMulti)
 end
 
 function Bot.claimChests()
+    Bot.jobGen = Bot.gen
     -- Safety clear (v61): the lock auto-expires, but never carry
     -- a stale lock into a new pass.
     if Bot.moveOwner == "chest" then Bot.moveUntil = 0 Bot.moveOwner = nil end
@@ -6907,6 +7052,7 @@ function Bot.claimChests()
             or c.cfg == "KeySuper" or c.cfg == "KeyDice")
         if limit > 0 and (Bot.chests.nextAt[c.name] or 0) <= now
             and (not riftGated or (riftHere and riftHere[c.name])) then
+            if not Bot.botLive() then return end
             local have, fname = chestKeyCount(c)
             if have == nil then
                 if not Bot.chests.keySeen[c.cfg] then
@@ -7001,6 +7147,7 @@ function Bot.claimChests()
                 end
                 for step = 1, fastSkip and 0 or spendCap do
                     if dead() then break end
+                    if not Bot.botLive() then break end
                     local ra = chestReadyAt(c.name)
                     local cdTxt = ra ~= nil and ("cdLeft=" .. math.max(0, math.floor(ra - chestNow()))) or "cd=none"
                     log(("key chest proof %s step %d/%d BEFORE | keys=%s %s cap=%d | %s"):format(c.name, step, spendCap, tostring(keysBefore), cdTxt, limit, fname or "?"))
@@ -7010,6 +7157,7 @@ function Bot.claimChests()
                         break
                     end
                     local dist = chestGoTo(inst)
+                    if not Bot.botLive() then break end
                     log(("key chest proof %s step %d AFTER WALK | dist=%s"):format(c.name, step, dist ~= nil and tostring(math.floor(dist)) or "?"))
                     -- Rifts: the game's own check is > 10 studs from
                     -- the Prompt part, so the gate is 10, not 20.
@@ -7025,8 +7173,10 @@ function Bot.claimChests()
                     -- A rift prompt only opens the pool viewer; the
                     -- open itself is the remote below, so skip the
                     -- press there and save the move lock.
+                    if not Bot.botLive() then break end
                     local pressHow = nil
                     if not isRiftChest then pressHow = chestPress(inst, c.name) end
+                    if not Bot.botLive() then break end
                     if pressHow then
                         log(("key chest proof %s step %d PRESS via %s"):format(c.name, step, pressHow))
                         local pressedSpent = nil
@@ -7050,6 +7200,7 @@ function Bot.claimChests()
                         log(("key chest proof %s step %d PRESS via %s | no key spent yet, trying remote sends"):format(c.name, step, pressHow))
                     end
                     Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + 1
+                    if not Bot.botLive() then break end
                     local sentOne = false
                     if isObby then
                         sentOne = fire("ClaimObbyChest", false)
@@ -7106,6 +7257,7 @@ function Bot.claimChests()
                         log(("key chest proof %s step %d NO SPEND with key %s - retry once with display name"):format(c.name, step, callArg))
                         callArg = c.name
                         callDesc = ("ClaimChest(%s)"):format(callArg)
+                        if not Bot.botLive() then break end
                         local sentTwo = fire("ClaimChest", callArg)
                         Bot.moveUntil = os.clock() + 10 Bot.moveOwner = "chest"
                         log(("key chest proof %s step %d SENT via %s (fallback) | fireOk=%s"):format(c.name, step, callDesc, tostring(sentTwo)))
@@ -7125,6 +7277,7 @@ function Bot.claimChests()
                     end
                     if spentIn == nil and not isObby and not isRiftChest then
                         log(("key chest proof %s step %d NO SPEND with key and display name - third attempt ClaimChest(%s, true)"):format(c.name, step, c.name))
+                        if not Bot.botLive() then break end
                         Bot.moveUntil = os.clock() + 10 Bot.moveOwner = "chest"
                         local sentThree = fire("ClaimChest", c.name, true)
                         Bot.moveUntil = os.clock() + 10 Bot.moveOwner = "chest"
@@ -7474,6 +7627,7 @@ end
 Bot.codes = Bot.codes or { running = false, sent = 0, total = #REDEEM_CODES, note = "codes: not tried" }
 
 function Bot.useCodes(onLine)
+    Bot.jobGen = Bot.gen
     local C = Bot.codes
     if C.running then
         log("codes: a pass is already running")
@@ -7493,6 +7647,12 @@ function Bot.useCodes(onLine)
     C.note = ("codes: 0/%d"):format(C.total)
     log(("codes: sending %d codes - the game's own popup says which ones worked"):format(C.total))
     for i, code in ipairs(REDEEM_CODES) do
+        if not Bot.botLive() then
+            C.running = false
+            C.note = ("codes: stopped at %d/%d (STOP)"):format(i - 1, C.total)
+            log("codes: " .. C.note)
+            return false
+        end
         if dead() then
             C.running = false
             C.note = ("codes: stopped at %d/%d (dead)"):format(i - 1, C.total)
@@ -7572,6 +7732,8 @@ local function spinDataText(d)
 end
 
 function Bot.claimFreeSpin(force)
+    Bot.jobGen = Bot.gen
+    if not Bot.botLive() then return false end
     local now = os.clock()
     if not force and (Bot.freeSpinAt or 0) > now then return false end
     Bot.freeSpinAt = now + 300
@@ -7596,6 +7758,8 @@ function Bot.eggPrizeNames()
 end
 
 function Bot.claimIndex(force)
+    Bot.jobGen = Bot.gen
+    if not Bot.botLive() then return 0 end
     local now = os.clock()
     if not force and (Bot.indexAt or 0) > now then return 0 end
     local d = playerData()
@@ -7611,6 +7775,7 @@ function Bot.claimIndex(force)
     local sent, left, refused = 0, 0, 0
     local newly = {}
     for _, egg in ipairs(names) do
+        if not Bot.botLive() then break end
         if done[egg] == nil then
             left = left + 1
             local ok = fire("EggPrizeClaim", egg, false)
@@ -7642,6 +7807,8 @@ end
 function Bot.guildTierCount() return 50 end
 
 function Bot.claimGuild(force)
+    Bot.jobGen = Bot.gen
+    if not Bot.botLive() then return 0 end
     local now = os.clock()
     if not force and (Bot.guildAt or 0) > now then return 0 end
     local d = playerData()
@@ -7661,6 +7828,7 @@ function Bot.claimGuild(force)
     for _, track in ipairs({ "Guild", "Global" }) do
         local stopTier = nil
         for tier = 1, cap do
+            if not Bot.botLive() then break end
             if claims[track .. ":" .. tier] ~= nil then
                 skipped = skipped + 1
             else
@@ -7730,6 +7898,8 @@ local function shrineData(which)
 end
 
 function Bot.shrineDonate(which, manual)
+    Bot.jobGen = Bot.gen
+    if not manual and not Bot.botLive() then return end
     local S = Bot.shrine
     local label = (which == "bubble") and "Bubble Shrine" or "Ice Palace Shrine"
     local name, lv = shrinePotion((which == "bubble") and CFG.ShrinePotion or CFG.ShrinePotionIce)
@@ -7780,6 +7950,8 @@ function Bot.shrineDonate(which, manual)
 end
 
 function Bot.shrineDreamer(manual)
+    Bot.jobGen = Bot.gen
+    if not manual and not Bot.botLive() then return end
     local S = Bot.shrine
     local d = playerData()
     if type(d) ~= "table" then return false end
@@ -8106,6 +8278,8 @@ end
 
 -- One buy per call. Plan order, reserve check, real send, level proof.
 function Bot.masteryTick()
+    Bot.jobGen = Bot.gen
+    if not Bot.botLive() then return end
     local M = Bot.mastery
     local now = os.clock()
     if M.busy or now < M.at then return end
@@ -8162,6 +8336,7 @@ function Bot.masteryTick()
     M.busy = true
     local before = level
     M.note = "buying " .. tree
+    if not Bot.botLive() then M.busy = false return end
     local sent = fire("UpgradeMastery", tree)
     if not sent then
         M.busy = false
@@ -8331,8 +8506,8 @@ local function rainTry(mk)
         end)
         Bot.moveBypass = false
         task.wait(0.15)
-        sent = fire("CollectPresentRain", id)
-    else
+        if Bot.botLive() then sent = fire("CollectPresentRain", id) end
+    elseif Bot.botLive() then
         sent = fire("CollectPresentRain", id)
     end
     rainRelease()
@@ -8355,6 +8530,7 @@ local function rainTry(mk)
     return true
 end
 function Bot.claimPresentRain()
+    Bot.jobGen = Bot.gen
     if not CFG.AutoPresentRain then
         rainStatus("present rain: off")
         return
@@ -8369,8 +8545,17 @@ function Bot.claimPresentRain()
     end
     if not folder then return end
     local kids = folder:GetChildren()
-    if #kids == 0 then return end
+    if #kids == 0 then
+        Bot.rainSeen, Bot.rainFirst, Bot.rainTries = {}, {}, {}
+        return
+    end
+    local liveIds = {}
+    for _, mk in ipairs(kids) do liveIds[mk.Name] = true end
+    for id in pairs(Bot.rainSeen) do if not liveIds[id] then Bot.rainSeen[id] = nil end end
+    for id in pairs(Bot.rainFirst) do if not liveIds[id] then Bot.rainFirst[id] = nil end end
+    for id in pairs(Bot.rainTries) do if not liveIds[id] then Bot.rainTries[id] = nil end end
     for _, mk in ipairs(kids) do
+        if not Bot.botLive() then rainRelease() return end
         local id = mk.Name
         if not Bot.rainSeen[id] then
             if Bot.rainFirst[id] == nil then Bot.rainFirst[id] = chestNow() end
@@ -8520,6 +8705,7 @@ end
 -- flat). v98 fires the 8 clicks back to back and proves every gift
 -- in the pass with one shared wait, like the screen tap.
 local function invClickGifts()
+    Bot.jobGen = Bot.gen
     local gifts = invGifts()
     if #gifts == 0 then return 0 end
     for _, g in ipairs(gifts) do
@@ -8546,9 +8732,11 @@ local function invClickGifts()
             if not at then
                 at = Vector2.new(cam.ViewportSize.X * 0.5, cam.ViewportSize.Y * 0.5)
             end
+            if not Bot.botLive() then break end
             local clicks = 0
             for _ = 1, 8 do
                 if dead() then break end
+                if not Bot.botLive() then break end
                 local ok = pcall(function()
                     VU:CaptureController()
                     VU:ClickButton1(at)
@@ -8590,6 +8778,7 @@ end
 -- hit first and walked to only if they stay. A gift that leaves
 -- the live list is the proof.
 function Bot.invClaimGifts()
+    Bot.jobGen = Bot.gen
     local api = invGiftAPI()
     if not api then return invClickGifts() end
     if #invGiftList() == 0 then return 0 end
@@ -8600,6 +8789,7 @@ function Bot.invClaimGifts()
     Bot.moveWhy = "gift hit"
     for round = 1, 6 do
         if dead() then break end
+        if not Bot.botLive() then break end
         local gifts = invGiftList()
         if #gifts == 0 then break end
         for _, g in ipairs(gifts) do
@@ -8630,6 +8820,7 @@ function Bot.invClaimGifts()
         local sent = 0
         for _, g in ipairs(target) do
             if dead() then break end
+            if not Bot.botLive() then break end
             local hits = 0
             for _ = 1, 8 do
                 local ok = pcall(function() g.obj:Hit() end)
@@ -8679,8 +8870,10 @@ end
 -- the game's own call, min(count, 50). Proof: a gift lands in the
 -- folder, or the item count drops.
 function Bot.invOpenBox()
+    Bot.jobGen = Bot.gen
     local list = Bot.invLists().boxes
     for _, name in ipairs(list) do
+        if not Bot.botLive() then return false end
         local n = invCount(name)
         if type(n) == "number" and n > 0 then
             local count = math.min(n, 50)
@@ -8711,9 +8904,11 @@ end
 -- Open one inventory egg. The game sends min(12, count) and gates on
 -- NextEggOpenAt, exactly what hatchReady() reads.
 function Bot.invOpenEgg()
+    Bot.jobGen = Bot.gen
     if not hatchReady() then return false end
     local list = Bot.invLists().eggs
     for _, name in ipairs(list) do
+        if not Bot.botLive() then return false end
         local n = invCount(name)
         if type(n) == "number" and n > 0 then
             local count = math.min(n, 12)
@@ -8760,10 +8955,16 @@ end
 -- One send, then a short proof wait: the count must drop by 1.
 -- A send with no count drop is logged REJECT, never counted.
 function Bot.useFragments()
+    Bot.jobGen = Bot.gen
     local used = 0
     for _, f in ipairs(FRAG_NAMES) do
         for _ = 1, 5 do
             if dead() then break end
+            if not Bot.botLive() and not Bot.running_now(Bot.jobGen) then
+                -- captured run ended: stop this batch
+            end
+            if not (Bot.running and Bot.jobGen == Bot.gen) then break end
+            if not CFG.AutoFragments then break end
             local n = invCount(f.Name) or 0
             if n <= 0 then break end
             local sent = fire("UseFragment", f.Short, 1)
@@ -8803,18 +9004,18 @@ function Bot.invLine()
     if type(d) == "table" and type(d.Powerups) == "table" then
         for _, name in ipairs(lists.boxes) do
             local n = tonumber(d.Powerups[name]) or 0
-            if n > 0 then bOwned = bOwned + 1 end
+            if n > 0 then bOwned = bOwned + n end
         end
         for _, name in ipairs(lists.eggs) do
             local n = tonumber(d.Powerups[name]) or 0
-            if n > 0 then eOwned = eOwned + 1 end
+            if n > 0 then eOwned = eOwned + n end
         end
     end
     rows[1] = ("boxes: %s | box items owned: %d"):format(CFG.AutoBoxes and "ON" or "OFF", bOwned)
     rows[2] = ("eggs: %s | egg items owned: %d"):format(CFG.AutoEggItems and "ON" or "OFF", eOwned)
     if type(d) == "table" and type(d.Powerups) == "table" then
         local fc = Bot.fragmentCounts()
-        rows[5] = ("fragments: %s | Blue %d Green %d Purple %d Rainbow %d | used %d"):format(
+        rows[4] = ("fragments: %s | Blue %d Green %d Purple %d Rainbow %d | used %d"):format(
             CFG.AutoFragments and "ON" or "OFF", fc.Blue or 0, fc.Green or 0, fc.Purple or 0, fc.Rainbow or 0,
             Bot.inv.fragsUsed or 0)
     end
@@ -8822,12 +9023,26 @@ function Bot.invLine()
 end
 
 function Bot.openInventory()
+    Bot.jobGen = Bot.gen
     local did = false
+    if not Bot.botLive() then return false end
     if CFG.AutoBoxes then
         if Bot.invClaimGifts() > 0 then did = true end
+        if not Bot.botLive() then
+            pcall(function() if invLbl then invLbl.Text = Bot.invLine() end end)
+            return did
+        end
         if invGiftCount() == 0 and Bot.invOpenBox() then did = true end
     end
+    if not Bot.botLive() then
+        pcall(function() if invLbl then invLbl.Text = Bot.invLine() end end)
+        return did
+    end
     if CFG.AutoEggItems and Bot.invOpenEgg() then did = true end
+    if not Bot.botLive() then
+        pcall(function() if invLbl then invLbl.Text = Bot.invLine() end end)
+        return did
+    end
     if CFG.AutoFragments and Bot.useFragments() > 0 then did = true end
     pcall(function() if invLbl then invLbl.Text = Bot.invLine() end end)
     return did
@@ -8836,13 +9051,17 @@ end
 function Bot.invCheck()
     -- Read-only. This must never open, use, or spend any item.
     Bot.inv.cache = nil
-    log("CHECK INVENTORY | " .. Bot.invLine():gsub("\n", " | "))
+    local txt = Bot.invLine()
+    if invLbl then invLbl.Text = txt end
+    log("CHECK INVENTORY | " .. txt:gsub("\n", " | "))
     setFooter("inventory checked")
 end
 
 function Bot.claimLoopStart(name, tokenAttr, fn, waitS)
-    local state = { stamp = 0, token = nil, running = false }
+    local state = { stamp = 0, token = nil, running = false, workerId = 0 }
     local function startInner()
+        state.workerId += 1
+        local wid = state.workerId
         state.token = tostring(os.clock() * 1000) .. ":" .. tostring(math.random(100000, 999999))
         pcall(function() LP:SetAttribute(tokenAttr, state.token) end)
         state.running = true
@@ -8850,6 +9069,7 @@ function Bot.claimLoopStart(name, tokenAttr, fn, waitS)
             local okRun, errRun = pcall(function()
                 while true do
                     if dead() then break end
+                    if wid ~= state.workerId then break end
                     local okAttr, cur = pcall(function() return LP:GetAttribute(tokenAttr) end)
                     if okAttr and cur ~= state.token then break end
                     state.stamp = os.clock()
@@ -8864,8 +9084,8 @@ function Bot.claimLoopStart(name, tokenAttr, fn, waitS)
                     task.wait(waitS)
                 end
             end)
-            state.running = false
-            if not okRun and not dead() then
+            if wid == state.workerId then state.running = false end
+            if not okRun and not dead() and wid == state.workerId then
                 log(name .. " loop died: " .. tostring(errRun) .. " - watcher will restart")
             end
         end)
