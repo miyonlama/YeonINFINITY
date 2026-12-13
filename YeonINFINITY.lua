@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v115 - admin panel
+--[[ BGSI | YeonINFINITY v116 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -337,6 +337,11 @@
              send true once per step and then stop. Log words now say
              UNCONFIRMED / BALANCE DECREASED, and claimed/PROVED/REJECT
              stay only for the old rift/obby paths.
+             v116: same wording on the prompt-press path for event
+             chests (Season): a press that spends shows BALANCE
+             DECREASED, a press that does not spend shows UNCONFIRMED
+             and sends nothing more that step. One spend action per
+             step stays the rule.
              v52 (Studio audit): world
              chests are Parts in workspace.Rendered.Chests and
              rift chests are Models in workspace.Rendered.Rifts;
@@ -596,11 +601,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v115/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v116/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 115
+local YEON_VERSION = 116
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -7202,9 +7207,20 @@ function Bot.claimChests()
                         end
                         if pressedSpent then
                             opened = opened + 1
-                            log(("key chest PROVED %s step %d | key spent x%d by %s | keys now %s"):format(c.name, step, pressedSpent, pressHow, tostring(keysBefore)))
+                            if not isObby and not isRiftChest then
+                                log(("key chest BALANCE DECREASED %s step %d | key spent x%d by %s | keys now %s | reward unconfirmed"):format(c.name, step, pressedSpent, pressHow, tostring(keysBefore)))
+                            else
+                                log(("key chest PROVED %s step %d | key spent x%d by %s | keys now %s"):format(c.name, step, pressedSpent, pressHow, tostring(keysBefore)))
+                            end
                             if keysBefore <= 0 then break end
                             continue
+                        end
+                        if not isObby and not isRiftChest then
+                            -- v116: a press moved no count. The send below
+                            -- may still be live but slow, so do not send
+                            -- again this step near the chest. UNCONFIRMED.
+                            log(("key chest UNCONFIRMED %s step %d | press via %s moved no count | keys still %s | one action per step - not sending"):format(c.name, step, pressHow, tostring(keysBefore)))
+                            break
                         end
                         log(("key chest proof %s step %d PRESS via %s | no key spent yet, trying remote sends"):format(c.name, step, pressHow))
                     end
@@ -7217,9 +7233,8 @@ function Bot.claimChests()
                         -- Exact call the game makes: rift key, multi=false. (Season true/false is the event branch above.)
                         sentOne = fire("UnlockRiftChest", callArg, false)
                     else
-                        -- v114 spy #6: the game sends
-                        -- UnlockEventChest(Season Chest, true). The
-                        -- false form stays below as a fallback only.
+                        -- v115: one send per step for event chests:
+                        -- UnlockEventChest(name, true) per spy #6.
                         sentOne = fire("UnlockEventChest", callArg, true)
                     end
                     if Bot.moveOwner == "chest" then Bot.moveUntil = 0 Bot.moveOwner = nil end
