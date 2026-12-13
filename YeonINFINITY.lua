@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v108 - admin panel
+--[[ BGSI | YeonINFINITY v109 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -136,6 +136,15 @@
              (Prev/Next gone); it never overwrites the saved egg,
              and an egg with an unreadable balance currency stays
              listed. Hatch counting stays strict payload-only.
+             v109: event eggs travel to their event area, not the
+             Overworld hub. Flaming Egg's game def carries
+             Event=event-fireice and no island (v108 self-test),
+             so travel fell back to the Overworld FastTravel spawn
+             and the model never loaded. eggIslandName now passes
+             the def's Event on; eggEventArea finds the event
+             area folder in Workspace and its Spawn is the
+             Teleport target. The self-test shows the event area
+             and spawn it resolved.
              v101: one pickup release watcher (started once, not one
              thread per pass). Collected ids are also dropped from
              the game's own pickup table when it can be found
@@ -538,11 +547,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v108/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v109/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 108
+local YEON_VERSION = 109
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1871,7 +1880,7 @@ local webStatus = new("TextLabel", {
 -- egg finder/list, teleport target and Pickups. Without these the
 -- report body would read those names as globals (nil) - same bug
 -- class as v104. Each real definition below assigns its own name.
-local here, findEggByName, eggDefCost, eggLiveNames, eggLiveHas, eggIslandName, eggTeleportTarget
+local here, findEggByName, eggDefCost, eggLiveNames, eggLiveHas, eggIslandName, eggTeleportTarget, eggEventArea
 local Pickups
 local EggLive
 local function stNum(n) local ok, t = pcall(function() return fmtNum(n) end) return ok and t or tostring(n) end
@@ -1909,6 +1918,15 @@ local function selfTestReport()
     end
     local isl, w = eggIslandName(CFG.EggName)
     line("egg island/world", (isl or "-") .. " / " .. (w or "-"))
+    -- v109: event eggs (Flaming Egg: Event=event-fireice in its
+    -- game def) have no island. Show the event area the travel
+    -- code resolved and the spawn it will send to, so the next
+    -- report proves the travel target without a log hunt. All
+    -- reads here are lookup-only; nothing moves or sends.
+    local evPart = eggEventArea(CFG.EggName)
+    local evSpawn = evPart and evPart:FindFirstChild("Spawn", true)
+    line("egg event area", evPart and stFull(evPart) or (def and type(def.Event) == "string" and def.Event or "-"))
+    line("event spawn", evSpawn and stFull(evSpawn) or "NONE FOUND")
     local tgt = eggTeleportTarget(CFG.EggName)
     line("teleport spawn", tgt and stFull(tgt) or "NONE FOUND")
     local m = findEggByName(CFG.EggName)
@@ -2697,6 +2715,11 @@ function eggIslandName(eggName)
         if type(def) == "table" then
             local w = (type(def.World) == "string" and def.World ~= "") and def.World or nil
             if type(def.Island) == "string" and def.Island ~= "" then return def.Island, w end
+            -- v109: event eggs carry Event="event-<id>" and no
+            -- island (Flaming Egg, v108 self-test). Hand the
+            -- event to eggEventArea via the world slot so travel
+            -- can find the event area; see eggEventArea below.
+            if type(def.Event) == "string" and def.Event ~= "" then return nil, def.Event end
             if type(def.Area) == "string" and def.Area ~= "" then return def.Area, w end
             -- v108: eggs missing from our island table (Flaming Egg,
             -- v107 self-test: island showed "- / -" and travel fell
@@ -2761,6 +2784,54 @@ function eggIslandName(eggName)
         end
     end
     return nil, nil
+end
+
+-- v109: the event area instance for an egg whose def names an
+-- Event ("event-<id>"). Event areas sit as top-level folders in
+-- Workspace (Christmas26, IcePalace, ...). The def id is only a
+-- hint: the real area is the top-level folder whose name matches
+-- the event id or the egg's home folder, and that folder's Spawn
+-- part is the game's Teleport target. Returns the area instance
+-- or nil. Called by travel (eggTeleportTarget) and the self-test.
+function eggEventArea(eggName)
+    local evId
+    local ok, defs = pcall(function() return require(RS.Shared.Data.Eggs) end)
+    if ok and type(defs) == "table" and type(defs[eggName]) == "table" then
+        local def = defs[eggName]
+        if type(def.Event) == "string" and def.Event ~= "" then evId = def.Event end
+    end
+    local info = EGG_INFO and EGG_INFO[eggName]
+    local home = info and info[1]
+    if not evId and not home then return nil end
+    local needles = {}
+    if evId then
+        needles[#needles + 1] = evId:lower()
+        local short = evId:lower():gsub("^event%-", "")
+        if short ~= "" and short ~= evId:lower() then needles[#needles + 1] = short end
+    end
+    if home then needles[#needles + 1] = tostring(home):lower() end
+    local function matches(inst)
+        local nm = inst.Name:lower()
+        for _, n in ipairs(needles) do
+            if nm == n or nm:find(n, 1, true) then return true end
+        end
+        return false
+    end
+    -- 1. a top-level area folder (Christmas26, IcePalace, ...).
+    for _, c in ipairs(WS:GetChildren()) do
+        if (c:IsA("Folder") or c:IsA("Model")) and matches(c) then return c end
+    end
+    -- 2. an event-world folder under Workspace.Worlds.
+    local worlds = WS:FindFirstChild("Worlds")
+    if worlds then
+        for _, c in ipairs(worlds:GetChildren()) do
+            if matches(c) then return c end
+        end
+    end
+    -- 3. Christmas26 fallback: the known event eggs live there.
+    local xm = WS:FindFirstChild("Christmas26")
+    if xm and evId and evId:lower():find("christmas", 1, true) then return xm end
+    return nil
 end
 
 -- Island Input/Output pads are teleport pads, not floors: CanCollide is
@@ -4883,6 +4954,17 @@ function eggTeleportTarget(eggName)
     if w == "Christmas26" or (info and info[1] == "Christmas26") then
         local sp = eggPathPart("Christmas26.Spawn")
         if sp and sp:IsA("BasePart") then return sp end
+        return nil
+    end
+    -- v109: event egg (def Event="event-<id>", no island). Teleport
+    -- to the event area's own Spawn, never the Overworld hub spawn
+    -- (the v108 bug: island "- / -" fell through to FastTravel).
+    if w and type(w) == "string" and w:lower():sub(1, 6) == "event-" then
+        local area = eggEventArea(eggName)
+        local sp = area and area:FindFirstChild("Spawn", true)
+        if sp and sp:IsA("BasePart") then return sp end
+        local xs = eggPathPart("Christmas26.Spawn")
+        if xs and xs:IsA("BasePart") then return xs end
         return nil
     end
     local wname = (w == "Minigame Paradise") and "Minigame Paradise" or "The Overworld"
