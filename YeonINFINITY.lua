@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v99 - admin panel
+--[[ BGSI | YeonINFINITY v100 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -102,6 +102,16 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v100: pickup ghosts fixed. The server collects a pickup
+             when CollectPickup is sent, but the model stays on the
+             ground as a ghost and piles up (thousands in minutes).
+             The script never created models; it sent collect for
+             sweep models that were not pickups too. Now: only
+             uuid-named models in pickup folders are sent, model
+             names from gifts are never sent, and every sent model
+             is stripped to one invisible part at once (never
+             destroyed, so the Chunker Parent lock stays silent).
+             The hatch hold releases when the models are stripped.
              v99: hatch eggs come from the game's own egg table
              (Shared.Data.Eggs defs), not a model scan. The live list
              is the def names that pass the island, unlock and cost
@@ -488,11 +498,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v99/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v100/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 99
+local YEON_VERSION = 100
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -4738,13 +4748,29 @@ function Bot.hatchLoopStart(my)
 end
 
 ------------------------------------------------------------- ground pickups
--- v96 remote collector (reference method). The server announces
--- pickups on Remotes.Pickups.SpawnPickups as a list of
--- { Id = uuid, Root = folder }. Collecting is
--- Remotes.Pickups.CollectPickup(Id). No walking is needed.
--- Both switches (AutoPickups coins/gems, AutoIceShards) run this
--- one collector: every announced pickup, each once.
-local Pickups = { queue = {}, sentIds = {}, sent = 0, got = 0, roots = {}, cachedRemote = nil }
+-- v100 (reference method, with ghost cleanup). The server announces
+-- pickups on Remotes.Pickups.SpawnPickups as { Id = uuid, Root }; the
+-- models are drawn in Workspace.Rendered.Chunker.<Id> (a Model), or in
+-- the Root folder the server names. Collecting is
+-- Remotes.Pickups.CollectPickup(Id).
+--
+-- Ghost rule: CollectPickup removes the pickup server-side, but the
+-- model stays in the Chunker folder as a ghost. Old code only sent
+-- ids (and sent non-pickup models too), so ghosts piled up by the
+-- thousand and lagged the game. The script creates no models. Now:
+--  * only uuid-named children of pickup folders are sent in a sweep;
+--  * gift model names (RenderGifts) are never sent;
+--  * a sent model is stripped at once to one invisible part (never
+--    destroyed: a destroyed model locks its Parent and the Chunker
+--    errors every frame), so nothing stays drawn on the ground.
+-- Both switches (AutoPickups coins/gems, AutoIceShards) run this one
+-- collector. The hatch hold releases when the models are stripped.
+local Pickups = {
+    queue = {}, qn = 0, sentIds = {}, sent = 0, got = 0, known = {}, gifts = {},
+    shapes = {}, removed = 0, stripped = 0, roots = {}, cachedRemote = nil,
+    hidden = nil, scanAt = 0,
+}
+Pickups.hidden = setmetatable({}, { __mode = "k" })
 function Pickups.remote()
     local r = Pickups.cachedRemote
     if r and r.Parent then return r end
@@ -4757,31 +4783,19 @@ function Pickups.remote()
     if r and r:IsA("BaseRemoteEvent") then Pickups.cachedRemote = r return r end
     return nil
 end
-function Pickups.sendId(id)
-    if type(id) ~= "string" or id == "" or Pickups.sentIds[id] then return false end
-    local r = Pickups.remote()
-    if not r then return false end
-    Pickups.sentIds[id] = true
-    local ok = pcall(function() r:FireServer(id) end)
-    if ok then Pickups.sent += 1 end
-    return ok
-end
--- v97 prune: every 2 minutes, drop sent ids whose model is no
--- longer on the ground. Without this the set grows all session
--- (thousands of ids per hour) and the sweep slows down.
 local function pickupFolders()
     local folders, seenF = {}, {}
     local function addFolder(f)
-        if f and not seenF[f] then seenF[f] = true folders[#folders + 1] = f end
+        if f and f.Parent and not seenF[f] then seenF[f] = true folders[#folders + 1] = f end
     end
     pcall(function()
         local rend = WS:FindFirstChild("Rendered")
         if rend then
             for _, c in ipairs(rend:GetChildren()) do
-                if c.Name == "Chunker" or c.Name == "Pickups" then addFolder(c) end
+                if c.Name == "Chunker" then addFolder(c) end
             end
         end
-        for _, area in ipairs({ "IcePalace", "ShadowRealm" }) do
+        for _, area in ipairs({ "ShadowRealm", "IcePalace" }) do
             local a = WS:FindFirstChild(area)
             addFolder(a and a:FindFirstChild("Pickups"))
         end
@@ -4789,6 +4803,96 @@ local function pickupFolders()
     end)
     return folders
 end
+local function findVisual(id)
+    for _, f in ipairs(pickupFolders()) do
+        local v = f:FindFirstChild(id)
+        if v then return v end
+    end
+    return nil
+end
+-- Strip a collected model to one invisible part (reference hide).
+-- Never destroy the model: its Parent would lock and the Chunker
+-- would error every frame. Returns true when it stripped.
+function Pickups.strip(v)
+    if not (v and v.Parent) or Pickups.hidden[v] then return false end
+    Pickups.hidden[v] = true
+    local keep = nil
+    pcall(function()
+        if v:IsA("Model") then keep = v.PrimaryPart end
+        if not keep then keep = v:FindFirstChildWhichIsA("BasePart", true) end
+    end)
+    pcall(function()
+        for _, d in ipairs(v:GetChildren()) do
+            if d ~= keep then pcall(d.Destroy, d) end
+        end
+    end)
+    pcall(function()
+        if keep then
+            if keep.Parent ~= v then keep.Parent = v end
+            keep:ClearAllChildren()
+            keep.Transparency, keep.CanCollide, keep.CanTouch, keep.CanQuery = 1, false, false, false
+        end
+    end)
+    Pickups.stripped += 1
+    return true
+end
+-- Shape of a model: its direct children as "Name:Class", sorted.
+-- Learned from announced pickups; a leftover with a learned shape
+-- and no Root is a pickup ghost too.
+function Pickups.shapeOf(v)
+    local t = {}
+    for _, c in ipairs(v:GetChildren()) do t[#t + 1] = c.Name .. ":" .. c.ClassName end
+    table.sort(t)
+    return v.ClassName .. "|" .. table.concat(t, ",")
+end
+local PickupBits = { Attachment = true, ParticleEmitter = true, Beam = true, Trail = true,
+    PointLight = true, SurfaceLight = true, Sparkles = true, Decal = true, Texture = true,
+    SpecialMesh = true, Weld = true, WeldConstraint = true, Motor6D = true, BillboardGui = true,
+    TextLabel = true, ImageLabel = true, Highlight = true, SurfaceAppearance = true,
+    UIGradient = true }
+local function isPickupModel(c)
+    if not c:IsA("Model") or c:FindFirstChild("Root") then return false end
+    local all = c:GetDescendants()
+    if #all < 1 or #all > 40 then return false end
+    local parts = 0
+    for _, d in ipairs(all) do
+        if d:IsA("BasePart") then parts += 1
+        elseif not PickupBits[d.ClassName] then return false end
+    end
+    return parts >= 1
+end
+-- Remove the ghost of a collected pickup. Strip when the model is a
+-- known pickup, sits in a folder literally named Pickups, matches
+-- the pickup shape, or carries a learned shape (and is not a gift).
+local function removeVisual(v)
+    if not (v and v.Parent) or Pickups.hidden[v] then return end
+    local shape = Pickups.shapeOf(v)
+    if Pickups.known[v.Name] then Pickups.shapes[shape] = true end
+    if Pickups.known[v.Name] or v.Parent.Name == "Pickups" or isPickupModel(v)
+        or (Pickups.shapes[shape] and not v:FindFirstChild("Root") and not Pickups.gifts[v.Name]) then
+        Pickups.removed += 1
+        Pickups.strip(v)
+    end
+end
+local function isUuid(s)
+    return type(s) == "string" and s:match("^%x+%-%x+%-%x+%-%x+%-%x+$") ~= nil
+end
+-- Send one pickup id (once), then strip its ghost at once.
+local function collectId(r, id)
+    if Pickups.sentIds[id] or Pickups.gifts[id] then return false end
+    Pickups.sentIds[id] = true
+    local ok = pcall(function() r:FireServer(id) end)
+    if ok then Pickups.sent += 1 end
+    removeVisual(findVisual(id))
+    return ok
+end
+function Pickups.sendId(id)
+    local r = Pickups.remote()
+    if not r then return false end
+    return collectId(r, id)
+end
+-- v97 prune kept, plus known ids: every 2 minutes, forget ids whose
+-- model is no longer on the ground.
 task.spawn(function()
     while true do
         if dead() then break end
@@ -4802,14 +4906,17 @@ task.spawn(function()
         for id in pairs(Pickups.sentIds) do
             if not present[id] then Pickups.sentIds[id] = nil dropped += 1 end
         end
+        for id in pairs(Pickups.known) do
+            if not present[id] then Pickups.known[id] = nil end
+        end
         if dropped > 0 then
             log(("pickups: pruned %d sent id(s) - %d kept"):format(dropped, (function() local n = 0 for _ in pairs(Pickups.sentIds) do n += 1 end return n end)()))
         end
     end
 end)
 -- Live announcements: collect at once while a switch is on, else
--- hold a capped queue (300) for later. Spam logs stay bounded: a
--- state line prints once per minute while the remote is missing.
+-- hold a capped queue (300) for later. Gift model names are kept
+-- aside so they are never sent as pickups.
 task.spawn(function()
     if dead() then return end
     pcall(function()
@@ -4826,15 +4933,14 @@ task.spawn(function()
                 if dead() then return end
                 if type(list) ~= "table" then return end
                 local on = CFG.AutoPickups or CFG.AutoIceShards
-                local qn = 0
-                for _, id in pairs(Pickups.queue) do qn += 1 end
+                local r = on and Pickups.remote() or nil
                 for _, p in ipairs(list) do
                     if type(p) == "table" and type(p.Id) == "string" then
+                        Pickups.known[p.Id] = true
                         if typeof(p.Root) == "Instance" then Pickups.roots[p.Root] = true end
-                        if on then
-                            Pickups.sendId(p.Id)
-                        elseif qn < 300 then
-                            Pickups.queue[p.Id] = true qn += 1
+                        if r then collectId(r, p.Id)
+                        elseif Pickups.qn < 300 then
+                            Pickups.qn += 1 Pickups.queue[p.Id] = true
                         end
                     end
                 end
@@ -4852,103 +4958,92 @@ task.spawn(function()
                     if type(it) == "table" and it.Type == "Currency" then Pickups.got += 1 end
                 end
             end)
+            netModule.Event("RenderGifts"):Connect(function(list)
+                if type(list) ~= "table" then return end
+                for id in pairs(list) do Pickups.gifts[id] = true end
+            end)
         end
     end)
 end)
+-- Instant cleanup: a collected model drawn late or redrawn by the
+-- chunker is stripped when it shows up again. One hook per folder.
+task.spawn(function()
+    local hooked = setmetatable({}, { __mode = "k" })
+    while true do
+        if dead() then break end
+        for _, f in ipairs(pickupFolders()) do
+            if not hooked[f] then
+                hooked[f] = true
+                pcall(function()
+                    f.ChildAdded:Connect(function(c)
+                        if Pickups.sentIds[c.Name] then task.defer(removeVisual, c) end
+                    end)
+                end)
+            end
+        end
+        task.wait(1)
+    end
+end)
 
--- The game client collects a pickup when you walk within 7.5 studs.
--- v96 sends CollectPickup(id) directly instead (reference method).
+-- v100: remote collector by pickup id, with ghost strip. The sweep
+-- sends only uuid-named models (announced or pre-loaded pickups);
+-- every sent model is stripped at once, so nothing fake stays drawn
+-- and nothing is created. The hatch hold is released by the strip
+-- watch below, never by waiting in the tick.
 function Bot.collectPickups()
     if not CFG.AutoPickups and not CFG.AutoIceShards then return 0 end
     local now = os.clock()
     if Pick.at > now then return 0 end
     Pick.at = now + CFG.PickupEvery
-
-    -- v97 hold: never wait in the tick. Tap the hold with a 5 s
-    -- deadline, then hand the model watch to a background thread.
-    -- The tick returns at once; the hatch loop waits in its own
-    -- thread until the models are gone or the deadline passes.
-    local sentNow = {}
-    local function holdUntilGone(models)
-        if #models == 0 then return end
-        hatchHoldTap("pickups", 5)
-        task.spawn(function()
-            local t0 = os.clock()
-            while os.clock() - t0 < 5 do
-                local left = false
-                for _, m in ipairs(models) do
-                    if m.Parent then left = true break end
-                end
-                if not left then break end
-                task.wait(0.1)
-            end
-            hatchHoldRelease("pickups")
-        end)
+    local r = Pickups.remote()
+    if not r then
+        if pickLabel then pickLabel.Text = "pickups: remote NOT FOUND" end
+        return 0
     end
-
-    -- Remote collector (v96, reference method): sends by pickup id.
-    -- Live announcements are always tapped (see the SpawnPickups
-    -- hook below); this sweep covers the rest: this pass queue,
-    -- then models already on the ground. Sweep shapes: a Model with
-    -- no Root child, 1-40 descendants, parts plus visual bits only.
-    -- Only ids are sent; nothing is hidden or destroyed here.
-    local bits = { Attachment = true, ParticleEmitter = true, Beam = true, Trail = true,
-        PointLight = true, SurfaceLight = true, Sparkles = true, Decal = true, Texture = true,
-        SpecialMesh = true, Weld = true, WeldConstraint = true, Motor6D = true, BillboardGui = true,
-        TextLabel = true, ImageLabel = true, Highlight = true, SurfaceAppearance = true,
-        UIGradient = true }
-    local function isPickupModel(c)
-        if not c:IsA("Model") or c:FindFirstChild("Root") then return false end
-        local all = c:GetDescendants()
-        if #all < 1 or #all > 40 then return false end
-        local parts = 0
-        for _, d in ipairs(all) do
-            if d:IsA("BasePart") then parts += 1
-            elseif not bits[d.ClassName] then return false end
-        end
-        return parts >= 1
-    end
-    local function sendId(id)
-        return Pickups.sendId(id)
-    end
-
+    hatchHoldTap("pickups", 5)
     -- Drain the announcement queue capped at 300 ids.
     local qn = 0
     for id in pairs(Pickups.queue) do
         Pickups.queue[id] = nil
-        if sendId(id) then qn += 1 end
+        if collectId(r, id) then qn += 1 end
         if qn >= 300 then break end
     end
-    -- Model sweep: Chunker folders, the legacy Pickups folder, and
-    -- the IcePalace / ShadowRealm Pickups roots (reference roots).
-    local folders, seenF = {}, {}
-    local function addFolder(f)
-        if f and not seenF[f] then seenF[f] = true folders[#folders + 1] = f end
-    end
-    pcall(function()
-        local rend = WS:FindFirstChild("Rendered")
-        if rend then
-            for _, c in ipairs(rend:GetChildren()) do
-                if c.Name == "Chunker" or c.Name == "Pickups" then addFolder(c) end
+    Pickups.qn = 0
+    -- Sweep at most every 2 s: only uuid-named models. Non-pickup
+    -- models (props, portals, gifts) are never sent.
+    local ground = 0
+    if now - (Pickups.scanAt or -100) >= 2 then
+        Pickups.scanAt = now
+        for _, f in ipairs(pickupFolders()) do
+            for _, c in ipairs(f:GetChildren()) do
+                ground += 1
+                if isUuid(c.Name) and not Pickups.gifts[c.Name] then
+                    collectId(r, c.Name)
+                end
             end
         end
-        for _, area in ipairs({ "IcePalace", "ShadowRealm" }) do
-            local a = WS:FindFirstChild(area)
-            addFolder(a and a:FindFirstChild("Pickups"))
-        end
-        for f in pairs(Pickups.roots) do addFolder(f) end
-    end)
-    local ground = 0
-    for _, f in ipairs(folders) do
-        for _, c in ipairs(f:GetChildren()) do
-            ground += 1
-            if isPickupModel(c) and sendId(c.Name) then sentNow[#sentNow + 1] = c end
-        end
     end
-    holdUntilGone(sentNow)
+    -- Release the hatch hold in the background once the sent models
+    -- are stripped (or gone), max 5 s. The tick never waits.
+    task.spawn(function()
+        local t0 = os.clock()
+        while os.clock() - t0 < 5 do
+            hatchHoldTap("pickups", 5)
+            local left = false
+            for _, f in ipairs(pickupFolders()) do
+                for _, c in ipairs(f:GetChildren()) do
+                    if isUuid(c.Name) and Pickups.sentIds[c.Name] and not Pickups.hidden[c] then left = true break end
+                end
+                if left then break end
+            end
+            if not left then break end
+            task.wait(0.1)
+        end
+        hatchHoldRelease("pickups")
+    end)
     if pickLabel then
-        pickLabel.Text = ("pickups: %d on ground | %d sent | %d collected | remote %s"):format(
-            ground, Pickups.sent, Pickups.got, Pickups.remote() and "ok" or "NOT FOUND")
+        pickLabel.Text = ("pickups: %d on ground | %d sent | %d collected | %d stripped | remote ok"):format(
+            ground, Pickups.sent, Pickups.got, Pickups.stripped)
     end
     return ground
 end
