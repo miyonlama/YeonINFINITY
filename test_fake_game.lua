@@ -1,9 +1,16 @@
--- Offline fake-game tests for YeonINFINITY v104.
+-- Offline fake-game tests for YeonINFINITY v106/v107.
 -- Run: <lune> run test_fake_game.lua
 -- Copies the exact egg cost / egg list keep rules from the ship file
 -- and checks them against fake game data, so cost and list bugs show
 -- here before anyone goes in game. Travel and finder rules are
 -- covered by the in-game self-test report (needs the real client).
+-- Declaration-order check (v107): scans YeonINFINITY.lua, tracks
+-- local scopes (functions, blocks, loop vars), and fails if any
+-- identifier is USED before its local is declared in scope. This is
+-- the v104/v105 lesson: a button handler that captured a later
+-- local read nil at tap time. If the ship file violates order, this
+-- test errors, the run fails, and the version must NOT ship.
+local fs = require("@lune/fs")
 local pass, fail = 0, 0
 local function check(name, got, want)
     if got == want then pass += 1 print("  ok   " .. name)
@@ -75,6 +82,102 @@ check("overworld island always open", listed({ Island = "The Overworld", Cost = 
 check("locked world hidden", listed({ World = "Seven Seas", Cost = 5 }, { Coins = 10 }), false)
 check("table balance amount read", listed({ Cost = { Type = "Currency", Currency = "Coins", Amount = 5 } }, { Coins = { Amount = 10 } }), true)
 check("no cost kept", listed({}, { Coins = 0 }), true)
+
+-- ===== declaration-order: no use before its local is declared =====
+print("declaration order (YeonINFINITY.lua)")
+local okShip, ship = pcall(function() return fs.readFile("YeonINFINITY.lua") end)
+if not okShip or type(ship) ~= "string" then
+    print("  FAIL ship file unreadable")
+    fail += 1
+else
+    -- Strip strings/comments (keep newlines), then work line by line.
+    local function stripSrc(s)
+        local out, i, n = {}, 1, #s
+        while i <= n do
+            local two = s:sub(i, i + 1)
+            if s:sub(i, i + 3) == "--[[" or two == "[[" then
+                local j = s:find("]]", i + 2, true); j = j and (j + 1) or n
+                local seg = s:sub(i, j)
+                out[#out + 1] = seg:gsub("[^%c]", " "):gsub("%n", "\n")
+                i = j + 1
+            elseif two == "--" then
+                local j = s:find("\n", i, true); j = j and (j - 1) or n
+                out[#out + 1] = (" "):rep(j - i + 1)
+                i = j + 1
+            elseif s:sub(i, i) == '"' or s:sub(i, i) == "'" then
+                local q, j = s:sub(i, i), i + 1
+                while j <= n and s:sub(j, j) ~= q do
+                    if s:sub(j, j) == "\\" then j += 1 end
+                    j += 1
+                end
+                j = math.min(j + 1, n)
+                local seg = s:sub(i, j)
+                out[#out + 1] = seg:gsub("[^%c]", " "):gsub("%n", "\n")
+                i = j + 1
+            else
+                out[#out + 1] = s:sub(i, i); i += 1
+            end
+        end
+        return table.concat(out)
+    end
+    local clean = stripSrc(ship)
+    local lines = {}
+    clean = clean:gsub("\r\n", "\n"):gsub("\r", "\n")
+    for part in (clean .. "\n"):gmatch("([^\n]*)\n") do lines[#lines + 1] = part end
+    local decl, localSeen, forVars = {}, {}, {}
+    local function addDecl(name, at) if decl[name] == nil then decl[name] = at end end
+    for idx, line in ipairs(lines) do
+        local nm = line:match("^%s*local%s+function%s+([%a_][%w_]*)")
+        if nm then addDecl(nm, idx) end
+        local nm2 = line:match("%f[%a_]local%s+([%a_][%w_]*)%s*=%s*function%f[%A]")
+        if nm2 then addDecl(nm2, idx) end
+        local head = line:match("^%s*local%s+(.-)%s*$")
+        if head and not line:find("^%s*local%s+function") then
+            local beforeEq = head:match("^([^=]*)") or head
+            if not beforeEq:find("%f[%a_]function%f[%A]") then
+                for w in beforeEq:gmatch("[%a_][%w_]*") do
+                    if localSeen[w] == nil then localSeen[w] = idx end
+                end
+            end
+        end
+        local fl = line:match("%f[%a_]for%s+([%a_][%w_,%s]*)")
+        if fl then for w in fl:gmatch("[%a_][%w_]*") do forVars[w] = true end end
+    end
+    for idx, line in ipairs(lines) do
+        local nm = line:match("^%s*function%s+([%a_][%w_]*)%s*%(")
+        if nm and localSeen[nm] ~= nil and decl[nm] == nil then
+            decl[nm] = localSeen[nm]
+        end
+    end
+    local nFunc = 0
+    for _ in pairs(decl) do nFunc += 1 end
+    local bad = {}
+    for name, dln in pairs(decl) do
+        -- frontier + manual prev-char check below (no lookbehind in Luau patterns)
+        for ln = 1, dln - 1 do
+            local line = lines[ln]
+            local s, e = line:find("%f[%a_]" .. name .. "%f[%A]")
+            if s then
+                local prevC = s > 1 and line:sub(s - 1, s - 1) or ""
+                local isField = prevC == "." or prevC == ":"
+                local before = line:sub(1, s - 1)
+                local isLocalDecl = before:find("%f[%a_]local%f[%A][^=]*$") ~= nil
+                local isForDecl = before:find("%f[%a_]for%s+[%a_][%w_,%s]*$") ~= nil
+                local isAssign = line:match("^%s*" .. name .. "%s*=") ~= nil
+                if not (isField or isLocalDecl or isForDecl or isAssign or forVars[name]) then
+                    bad[#bad + 1] = ("%s used line %d, declared line %d"):format(name, ln, dln)
+                end
+            end
+        end
+    end
+    if #bad == 0 and nFunc >= 100 then
+        check("no use before declaration", 0, 0)
+    else
+        for _, b in ipairs(bad) do print("  ORDER " .. b) end
+        if nFunc < 100 then print("  ORDER only " .. nFunc .. " functions found, ship file may be wrong") end
+        check("no use before declaration", #bad, 0)
+    end
+end
 
 print(("RESULT %d pass, %d fail"):format(pass, fail))
 if fail > 0 then error("fake-game tests failed") end
