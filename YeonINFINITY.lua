@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v116 - admin panel
+--[[ BGSI | YeonINFINITY v117 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -342,6 +342,13 @@
              DECREASED, a press that does not spend shows UNCONFIRMED
              and sends nothing more that step. One spend action per
              step stays the rule.
+             v117: Potions tab (reference Clauded): pick potions by
+             display name ("Lucky V", elixirs), how many of each,
+             drink every N minutes, DRINK NOW button, auto drink off
+             by default and loads OFF. Send is UsePotion(name, level,
+             amount) per reference spy ("Mythic", 5, 125); counts come
+             from LocalData.Powerups and each drink is proved by the
+             count drop. Fragments stay in the Inventory tab.
              v52 (Studio audit): world
              chests are Parts in workspace.Rendered.Chests and
              rift chests are Models in workspace.Rendered.Rifts;
@@ -588,6 +595,13 @@ local CFG = {
     AutoDreamer      = false,
     AutoShrineReroll = false,
 
+    -- potions (v117, reference Clauded). Drinking spends potions, so
+    -- auto stays off by default and a saved ON loads OFF each session.
+    AutoPotions  = false,
+    PotionEveryMin = 120,
+    PotionAmount = 1,
+    Potions      = {},
+
     -- game AFK script: it rejoins after 12 minutes idle
     BlockAFK    = true,
     -- Roblox itself drops the client after ~20 minutes with no real input.
@@ -601,11 +615,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v116/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v117/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 116
+local YEON_VERSION = 117
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -689,6 +703,8 @@ function Bot.saveSettings()
                           Season = CFG.KeySeason,
                           ObbyEasy = CFG.KeyObbyEasy, ObbyMedium = CFG.KeyObbyMedium,
                           ObbyHard = CFG.KeyObbyHard, Obby = CFG.KeyObby },
+            Potions = { Auto = CFG.AutoPotions, EveryMin = CFG.PotionEveryMin,
+                        Amount = CFG.PotionAmount, Picks = CFG.Potions },
             Rarities = CFG.Rarities,
             GiftCDs = Bot.giftCDs,
         })
@@ -778,6 +794,18 @@ function Bot.loadSettings()
             if d.KeyCounts.ObbyHard == nil then CFG.KeyObbyHard = lv end
         end
     end
+    if type(d.Potions) == "table" then
+        local pa = bool(d.Potions.Auto) if pa ~= nil then CFG.AutoPotions = pa end
+        local pe = num(d.Potions.EveryMin) if pe then CFG.PotionEveryMin = math.clamp(math.floor(pe), 1, 1440) end
+        local pz = num(d.Potions.Amount) if pz then CFG.PotionAmount = math.clamp(math.floor(pz), 1, 1000) end
+        if type(d.Potions.Picks) == "table" then
+            local picks = {}
+            for k, v in pairs(d.Potions.Picks) do
+                if type(k) == "string" and type(v) == "boolean" then picks[k] = v end
+            end
+            CFG.Potions = picks
+        end
+    end
     if type(d.WebhookURL) == "string" then CFG.WebhookURL = d.WebhookURL end
     if type(d.Rarities) == "table" then
         for r, v in pairs(d.Rarities) do
@@ -795,10 +823,10 @@ function Bot.loadSettings()
             end
         end
     end
-    -- Fresh consent each load (v113): auto boxes, eggs and
-    -- fragments spend items, so a saved ON from an old session
-    -- loads as OFF. The user turns them ON again by hand.
-    CFG.AutoBoxes, CFG.AutoEggItems, CFG.AutoFragments = false, false, false
+    -- Fresh consent each load (v113/v117): auto boxes, eggs,
+    -- fragments and potions spend items, so a saved ON from an old
+    -- session loads as OFF. The user turns them ON again by hand.
+    CFG.AutoBoxes, CFG.AutoEggItems, CFG.AutoFragments, CFG.AutoPotions = false, false, false, false
     return true
 end
 
@@ -1913,6 +1941,73 @@ invNowBtn = button(invPage, "CHECK INVENTORY NOW", COL.btn, function()
     Bot.invCheck()
 end)
 
+-- Potions (v117, reference Clauded). Picks are display names.
+-- Roman numbers are the potion level, like in your inventory.
+-- Counts and the drink proof live near Bot.invLine below.
+addTab("Potions")
+caption(Tab.Potions.page, "PICK POTIONS TO DRINK")
+Bot._potionLbl = infoLabel(Tab.Potions.page, "potions: reading data", 104)
+Bot._potionRows = {}
+Bot._potionRebuildRows = function()
+    for _, r in ipairs(Bot._potionRows) do pcall(function() r.frame:Destroy() end) end
+    Bot._potionRows = {}
+    if not Bot.POTION_NAMES then return end
+    for _, disp in ipairs(Bot.POTION_NAMES) do
+        local want = CFG.Potions and CFG.Potions[disp] == true
+        local t = row(Tab.Potions.page, disp, want, function(v)
+            if not CFG.Potions then CFG.Potions = {} end
+            CFG.Potions[disp] = v
+            Bot.saveSettings()
+        end)
+        Bot._potionRows[#Bot._potionRows + 1] = t
+    end
+end
+Bot._potionRefreshLbl = function()
+    if not Bot._potionLbl then return end
+    local nOwn, nPick = 0, 0
+    if CFG.Potions then for _, v in pairs(CFG.Potions) do if v then nPick += 1 end end end
+    -- owned total is filled by Bot.potionLine once it exists (v117).
+    local txt = ("picked: %d\nauto: %s every %d min\namount each: %d"):format(
+        nPick, CFG.AutoPotions and "ON" or "OFF", CFG.PotionEveryMin or 120, CFG.PotionAmount or 1)
+    if Bot.potionLine then
+        local okL, extra = pcall(Bot.potionLine)
+        if okL and type(extra) == "string" and extra ~= "" then txt = txt .. "\n" .. extra end
+    end
+    Bot._potionLbl.Text = txt
+end
+Bot._potionRebuildRows()
+row(Tab.Potions.page, "Auto drink (every N min)", CFG.AutoPotions, function(v)
+    CFG.AutoPotions = v
+    Bot.saveSettings()
+    Bot._potionRefreshLbl()
+end)
+field(Tab.Potions.page, "How many of each (1-1000)", CFG.PotionAmount, function(t)
+    local n = tonumber(t)
+    if n then CFG.PotionAmount = math.clamp(math.floor(n), 1, 1000) end
+    Bot.saveSettings()
+    Bot._potionRefreshLbl()
+end)
+field(Tab.Potions.page, "Drink every N minutes (1-1440)", CFG.PotionEveryMin, function(t)
+    local n = tonumber(t)
+    if n then CFG.PotionEveryMin = math.clamp(math.floor(n), 1, 1440) end
+    Bot.saveSettings()
+    Bot._potionRefreshLbl()
+end)
+button(Tab.Potions.page, "DRINK NOW", COL.btn, function()
+    if dead() then return end
+    task.spawn(function()
+        local okD, errD = pcall(Bot.drinkPotions, true)
+        if not okD then log("drink now failed: " .. tostring(errD)) end
+        Bot._potionRefreshLbl()
+    end)
+end)
+button(Tab.Potions.page, "CHECK POTIONS NOW", COL.btn, function()
+    if dead() then return end
+    pcall(Bot._potionRefreshLbl)
+    if Bot.potionCheck then Bot.potionCheck() end
+end)
+Bot._potionRefreshLbl()
+
 -- Webhook
 addTab("Webhook")
 local webPage = Tab.Webhook.page
@@ -2061,6 +2156,8 @@ local function selfTestReport()
     line("hatched total", Bot.hatched)
     line("last hatch why", (Bot.hatchState and Bot.hatchState.lastWhy) or "-")
     line("travel tries/ok", (Bot.hatchState and Bot.hatchState.travelTries or 0) .. "/" .. (Bot.hatchState and Bot.hatchState.travelOk or 0))
+    line("potions picked", (function() local n = 0 if CFG.Potions then for _, v in pairs(CFG.Potions) do if v then n += 1 end end end return tostring(n) end)())
+    line("potions auto", (CFG.AutoPotions and "ON" or "OFF") .. " every=" .. tostring(CFG.PotionEveryMin) .. "min amount=" .. tostring(CFG.PotionAmount) .. " next=" .. (Bot.potionNextAt and tostring(math.floor(Bot.potionNextAt)) or "?"))
     L[#L + 1] = "----- pickups -----"
     line("remote", Pickups.remote() and "ok" or "NOT FOUND")
     line("sent total/got", (Pickups.sent or 0) .. "/" .. (Pickups.got or 0))
@@ -9032,6 +9129,138 @@ function Bot.useFragments()
     return used
 end
 
+-- Potions (v117, from reference Clauded V1.1). Send: UsePotion(name,
+-- level, amount), e.g. ("Mythic", 5, 125). Display names carry the
+-- level in roman numerals for tiered potions; elixirs are level 1.
+-- Counts live in LocalData.Powerups under the display name. Each
+-- drink is proved by the count drop; no drop = UNCONFIRMED, not counted.
+Bot.POTION_NAMES = {}
+Bot.POTION_BYNAME = {}
+do
+    local ROMAN = { "I", "II", "III", "IV", "V", "VI", "VII" }
+    local TIERED = { "Lucky", "Mythic", "Speed", "Coins", "Tickets" }
+    local ELIXIRS = { "Secret Elixir", "Infinity Elixir", "Ultra Infinity Elixir", "Sinister Elixir", "Aurora Elixir",
+        "Egg Elixir", "Leaf Elixir", "Star Elixir", "Super Legendary Elixir", "Super Infinity Elixir", "Super XL Elixir",
+        "Super Secret Elixir", "Festive Elixir I", "Festive Elixir II", "Festive Elixir III", "Festive Elixir IV",
+        "Festive Infinity Elixir" }
+    for _, n in ipairs(TIERED) do
+        for lv = 7, 1, -1 do
+            local d = n .. " " .. ROMAN[lv]
+            Bot.POTION_NAMES[#Bot.POTION_NAMES + 1] = d
+            Bot.POTION_BYNAME[d] = { n, lv }
+        end
+    end
+    for _, n in ipairs(ELIXIRS) do
+        Bot.POTION_NAMES[#Bot.POTION_NAMES + 1] = n
+        Bot.POTION_BYNAME[n] = { n, 1 }
+    end
+end
+
+Bot.POTION_ROMAN = Bot.POTION_ROMAN or { I = 1, II = 2, III = 3, IV = 4, V = 5, VI = 6, VII = 7 }
+Bot.potionParse = function(text)
+    local t = tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if t == "" then return nil end
+    local hit = Bot.POTION_BYNAME[t]
+    if hit then return hit[1], hit[2] end
+    local name, lv = t:match("^(.-)%s+([IVX]+)$")
+    if name and Bot.POTION_ROMAN[lv] then return name, Bot.POTION_ROMAN[lv] end
+    return t, 1
+end
+
+Bot.potionNextAt = 0
+Bot.potionState = Bot.potionState or { drank = 0, types = 0, lastAt = 0 }
+
+function Bot.potionLine()
+    local d = playerData()
+    local picked, owned = 0, 0
+    local parts = {}
+    if type(d) == "table" and type(d.Powerups) == "table" and Bot.POTION_NAMES then
+        for _, disp in ipairs(Bot.POTION_NAMES) do
+            if CFG.Potions and CFG.Potions[disp] then picked += 1 end
+            local n = tonumber(d.Powerups[disp]) or 0
+            if n > 0 then owned += n end
+        end
+    end
+    return ("owned picked total: %d | drank %d of %d type(s)"):format(owned, Bot.potionState.drank or 0, Bot.potionState.types or 0)
+end
+
+function Bot.potionCheck()
+    local txt = Bot.potionLine()
+    -- Read-only: counts only, never sends.
+    log("CHECK POTIONS | " .. txt)
+    setFooter("potions checked")
+    return txt
+end
+
+-- Drink CFG.PotionAmount of each picked potion (capped by the owned
+-- count). manual=true (DRINK NOW) runs while stopped; auto runs only
+-- while Bot.running and CFG.AutoPotions is ON.
+Bot.drinkPotions = function(manual)
+    Bot.jobGen = Bot.gen
+    if not manual and not Bot.botLive() then return 0 end
+    if not manual and not CFG.AutoPotions then return 0 end
+    if not Bot.POTION_NAMES then return 0 end
+    local amount = math.clamp(math.floor(tonumber(CFG.PotionAmount) or 1), 1, 1000)
+    local total, types = 0, 0
+    for _, disp in ipairs(Bot.POTION_NAMES) do
+        if dead() then break end
+        if not manual and not Bot.botLive() then break end
+        if manual and dead() then break end
+        if CFG.Potions and CFG.Potions[disp] then
+            local have = invCount(disp) or 0
+            if have > 0 then
+                local sendN = math.min(amount, have)
+                local name, lv = Bot.potionParse(disp)
+                if name then
+                    types += 1
+                    local sent = fire("UsePotion", name, lv, sendN)
+                    log(("potion use %s | have=%d send=%d | name=%s lv=%s fireOk=%s"):format(disp, have, sendN, tostring(name), tostring(lv), tostring(sent)))
+                    if sent then
+                        local after, t0 = nil, os.clock()
+                        while os.clock() - t0 < 1.5 do
+                            task.wait(0.3)
+                            if dead() then break end
+                            local nowN = invCount(disp) or 0
+                            if nowN < have then after = nowN break end
+                        end
+                        if after ~= nil then
+                            local used = have - after
+                            total += used
+                            log(("potion drank %s | count %d -> %d (proof)"):format(disp, have, after))
+                        else
+                            log(("potion %s UNCONFIRMED | no count change in 1.5s | count still %s | not resent"):format(disp, tostring(invCount(disp))))
+                        end
+                    end
+                    if not manual and not Bot.botLive() then break end
+                    task.wait(0.4)
+                end
+            end
+        end
+    end
+    if types > 0 then
+        Bot.potionState.drank = (Bot.potionState.drank or 0) + total
+        Bot.potionState.types = types
+        Bot.potionState.lastAt = os.clock()
+        log(("potions drank total %d of %d picked type(s) | amount each %d"):format(total, types, amount))
+    else
+        log("potions: pick at least one potion with count > 0")
+    end
+    Bot.potionNextAt = os.clock() + (math.clamp(math.floor(tonumber(CFG.PotionEveryMin) or 120), 1, 1440) * 60)
+    return total
+end
+
+function Bot.potionTick()
+    Bot.jobGen = Bot.gen
+    if not Bot.botLive() then return end
+    if not CFG.AutoPotions then return end
+    if os.clock() < (Bot.potionNextAt or 0) then return end
+    pcall(Bot.drinkPotions, false)
+end
+
+-- POTION_NAMES is filled above, after the Potions tab was built.
+-- Rebuild the pick rows now that the list exists.
+if Bot._potionRebuildRows then pcall(Bot._potionRebuildRows) end
+
 function Bot.invLine()
     local lists = Bot.invLists()
     local d = playerData()
@@ -9117,7 +9346,7 @@ function Bot.claimLoopStart(name, tokenAttr, fn, waitS)
                     if okAttr and cur ~= state.token then break end
                     state.stamp = os.clock()
                     if Bot.running and (CFG.AutoPrizes or CFG.AutoPass or CFG.AutoChests or CFG.AutoPresentRain
-                        or CFG.AutoBoxes or CFG.AutoEggItems or CFG.AutoFragments) then
+                        or CFG.AutoBoxes or CFG.AutoEggItems or CFG.AutoFragments or CFG.AutoPotions) then
                         local ok, err = pcall(fn)
                         if not ok then log(name .. " loop error: " .. tostring(err)) end
                         -- Lock safety (v62): only the chest pass clears, only its own lock.
@@ -9162,3 +9391,4 @@ Bot.claimLoopStart("pass", "YeonPassLoop", Bot.claimPass, 4)
 Bot.claimLoopStart("chest", "YeonChestLoop", Bot.claimChests, 5)
 Bot.claimLoopStart("rain", "YeonRainLoop", Bot.claimPresentRain, 2)
 Bot.claimLoopStart("inventory", "YeonInvLoop", Bot.openInventory, 2)
+Bot.claimLoopStart("potions", "YeonPotionLoop", Bot.potionTick, 5)
