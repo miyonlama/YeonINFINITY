@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v78 - admin panel
+--[[ BGSI | YeonINFINITY v79 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -91,6 +91,17 @@
              hatches, and with gifts off it looked like eggs stopped.
              A hatch now resets the idle count. The egg job never
              reads the gift toggle; CFG.Gifts only picks the houses.
+             v79: three fixes. (1) A chest walk aimed at the chest
+             part centre, so a big chest (Season Chest) put the player
+             inside the mesh. The walk now stands in FRONT: half the
+             depth along the part's look, plus 5 studs. (2) A chest
+             pass holds the move lock for many seconds; with gifts off
+             that starved the egg job. A pass is skipped while a hatch
+             is ready and the egg model is here. (3) A lock that is
+             pushed forward forever froze every move job (looked AFK);
+             after 90 s it is logged and cleared. Added a chest spy:
+             it logs the game's own FireServer calls for 25 s, so a
+             hand click on a chest shows the exact call it uses.
              v52 (Studio audit): world
              chests are Parts in workspace.Rendered.Chests and
              rift chests are Models in workspace.Rendered.Rifts;
@@ -320,11 +331,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v78/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v79/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 78
+local YEON_VERSION = 79
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -1323,6 +1334,13 @@ field(chestPage, "Hard obby keys", CFG.KeyObbyHard, function(s) local n = tonumb
 chestNowBtn = button(chestPage, "CHECK CHESTS NOW", COL.btn, function()
     if dead() then return end
     Bot.chestCheck()
+end)
+-- v79: learn the real call for one chest. Click the spy, then click a
+-- chest's own Unlock button in the game; the log prints the remote
+-- name and the arguments the game itself sends.
+chestSpyBtn = button(chestPage, "SPY CHEST CLICKS (25 s)", COL.btn, function()
+    if dead() then return end
+    Bot.chestSpy(25)
 end)
 local _chestSeed = pcall(function() if Bot.chestLine then Bot.chestLine() end end)
 
@@ -3825,9 +3843,20 @@ local function tick(my)
 
     -- Move lock (v60): chest claim is walking/waiting. Skip move jobs this tick.
     if (Bot.moveUntil or 0) > os.clock() then
+        -- v79: each chest step pushes the lock 10s forward, so a stuck
+        -- chest can hold every move job forever and the bot looks
+        -- AFK. Track how long the lock has been held and drop it.
+        if not Bot.lockFrom then Bot.lockFrom = os.clock() end
+        local held = os.clock() - Bot.lockFrom
+        if held > 90 then
+            log(("move lock held %ds (owner %s, %s) - clearing it"):format(
+                math.floor(held), tostring(Bot.moveOwner), tostring(Bot.moveWhy)))
+            Bot.moveUntil = 0 Bot.moveOwner = nil Bot.lockFrom = nil
+        end
         if Rw.labelAt < os.clock() then Rw.labelAt = os.clock() + 3 if Bot.chestLine then pcall(Bot.chestLine) end end
         return -1, -1
     end
+    Bot.lockFrom = nil
 
     -- 2. egg first: one hatch, then gifts run while the egg cooldown plays
     local hatched = false
@@ -4579,6 +4608,18 @@ local function chestGoTo(inst)
     local target = nil
     pcall(function() target = aim:GetPivot().Position end)
     if not target then Bot.moveUntil = 0 Bot.moveOwner = nil; return nil end
+    -- Front spot (v79): the old walk aimed at the chest part centre,
+    -- so a big chest model (Season Chest) put the player INSIDE the
+    -- mesh and the server refused the open. Stand outside the front
+    -- face instead: half the depth along the part's look, plus 5.
+    local stand = target + Vector3.new(0, 3, 0)
+    pcall(function()
+        local look = aim.CFrame.LookVector
+        local half = math.abs(look.X) * aim.Size.X * 0.5 + math.abs(look.Z) * aim.Size.Z * 0.5
+        local flat = Vector3.new(look.X, 0, look.Z)
+        if flat.Magnitude < 0.1 then flat = Vector3.new(0, 0, 1) end
+        stand = target + flat.Unit * (half + 5) + Vector3.new(0, 3, 0)
+    end)
     -- Rift walk (v65): teleport direct, skip park(). park()'s
     -- +80 ray hits the stage above the island (probe 64: 59
     -- studs up) and lands the player 62 studs off. Stand 10
@@ -4602,7 +4643,7 @@ local function chestGoTo(inst)
         end)
         Bot.moveBypass = false
     else
-        Bot.moveBypass = true goTo(target + Vector3.new(0, 3, 0)) Bot.moveBypass = false
+        Bot.moveBypass = true goTo(stand) Bot.moveBypass = false
     end
     Bot.moveUntil = os.clock() + 10
     task.wait(0.35)
@@ -4623,7 +4664,7 @@ local function chestGoTo(inst)
             pcall(function() local char = LP.Character if char then char:PivotTo(CFrame.new(dest2)) end end)
             Bot.moveBypass = false
         else
-            Bot.moveBypass = true goTo(target + Vector3.new(0, 3, 0)) Bot.moveBypass = false
+            Bot.moveBypass = true goTo(stand) Bot.moveBypass = false
         end
         Bot.moveUntil = os.clock() + 10
         task.wait(0.35)
@@ -4941,6 +4982,15 @@ function Bot.claimChests()
     if Bot.moveOwner == "chest" then Bot.moveUntil = 0 Bot.moveOwner = nil end
     if not CFG.AutoChests then return end
     if dead() then return end
+    -- v79: eggs first. A chest pass holds the move lock for many
+    -- seconds per chest, and with gifts off that starved the egg job,
+    -- so the bot looked AFK. Skip a pass while a hatch is ready.
+    if CFG.Hatch and hatchReady() then
+        -- Only skip when the egg model is here. A missing egg (other
+        -- island) must never block the chest pass for good.
+        local okE, eggE = pcall(findEggByName, CFG.EggName)
+        if okE and eggE then return end
+    end
     local now = os.clock()
     for _, c in ipairs(CHEST_WORLD) do
         Bot.chestSendWorld(c, "world chest")
@@ -5282,6 +5332,44 @@ function Bot.chestLine()
     chestPepLbl.Text = CFG.AutoPeppermint
         and ("peppermint: " .. (function() local l = chestLeft(CHEST_PEP.name) return l < 0 and "no cooldown data" or (l > 0 and ("ready in " .. chestDur(l)) or "ready") end)())
         or "peppermint: off (EVENT toggle)"
+end
+
+-- v79 spy: log every FireServer the game client sends for a few
+-- seconds. The user clicks a chest's own Unlock button during that
+-- time, so the log shows the exact remote name and arguments the
+-- game itself uses for that chest.
+function Bot.chestSpy(seconds)
+    seconds = tonumber(seconds) or 25
+    local gm = nil
+    pcall(function() gm = getrawmetatable(game) end)
+    if not gm or type(gm.__namecall) ~= "function" then
+        log("spy: this executor has no getrawmetatable - no spy")
+        return
+    end
+    local count, shown = 0, 0
+    local old = gm.__namecall
+    pcall(function() setreadonly(gm, false) end)
+    gm.__namecall = newcclosure(function(self, ...)
+        local a = table.pack(...)
+        local ok, err = pcall(function()
+            if getnamecallmethod() ~= "FireServer" then return end
+            count = count + 1
+            if shown >= 40 then return end
+            shown = shown + 1
+            local bits = {}
+            for i = 1, math.min(a.n, 3) do bits[i] = tostring(a[i]) end
+            local who = "?"
+            pcall(function() who = self.Name end)
+            log(("spy #%d %s(%s)"):format(shown, who, table.concat(bits, ", ")))
+        end)
+        if not ok then log("spy hook error: " .. tostring(err)) end
+        return old(self, ...)
+    end)
+    log(("spy on for %ds | click a chest Unlock now"):format(seconds))
+    task.delay(seconds, function()
+        pcall(function() gm.__namecall = old setreadonly(gm, true) end)
+        log(("spy done | %d FireServer call(s) seen"):format(count))
+    end)
 end
 
 function Bot.chestCheck()
