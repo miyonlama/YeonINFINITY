@@ -342,6 +342,10 @@
              DECREASED, a press that does not spend shows UNCONFIRMED
              and sends nothing more that step. One spend action per
              step stays the rule.
+             v128: the palace Northern Egg stand spot now
+             checks the landing like the palace entry move.
+             A server pull-back logs FAILED with the distance
+             to the spot instead of a silent success.
              v127: Pass tab in Infinite no longer shows the
              standard-track count ("earned tier 27/15"); it
              shows INFINITE level only, in the panel and the
@@ -674,11 +678,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v127/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v128/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 127
+local YEON_VERSION = 128
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -6108,6 +6112,16 @@ local function hatchGoToEgg(eggName)
             end
             local okN = pcall(function() charN:PivotTo(CFrame.new(spot)) end)
             if not okN then return false, "teleport: direct move failed" end
+            -- v128: same landing check as the palace entry move.
+            -- If the server pulls the player back, say so instead
+            -- of reporting a silent success.
+            local landN = here()
+            if landN ~= Vector3.zero and (landN - spot).Magnitude > 60 then
+                local whyN = ("palace Northern stand spot did not land (server may have pulled back) | dist to spot=%d studs"):format(
+                    math.floor((landN - spot).Magnitude + 0.5))
+                log("hatch travel: egg=" .. tostring(eggName) .. " | " .. whyN)
+                return false, "teleport: " .. whyN
+            end
         elseif not goTo(spot, 0) then return false, "teleport: " .. tostring(Bot.parkWhy or "no reason set") end
         hs.pauseUntil = 0
         hs.lastPos = here()
