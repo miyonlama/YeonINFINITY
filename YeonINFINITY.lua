@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v69 - admin panel
+--[[ BGSI | YeonINFINITY v70 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -275,11 +275,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v69/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v70/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 69
+local YEON_VERSION = 70
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -4186,8 +4186,9 @@ end
 -- logs matching fields so they can be pinned later. Until a field
 -- changes, the log stays at "NOT confirmed" - never a false claimed.
 local CHEST_TOKENS = { "giant", "void", "infinity", "ticket", "peppermint",
-    "golden", "royal", "super", "dice", "season", "obby",
-    "easy", "medium", "hard", "christmas" }
+    "icy", "golden", "royal", "super", "dice", "season", "obby",
+    "easy", "medium", "hard", "christmas", "moon", "circus", "obsidian",
+    "autumn", "ancient", "easter", "flower", "summer", "carnival" }
 
 local function chestMyTokens(c)
     if type(c) ~= "table" or type(c.name) ~= "string" then return {} end
@@ -4338,6 +4339,57 @@ local function chestConfirmBg(c, label, before, isKey, spend)
     end)
 end
 
+-- Press the chest's own client prompt (v70). Rift chests open from a
+-- prompt the game builds at runtime (the blue "Unlock" button with the
+-- key count), not from a raw ClaimChest call: the server listener is
+-- behind that prompt. InputHoldBegin simulates the local hold, so the
+-- game's own handler fires the claim. Falls back to clicking a visible
+-- button whose text is Unlock/Use/Claim through VirtualUser (the same
+-- input channel a real tap uses). Returns the path used, or nil.
+local function chestPress(inst)
+    if not inst then return nil end
+    local pp = nil
+    pcall(function()
+        for _, d in ipairs(inst:GetDescendants()) do
+            if d:IsA("ProximityPrompt") and d.Enabled then pp = d break end
+        end
+    end)
+    if pp then
+        local ok = pcall(function() pp:InputHoldBegin() end)
+        if ok then
+            local hold = 0.15
+            pcall(function() hold = math.max(pp.HoldDuration, 0.15) end)
+            task.wait(hold + 0.15)
+            pcall(function() pp:InputHoldEnd() end)
+            return "prompt"
+        end
+    end
+    local gui = LP:FindFirstChild("PlayerGui")
+    if not gui then return nil end
+    local btn = nil
+    pcall(function()
+        for _, d in ipairs(gui:GetDescendants()) do
+            if d:IsA("GuiButton") and d.Visible and type(d.Text) == "string" then
+                local t = string.lower(d.Text)
+                if t:find("unlock", 1, true) or t == "use" or t == "claim" or t == "collect" then
+                    btn = d
+                    break
+                end
+            end
+        end
+    end)
+    if not btn then return nil end
+    local pos = nil
+    pcall(function() pos = btn.AbsolutePosition + btn.AbsoluteSize * 0.5 end)
+    if not pos then return nil end
+    local ok = pcall(function()
+        VU:CaptureController()
+        VU:ClickButton1(pos)
+    end)
+    task.wait(0.35)
+    return ok and "gui button" or nil
+end
+
 -- Walk to the exact spot the game checks, and report the distance.
 -- Prompt path (PhysicalItem): nearest chest within 20 studs to the
 -- chest model's CFrame. World chest models are Parts in
@@ -4391,13 +4443,14 @@ local function chestGoTo(inst)
     local isRiftAim = (inst.Name == "golden-chest" or inst.Name == "royal-chest"
         or inst.Name == "super-chest" or inst.Name == "dice-rift")
     if isRiftAim then
-        -- In FRONT of the chest (v66, probe 65): prompt local z=2.4,
-        -- body z=7.0. Front = prompt - look*7 (look is +Z local).
+        -- In FRONT of the chest (v70): prompt local z=2.4, body front
+        -- z=7.0 (probe 65), so +look is the face side. Land 8 studs
+        -- out on that side, 3 up, and the chest is in view ahead.
         local dest = target + Vector3.new(0, 3, 0)
         pcall(function()
             local look = inst:GetPivot().LookVector
             look = Vector3.new(look.X, 0, look.Z)
-            if look.Magnitude > 0.1 then dest = target - look.Unit * 7 + Vector3.new(0, 3, 0) end
+            if look.Magnitude > 0.1 then dest = target + look.Unit * 8 + Vector3.new(0, 3, 0) end
         end)
         Bot.moveBypass = true
         pcall(function()
@@ -4421,7 +4474,7 @@ local function chestGoTo(inst)
             pcall(function()
                 local look2 = inst:GetPivot().LookVector
                 look2 = Vector3.new(look2.X, 0, look2.Z)
-                if look2.Magnitude > 0.1 then dest2 = target - look2.Unit * 7 + Vector3.new(0, 3, 0) end
+                if look2.Magnitude > 0.1 then dest2 = target + look2.Unit * 8 + Vector3.new(0, 3, 0) end
             end)
             Bot.moveBypass = true
             pcall(function() local char = LP.Character if char then char:PivotTo(CFrame.new(dest2)) end end)
@@ -4711,6 +4764,33 @@ function Bot.claimChests()
                         log(("key chest REJECT %s | dist %s > 20 (prompt range) - not sent"):format(c.name, dist ~= nil and tostring(math.floor(dist)) or "?"))
                         break
                     end
+                    -- Press the chest's own prompt first (v70). The
+                    -- server listener sits behind that prompt, so a
+                    -- press is the real open path. A spent key means
+                    -- the server already opened it: skip the remotes.
+                    local pressHow = chestPress(inst)
+                    if pressHow then
+                        log(("key chest proof %s step %d PRESS via %s"):format(c.name, step, pressHow))
+                        local pressedSpent = nil
+                        for _ = 1, 6 do
+                            task.wait(0.4)
+                            if dead() then break end
+                            if Bot.moveOwner == "chest" then Bot.moveUntil = os.clock() + 10 end
+                            local nowK = chestKeyCount(c)
+                            if type(nowK) == "number" and nowK < keysBefore then
+                                pressedSpent = keysBefore - nowK
+                                keysBefore = nowK
+                                break
+                            end
+                        end
+                        if pressedSpent then
+                            opened = opened + 1
+                            log(("key chest PROVED %s step %d | key spent x%d by %s | keys now %s"):format(c.name, step, pressedSpent, pressHow, tostring(keysBefore)))
+                            if keysBefore <= 0 then break end
+                            continue
+                        end
+                        log(("key chest proof %s step %d PRESS via %s | no key spent yet, trying remote sends"):format(c.name, step, pressHow))
+                    end
                     Bot.chests.tries[c.name] = (Bot.chests.tries[c.name] or 0) + 1
                     local sentOne = false
                     if isObby then
@@ -4799,7 +4879,9 @@ function Bot.claimChests()
                     if type(nowK2) == "number" then keysBefore = nowK2 end
                     if keysBefore <= 0 then break end
                 end
-                Bot.chests.nextAt[c.name] = os.clock() + 20
+                -- A full reject parks the chest longer, so the gift
+                -- and hatch loops stop losing moves to this walk.
+                Bot.chests.nextAt[c.name] = os.clock() + (opened > 0 and 20 or 90)
                 if opened > 0 then
                     log(("key chest claimed %s x%d | %s | keys spent proved"):format(c.name, opened, callDesc))
                 end
