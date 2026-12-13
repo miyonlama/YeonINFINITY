@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v80 - admin panel
+--[[ BGSI | YeonINFINITY v81 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -102,6 +102,10 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v81: spy proof from the v80 log - a hand click on the
+             Season Chest sent UnlockEventChest(Season Chest, false)
+             and the Season Key went 1 -> 0. ClaimChest sends are
+             kept only as fallbacks for those chests.
              v52 (Studio audit): world
              chests are Parts in workspace.Rendered.Chests and
              rift chests are Models in workspace.Rendered.Rifts;
@@ -331,11 +335,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v80/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v81/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 80
+local YEON_VERSION = 81
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -5073,6 +5077,11 @@ function Bot.claimChests()
                 local callDesc = ("ClaimChest(%s)"):format(callArg)
                 if isObby then callDesc = "ClaimObbyChest(false)" end
                 if isRiftChest then callDesc = ("UnlockRiftChest(%s, false)"):format(callArg) end
+                -- v81: event chests (Season) open through their own
+                -- remote. Spy proof: a hand click on Season Chest sent
+                -- UnlockEventChest(Season Chest, false), then the key
+                -- went 1 -> 0. ClaimChest never spends a key there.
+                if not isObby and not isRiftChest then callDesc = ("UnlockEventChest(%s, false)"):format(callArg) end
                 -- PROOF LOOP (v54): one send at a time. Log the
                 -- state BEFORE, walk+wait, send ONE, re-read the
                 -- key count. Repeat only after a spent key proves
@@ -5191,14 +5200,11 @@ function Bot.claimChests()
                         -- Exact call the game makes: rift key, multi=false.
                         sentOne = fire("UnlockRiftChest", callArg, false)
                     else
-                        -- Rift chests open from the prompt on the
-                        -- spawned model's "Chest" part, so the
-                        -- send may want the rift key (golden-
-                        -- chest) instead of the display name. Try
-                        -- the key first; on no spent key, fall
-                        -- back to the display name once (proof
-                        -- only ends after a re-check).
-                        sentOne = fire("ClaimChest", callArg)
+                        -- v81: the game's own Unlock button on an
+                        -- event chest sends UnlockEventChest(name,
+                        -- false). The ClaimChest sends below stay as
+                        -- fallbacks only.
+                        sentOne = fire("UnlockEventChest", callArg, false)
                     end
                     if Bot.moveOwner == "chest" then Bot.moveUntil = 0 Bot.moveOwner = nil end
                     Bot.moveUntil = os.clock() + 10 Bot.moveOwner = "chest"
