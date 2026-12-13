@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v105 - admin panel
+--[[ BGSI | YeonINFINITY v106 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -12,7 +12,9 @@
              A gum or flavor costs more than d.Coins? Blow and sell bubbles
              until the balance covers it, then buy once.
              When tutorial-7 is complete the engine stops by itself.
-     Self-test (v105, Debug tab): one tap runs the checks and
+     Self-test (v106, Debug tab): forward declarations added so
+             the report reads the real egg finder, list, teleport
+             target and Pickups. One tap runs the checks and
              auto-copies the report. v104 put the report function
              after its button, so the tap failed; v105 declares
              it before the Debug tab. Checks hatch
@@ -527,11 +529,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v105/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v106/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 105
+local YEON_VERSION = 106
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1856,6 +1858,13 @@ local webStatus = new("TextLabel", {
 -- sends a remote, moves the player, or changes a setting. The
 -- egg travel check resolves the spawn and looks for the egg
 -- model only. Safe to run any time.
+-- Forward declarations: the self-test (line ~1860) sits before the
+-- egg finder/list, teleport target and Pickups. Without these the
+-- report body would read those names as globals (nil) - same bug
+-- class as v104. Each real definition below assigns its own name.
+local here, findEggByName, eggDefCost, eggLiveNames, eggLiveHas, eggIslandName, eggTeleportTarget
+local Pickups
+local EggLive
 local function stNum(n) local ok, t = pcall(function() return fmtNum(n) end) return ok and t or tostring(n) end
 local function stCount(t) local n = 0 if type(t) == "table" then for _ in pairs(t) do n += 1 end end return n end
 local function stFull(inst) local ok, t = pcall(function() return inst:GetFullName() end) return ok and t or "?" end
@@ -2159,7 +2168,7 @@ local function goTo(pos, up)
     if up == nil then return park(target) end
     return park(target + Vector3.new(0, tonumber(up) or 3, 0))
 end
-local function here()
+function here()
     local char = LP.Character
     if char and char.PrimaryPart then
         local ok, p = pcall(function() return char:GetPivot().Position end)
@@ -2268,7 +2277,7 @@ end
 -- scan at most every 8 s. No substring or descendant-name scan, so
 -- a prop can never pass for an egg. A found model is cached.
 local EggFindCache = {}
-local function findEggByName(name)
+function findEggByName(name)
     if type(name) ~= "string" or name == "" then return nil end
     local c = EggFindCache[name]
     if c and c.Parent then return c end
@@ -2327,11 +2336,11 @@ end
 -- the player can pay its readable cost and its island/world is
 -- unlocked. A def with no readable cost stays on the list (the
 -- server decides). Eggs not in the defs never show.
-local EggLive = { names = nil, at = 0, sig = "", defs = nil }
+EggLive = { names = nil, at = 0, sig = "", defs = nil }
 -- Game cost shape only (same reader itemCost uses): a table with
 -- Type Currency, or a plain number (Coins). Amount may be the price
 -- for one, or a Stacks table of prices; the total is the sum.
-local function eggDefCost(def)
+function eggDefCost(def)
     if type(def) ~= "table" then return nil, nil, nil end
     local c = def.Cost
     local total, cur = nil, nil
@@ -2353,7 +2362,7 @@ local function eggDefCost(def)
     end
     return total, cur, c
 end
-local function eggLiveNames()
+function eggLiveNames()
     local now = os.clock()
     if EggLive.names and now - EggLive.at < 30 then return EggLive.names end
     local d = playerData()
@@ -2402,7 +2411,7 @@ local function eggLiveNames()
 end
 -- v99: "live" means the name is in the def-driven list. No model
 -- scan here; the finder (findEggByName) does the exact model work.
-local function eggLiveHas(name)
+function eggLiveHas(name)
     if type(name) ~= "string" or name == "" then return false end
     for _, n in ipairs(eggLiveNames()) do if n == name then return true end end
     return false
@@ -2662,7 +2671,7 @@ local function climbNeed(area)
     return nil
 end
 
-local function eggIslandName(eggName)
+function eggIslandName(eggName)
     local ok, defs = pcall(function() return require(RS.Shared.Data.Eggs) end)
     if ok and type(defs) == "table" then
         local def = defs[eggName]
@@ -4778,7 +4787,7 @@ end
 -- The spawn part the game's own Teleport needs for this egg (v102,
 -- reference goTo targets): island spawn, else world spawn, else the
 -- Christmas event spawn. nil when no part exists here.
-local function eggTeleportTarget(eggName)
+function eggTeleportTarget(eggName)
     local isl, w = eggIslandName(eggName)
     local info = EGG_INFO[eggName]
     if not isl and info then isl, w = info[2], info[1] end
@@ -5049,7 +5058,7 @@ end
 --    errors every frame), so nothing stays drawn on the ground.
 -- Both switches (AutoPickups coins/gems, AutoIceShards) run this one
 -- collector. The hatch hold releases when the models are stripped.
-local Pickups = {
+Pickups = {
     queue = {}, qn = 0, sentIds = {}, sent = 0, got = 0, known = {}, gifts = {},
     shapes = {}, removed = 0, stripped = 0, roots = {}, cachedRemote = nil,
     hidden = nil, scanAt = 0,
