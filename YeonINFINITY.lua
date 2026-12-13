@@ -354,6 +354,13 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v136: "hatch refused" split into its three real
+             cases (Astra check). Not enough money now says
+             that. A reply with no pets now says that. No
+             reply in 2 s now says "hatch unconfirmed" and
+             checks the pet count. If pets rose, the hatch
+             worked and only the reply was late. The wait
+             label no longer says refused.
              v134: Infinity Chest is VIP only. At load the
              script checks the 50% OFF VIP game pass
              (1110079647) once with MarketplaceService.
@@ -765,7 +772,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 135
+local YEON_VERSION = 136
 
 local Bot = { running = false, LightingSvc = game:GetService("Lighting"), RunSvc = game:GetService("RunService"), given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -6439,14 +6446,28 @@ local function hatch(egg, eggName)
         if needAmt and bal ~= nil then
             local afford = math.floor(bal / needAmt)
             if afford < 1 then
-                return false, ("not enough %s for 1 hatch (need %d, have %s) - not counted"):format(
+                return false, ("not enough %s for 1 hatch (need %d, have %s)"):format(
                     tostring(needCur), needAmt, fmtNum(bal))
             end
             count = math.min(count, afford)
         end
+        -- v136 pet-count proof (Astra check): when no reply
+        -- comes in 2 s, count pets in LocalData before and
+        -- after. A rise proves the hatch worked and only
+        -- the reply was late; no rise stays unconfirmed.
+        local function petCount()
+            local dPc = playerData()
+            if type(dPc) ~= "table" then return nil end
+            local petsPc = dPc.Pets
+            if type(petsPc) ~= "table" then return nil end
+            local nPc = 0
+            for _ in pairs(petsPc) do nPc += 1 end
+            return nPc
+        end
         local function trySend(nSend)
             local beforeAt = Bot.hatchLast.at or 0
             if not Bot.botLive() then return nil end
+            local petBefore = petCount()
             local okS = pcall(function() remoteEvent:FireServer("HatchEgg", eggName, nSend) end)
             if not okS then return "send failed" end
             local t0 = os.clock()
@@ -6454,28 +6475,59 @@ local function hatch(egg, eggName)
                 if (Bot.hatchLast.at or 0) > beforeAt then
                     local n = #(Bot.hatchLast.pets or {})
                     if n > 0 then return n end
-                    return "payload with no pets - not counted"
+                    local petAfter1 = petCount()
+                    if petBefore ~= nil and petAfter1 ~= nil and petAfter1 > petBefore then
+                        return "UNCONFIRMED-REPLY-" .. tostring(petAfter1 - petBefore)
+                    end
+                    return "REPLY-NO-PETS"
                 end
                 task.wait(0.05)
             end
-            return "no pet payload - not counted"
+            local petAfter = petCount()
+            if petBefore ~= nil and petAfter ~= nil and petAfter > petBefore then
+                return "UNCONFIRMED-REPLY-" .. tostring(petAfter - petBefore)
+            end
+            local petNote = ""
+            if petBefore ~= nil and petAfter ~= nil then
+                petNote = (" | pets %d -> %d"):format(petBefore, petAfter)
+            end
+            return "UNCONFIRMED-NONE" .. petNote
         end
         local r1 = trySend(count)
         if type(r1) == "number" then return true, r1 end
         if r1 == nil then return false, "stopped" end
-        if r1 == "no pet payload - not counted" and count > 1 then
+        local function unconf(r, sentN)
+            local proved = type(r) == "string" and r:sub(1, 18) == "UNCONFIRMED-REPLY-"
+            local nP = proved and tonumber(r:sub(19)) or nil
+            local base = proved and ("hatch unconfirmed (reply late; pet count +%d - hatch worked, not counted)"):format(nP or 0)
+                or "hatch unconfirmed (no reply in 2s - not counted)"
+            if type(r) == "string" and r:find(" -> ", 1, true) then
+                base = base .. r:sub(r:find(" -> ", 1, true) - 6)
+            end
+            if needAmt and bal ~= nil then
+                base = base .. (" (sent x%d; %d %s each, have %s)"):format(sentN, needAmt, tostring(needCur), fmtNum(bal))
+            else
+                base = base .. (" (sent x%d)"):format(sentN)
+            end
+            return base
+        end
+        if type(r1) == "string" and r1:sub(1, 11) == "UNCONFIRMED" and count > 1 then
             local r2 = trySend(1)
             if type(r2) == "number" then return true, r2 end
             if r2 == nil then return false, "stopped" end
-            if needAmt and bal ~= nil then
-                return false, ("%s (sent x1 after x%d refused; %d %s each, have %s) - not counted"):format(
-                    tostring(r2), count, needAmt, tostring(needCur), fmtNum(bal))
+            if type(r2) == "string" and r2:sub(1, 11) == "UNCONFIRMED" then
+                return false, unconf(r2, 1) .. " (x1 retry after bulk unconfirmed)"
             end
-            return false, tostring(r2) .. " (sent x1 after bulk refused) - not counted"
+            return false, tostring(r2) .. " (sent x1 after bulk unconfirmed) - not counted"
         end
-        if needAmt and bal ~= nil and r1 == "no pet payload - not counted" then
-            return false, ("%s (sent x%d; %d %s each, have %s) - not counted"):format(
-                tostring(r1), count, needAmt, tostring(needCur), fmtNum(bal))
+        if type(r1) == "string" and r1:sub(1, 11) == "UNCONFIRMED" then
+            return false, unconf(r1, count)
+        end
+        if r1 == "REPLY-NO-PETS" then
+            if needAmt and bal ~= nil then
+                return false, ("reply with no pets (sent x%d; %d %s each, have %s) - not counted"):format(count, needAmt, tostring(needCur), fmtNum(bal))
+            end
+            return false, ("reply with no pets (sent x%d) - not counted"):format(count)
         end
         return false, r1
     end
@@ -6586,7 +6638,7 @@ local function hatchLoopStep()
     -- refire every HatchDelay seconds. Streak waits: 2 s, 5 s,
     -- 15 s, then 30 s. One proven batch resets the streak below.
     if CFG.FastHatch and CFG.HatchFailBackoff and os.clock() < (Bot.hatchState.failUntil or 0) then
-        if eggLbl then eggLbl.Text = "egg: hatch refused - waiting " .. tostring(math.max(1, math.ceil(Bot.hatchState.failUntil - os.clock()))) .. "s" end
+        if eggLbl then eggLbl.Text = "egg: hatch unconfirmed - waiting " .. tostring(math.max(1, math.ceil(Bot.hatchState.failUntil - os.clock()))) .. "s" end
         return 0.5
     end
     -- v102 portal pause (reference): a >150-stud jump since the last
@@ -6670,7 +6722,8 @@ local function hatchLoopStep()
     -- not-counted payload failures back off; a teleport failure
     -- retries on the normal 1 s pass.
     if CFG.FastHatch and CFG.HatchFailBackoff and type(n) == "string"
-        and n:find("not counted", 1, true) then
+        and (n:find("not counted", 1, true) or n:find("hatch unconfirmed", 1, true)
+            or n:find("not enough", 1, true)) then
         local st = Bot.hatchState
         st.failN = (st.failN or 0) + 1
         local waits = { 2, 5, 15, 30 }
