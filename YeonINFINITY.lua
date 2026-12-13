@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v71 - admin panel
+--[[ BGSI | YeonINFINITY v72 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -275,11 +275,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v71/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v72/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 71
+local YEON_VERSION = 72
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -4772,9 +4772,17 @@ function Bot.claimChests()
                 local spendCap = math.min(limit, have, c.burst)
                 local isObby = (c.cfg == "KeyObbyEasy" or c.cfg == "KeyObbyMedium"
                     or c.cfg == "KeyObbyHard")
+                -- Rift chests have their own remote (v72). Studio
+                -- source, StarterPlayerScripts.ClientScript, updateRift
+                -- -> openChest: root must be within 10 studs of the
+                -- renamed Prompt part, key must cover the cost, then
+                -- FireServer("UnlockRiftChest", <rift key>, multi).
+                -- ClaimChest is never used for a rift chest.
+                local isRiftChest = (c.riftkey ~= nil and riftGated == true)
                 local callArg = c.riftkey or c.name
                 local callDesc = ("ClaimChest(%s)"):format(callArg)
                 if isObby then callDesc = "ClaimObbyChest(false)" end
+                if isRiftChest then callDesc = ("UnlockRiftChest(%s, false)"):format(callArg) end
                 -- PROOF LOOP (v54): one send at a time. Log the
                 -- state BEFORE, walk+wait, send ONE, re-read the
                 -- key count. Repeat only after a spent key proves
@@ -4826,15 +4834,22 @@ function Bot.claimChests()
                     end
                     local dist = chestGoTo(inst)
                     log(("key chest proof %s step %d AFTER WALK | dist=%s"):format(c.name, step, dist ~= nil and tostring(math.floor(dist)) or "?"))
-                    if dist == nil or dist > 20 then
-                        log(("key chest REJECT %s | dist %s > 20 (prompt range) - not sent"):format(c.name, dist ~= nil and tostring(math.floor(dist)) or "?"))
+                    -- Rifts: the game's own check is > 10 studs from
+                    -- the Prompt part, so the gate is 10, not 20.
+                    local maxD = isRiftChest and 10 or 20
+                    if dist == nil or dist > maxD then
+                        log(("key chest REJECT %s | dist %s > %d (%s range) - not sent"):format(c.name, dist ~= nil and tostring(math.floor(dist)) or "?", maxD, isRiftChest and "rift prompt" or "prompt"))
                         break
                     end
                     -- Press the chest's own prompt first (v70). The
                     -- server listener sits behind that prompt, so a
                     -- press is the real open path. A spent key means
                     -- the server already opened it: skip the remotes.
-                    local pressHow = chestPress(inst, c.name)
+                    -- A rift prompt only opens the pool viewer; the
+                    -- open itself is the remote below, so skip the
+                    -- press there and save the move lock.
+                    local pressHow = nil
+                    if not isRiftChest then pressHow = chestPress(inst, c.name) end
                     if pressHow then
                         log(("key chest proof %s step %d PRESS via %s"):format(c.name, step, pressHow))
                         local pressedSpent = nil
@@ -4861,6 +4876,9 @@ function Bot.claimChests()
                     local sentOne = false
                     if isObby then
                         sentOne = fire("ClaimObbyChest", false)
+                    elseif isRiftChest then
+                        -- Exact call the game makes: rift key, multi=false.
+                        sentOne = fire("UnlockRiftChest", callArg, false)
                     else
                         -- Rift chests open from the prompt on the
                         -- spawned model's "Chest" part, so the
@@ -4891,7 +4909,26 @@ function Bot.claimChests()
                             break
                         end
                     end
-                    if spentIn == nil and not isObby and c.riftkey and callArg == c.riftkey then
+                    if spentIn == nil and isRiftChest then
+                        log(("key chest proof %s step %d NO SPEND with UnlockRiftChest(%s, false) - retry with multi=true"):format(c.name, step, callArg))
+                        Bot.moveUntil = os.clock() + 10 Bot.moveOwner = "chest"
+                        local sentMulti = fire("UnlockRiftChest", callArg, true)
+                        Bot.moveUntil = os.clock() + 10 Bot.moveOwner = "chest"
+                        log(("key chest proof %s step %d SENT via UnlockRiftChest(%s, true) | fireOk=%s"):format(c.name, step, callArg, tostring(sentMulti)))
+                        if sentMulti then
+                            for _ = 1, 8 do
+                                task.wait(0.4)
+                                if dead() then break end
+                                if Bot.moveOwner == "chest" then Bot.moveUntil = os.clock() + 10 end
+                                local nowK = chestKeyCount(c)
+                                if type(nowK) == "number" and nowK < keysBefore then
+                                    spentIn = keysBefore - nowK
+                                    keysBefore = nowK
+                                    break
+                                end
+                            end
+                        end
+                    elseif spentIn == nil and not isObby and c.riftkey and callArg == c.riftkey then
                         log(("key chest proof %s step %d NO SPEND with key %s - retry once with display name"):format(c.name, step, callArg))
                         callArg = c.name
                         callDesc = ("ClaimChest(%s)"):format(callArg)
@@ -4912,7 +4949,7 @@ function Bot.claimChests()
                             end
                         end
                     end
-                    if spentIn == nil and not isObby then
+                    if spentIn == nil and not isObby and not isRiftChest then
                         log(("key chest proof %s step %d NO SPEND with key and display name - third attempt ClaimChest(%s, true)"):format(c.name, step, c.name))
                         Bot.moveUntil = os.clock() + 10 Bot.moveOwner = "chest"
                         local sentThree = fire("ClaimChest", c.name, true)
@@ -4935,7 +4972,10 @@ function Bot.claimChests()
                     if spentIn == nil then
                         local ra2 = chestReadyAt(c.name)
                         local cd2 = ra2 ~= nil and ("cdLeft=" .. math.max(0, math.floor(ra2 - chestNow()))) or "cd=none"
-                        log(("key chest REJECT %s | no key spent | keys still %s | %s | tried %s%s%s at dist %s"):format(c.name, tostring(keysBefore), cd2, tostring(c.riftkey), c.riftkey and (" then " .. c.name) or "", (not isObby) and (" then " .. c.name .. " with true") or "", tostring(math.floor(dist))))
+                        local triedTxt = ("ClaimChest(%s) then (%s) then (%s, true)"):format(tostring(c.riftkey), c.name, c.name)
+                        if isObby then triedTxt = "ClaimObbyChest(false)" end
+                        if isRiftChest then triedTxt = ("UnlockRiftChest(%s, false) then (%s, true)"):format(callArg, callArg) end
+                        log(("key chest REJECT %s | no key spent | keys still %s | %s | tried %s at dist %s"):format(c.name, tostring(keysBefore), cd2, triedTxt, tostring(math.floor(dist))))
                         break
                     end
                     opened = opened + 1
