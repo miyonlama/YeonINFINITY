@@ -342,6 +342,10 @@
              DECREASED, a press that does not spend shows UNCONFIRMED
              and sends nothing more that step. One spend action per
              step stays the rule.
+             v124: Infinite fallback backoff. Repeated
+             fallback failures wait 60s, 120s, 300s, 600s,
+             1800s, then 3600s max. A proven claim resets
+             the wait. The wait blocks fallback sends only.
              v123: Infinite fallback. If the segment
              read fails in Infinite mode, the pass marks
              one tier ready and tries one ClaimSeason per
@@ -647,11 +651,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v123/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v124/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 123
+local YEON_VERSION = 124
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1296,7 +1300,7 @@ local activeName
 local Rw = { claimed = 0, sent = {}, tries = {}, miles = {}, mileCount = 0, check = nil,
              dailyAt = 0, playAt = 0, playGave = 0,
              passAt = 0, chalAt = 0, passGave = 0, chalDone = 0, labelAt = 0,
-             passBlock = nil, passBlockAt = 0 }
+             passBlock = nil, passBlockAt = 0, passFbFail = 0, passFbAt = 0 }
 
 local function makePage()
     local page = new("ScrollingFrame", {
@@ -5301,6 +5305,9 @@ function Bot.claimPass()
             local beforeReady = curInfo.ready
             local beforeItems = Rw.itemsN or 0
             local isFallback = curInfo.infinite and (curInfo.infNextReq == nil)
+            -- v124: a fallback wait blocks only fallback sends. A
+            -- later known-requirement claim is not held by it.
+            if isFallback and (Rw.passFbAt or 0) > os.clock() then break end
             local tagInf = isFallback and (" | INFINITE FALLBACK next tier " .. tostring(curInfo.infNextTier or "?") .. " needs ? (segment unreadable, one try per pass)") or (curInfo.infinite and (" | INFINITE next tier " .. tostring(curInfo.infNextTier or "?") .. " needs " .. (curInfo.infNextReq ~= nil and fmtNum(curInfo.infNextReq) or "?")) or "")
             if not fire("ClaimSeason") then
                 log("season claim send FAILED - will retry" .. tagInf)
@@ -5320,18 +5327,32 @@ function Bot.claimPass()
                 local got = after.level - beforeLevel
                 totalGot += got
                 Rw.passGave += got
+                Rw.passFbFail, Rw.passFbAt = 0, 0
                 log(("season claimed x%d tier(s) via ClaimSeason | points %s | level %d/%d%s"):format(got, fmtNum(after.points), after.level, after.final, after.infinite and " | INFINITE" or ""))
                 if not after.infinite or isFallback then break end
             elseif (Rw.itemsN or 0) > beforeItems then
                 -- A tier paid out even if the level field did not move.
                 totalGot += 1
                 Rw.passGave += 1
+                Rw.passFbFail, Rw.passFbAt = 0, 0
                 log(("season tier PAID (ItemsReceived) | level %d | %d tier(s) still ready%s"):format(
                     (after and after.season and after.level) or beforeLevel, (after and after.season and after.ready) or 0, after and after.infinite and " | INFINITE" or ""))
                 if not (after and after.infinite) or isFallback then break end
             else
-                log(("season claim FAILED: ClaimSeason no (%d ready, no reward back) - will retry in 60s%s"):format(beforeReady, tagInf))
-                Rw.passAt = os.clock() + 60
+                if isFallback then
+                    -- v124: growing backoff for repeated fallback
+                    -- failures: 60s, 120s, 300s, 600s, 1800s, then
+                    -- 3600s max. A proven claim resets the count.
+                    Rw.passFbFail = (Rw.passFbFail or 0) + 1
+                    local fbWaits = { 60, 120, 300, 600, 1800, 3600 }
+                    local fbWait = fbWaits[math.min(Rw.passFbFail, #fbWaits)]
+                    log(("season claim FAILED: ClaimSeason no (%d ready, no reward back) - will retry in %ds (fallback fail #%d, backoff grows, resets on a proven claim)%s"):format(beforeReady, fbWait, Rw.passFbFail, tagInf))
+                    Rw.passFbAt = os.clock() + fbWait
+                    Rw.passAt = os.clock() + 8
+                else
+                    log(("season claim FAILED: ClaimSeason no (%d ready, no reward back) - will retry in 60s%s"):format(beforeReady, tagInf))
+                    Rw.passAt = os.clock() + 60
+                end
                 return
             end
         end
