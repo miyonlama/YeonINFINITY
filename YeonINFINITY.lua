@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v102 - admin panel
+--[[ BGSI | YeonINFINITY v103 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -102,6 +102,9 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v103: hatch travel now logs the teleport spawn chosen
+             for the picked egg and whether the egg model was found
+             after travel, so a failed travel shows where it failed.
              v102: hatch rebuilt on the reference travel path. The
              old travel client-moved to a computed stand point; if
              the egg island was not loaded there was no point at
@@ -516,11 +519,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v102/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v103/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 102
+local YEON_VERSION = 103
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -4745,12 +4748,16 @@ local function hatchGoToEgg()
                 return false, "travelling to " .. CFG.EggName
             end
             Bot.hatchState.travelAt = now
-            fire("Teleport", target:GetFullName())
+            local spawnName = "?"
+            pcall(function() spawnName = target:GetFullName() end)
+            local sent = fire("Teleport", target:GetFullName())
             task.wait(2.5)
             EggFindCache[CFG.EggName] = nil
             EggFindCache._scanAt = -100
             Bot._eggMissName, Bot._eggMissAt = nil, 0
             m = findEggByName(CFG.EggName)
+            log(("hatch travel: egg=%s | spawn=%s | sent=%s | model after travel=%s"):format(
+                tostring(CFG.EggName), spawnName, tostring(sent), m and "found" or "NOT FOUND"))
         end
     end
     if not m then return false, "egg not loaded: go near it once" end
