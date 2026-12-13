@@ -102,6 +102,10 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v90: Onboarding tab gets "USE ALL CODES (55)". It sends
+             InvokeServer("RedeemCode", code) once per known code, 0.6 s
+             apart, like the reference script. Used or expired codes are
+             refused by the game; its own popup says which ones worked.
              v89: Onboarding tab gets "UNLOCK + VISIT WORLD 2/3". It
              goes to Zen, presses the portal prompt or Pay button, waits
              for AreasUnlocked[world], then teleports to every island of
@@ -384,11 +388,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v89/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v90/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 89
+local YEON_VERSION = 90
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -1258,6 +1262,19 @@ worldThreeBtn = button(onbPage, "UNLOCK + VISIT WORLD 3 (2.5B COINS)", COL.btn, 
     task.spawn(function() pcall(Bot.worldUnlock, "Seven Seas") end)
 end)
 Bot.worldLbl = worldLbl
+spacer(onbPage, 2)
+caption(onbPage, "CODES")
+local codesLbl = infoLabel(onbPage, "codes: not tried", 34)
+codesBtn = button(onbPage, ("USE ALL CODES (%d)"):format(55), COL.btn, function()
+    if dead() then return end
+    task.spawn(function()
+        pcall(Bot.useCodes, function(text)
+            if codesLbl then codesLbl.Text = text end
+        end)
+        if codesLbl and Bot.codes and Bot.codes.note then codesLbl.Text = Bot.codes.note end
+    end)
+end)
+Bot.codesLbl = codesLbl
 local onbLogBtn = button(onbPage, "SHOW STATE IN LOG", COL.btn, function() end)
 
 -- Main
@@ -6066,6 +6083,68 @@ function Bot.worldUnlock(worldName)
     log(("worlds: server passed the unlock for %s - visiting every island"):format(worldName))
     Bot.worldVisit(worldName)
     fin()
+    return true
+end
+
+----------------------------------------------------------------------- codes
+-- v90: Onboarding tab button "USE ALL CODES". Calls copied from the
+-- reference script's redeemAll (PlaceVersion 10774): one
+-- InvokeServer("RedeemCode", code) per code, 0.6 s apart. Used or expired
+-- codes are refused by the server, so the game's own popup is the proof.
+-- A send with no error only means "sent".
+local REDEEM_CODES = {
+    "Halloween2026", "600M", "summer", "anniversary", "spring", "flowers", "valentine", "hell", "heaven", "circus",
+    "2xinfinity", "elf", "christmas", "jolly", "sorryshutdown", "ogbgs", "maidnert", "ripsoulofplant", "adminabuse",
+    "obby", "fishfix", "halloween", "cornmaze", "superpuff", "autumn", "retroslop", "bugfix", "plasma", "season6",
+    "milestones", "season7", "update16", "onemorebonus", "update15", "world3", "fishe", "update13", "update12",
+    "update11", "update10", "update9", "update8", "update7", "update6", "update5", "update4", "update3",
+    "sylentlyssorry", "update2", "easter", "lucky", "release", "throwback", "7egg7", "update19",
+}
+
+Bot.codes = Bot.codes or { running = false, sent = 0, total = #REDEEM_CODES, note = "codes: not tried" }
+
+function Bot.useCodes(onLine)
+    local C = Bot.codes
+    if C.running then
+        log("codes: a pass is already running")
+        return false
+    end
+    if dead() then
+        C.note = "codes: stopped (dead)"
+        return false
+    end
+    local canInvoke = netModule and type(netModule.InvokeServer) == "function"
+    if not canInvoke and not remoteEvent then
+        C.note = "codes: no remote - nothing sent"
+        log("codes: " .. C.note)
+        return false
+    end
+    C.running, C.sent = true, 0
+    C.note = ("codes: 0/%d"):format(C.total)
+    log(("codes: sending %d codes - the game's own popup says which ones worked"):format(C.total))
+    for i, code in ipairs(REDEEM_CODES) do
+        if dead() then
+            C.running = false
+            C.note = ("codes: stopped at %d/%d (dead)"):format(i - 1, C.total)
+            log("codes: " .. C.note)
+            return false
+        end
+        local ok
+        if canInvoke then
+            ok = pcall(function() netModule:InvokeServer("RedeemCode", code) end)
+        else
+            ok = fire("RedeemCode", code)
+        end
+        if ok then C.sent = C.sent + 1 end
+        C.note = ("codes: %d/%d sent, last %s"):format(i, C.total, code)
+        if onLine then pcall(onLine, C.note) end
+        if i % 5 == 0 or i == C.total then log("codes: " .. C.note) end
+        task.wait(0.6)
+    end
+    C.running = false
+    C.note = ("codes: sent %d/%d - check the game popup"):format(C.sent, C.total)
+    log("codes: " .. C.note)
+    if onLine then pcall(onLine, C.note) end
     return true
 end
 
