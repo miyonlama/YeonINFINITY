@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v109 - admin panel
+--[[ BGSI | YeonINFINITY v110 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -145,6 +145,14 @@
              area folder in Workspace and its Spawn is the
              Teleport target. The self-test shows the event area
              and spawn it resolved.
+             v110: event-area lookup also checks the known event
+             eggs' home areas by name, and the self-test says
+             "NO AREA FOUND" when no folder matches instead of
+             printing the def's event string. New "top-level
+             areas" line lists the area folders loaded in
+             Workspace, so the next report names the real area.
+             (v109 read its own EGG_INFO table before that table
+             is declared, so the home check always missed.)
              v101: one pickup release watcher (started once, not one
              thread per pass). Collected ids are also dropped from
              the game's own pickup table when it can be found
@@ -547,11 +555,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v109/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v110/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 109
+local YEON_VERSION = 110
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1925,8 +1933,19 @@ local function selfTestReport()
     -- reads here are lookup-only; nothing moves or sends.
     local evPart = eggEventArea(CFG.EggName)
     local evSpawn = evPart and evPart:FindFirstChild("Spawn", true)
-    line("egg event area", evPart and stFull(evPart) or (def and type(def.Event) == "string" and def.Event or "-"))
+    -- v110: when no area folder matches, say so plainly (the v109
+    -- line printed the def's event string, which read like a hit).
+    -- Also list the top-level area folders actually loaded, so
+    -- the next report names the real area even when the matching
+    -- guessed wrong. Lookup only; nothing moves or sends.
+    line("egg event area", evPart and stFull(evPart) or "NO AREA FOUND")
     line("event spawn", evSpawn and stFull(evSpawn) or "NONE FOUND")
+    local areaNames = {}
+    for _, c in ipairs(WS:GetChildren()) do
+        if c:IsA("Folder") or c:IsA("Model") then areaNames[#areaNames + 1] = c.Name end
+    end
+    table.sort(areaNames)
+    line("top-level areas", #areaNames > 0 and table.concat(areaNames, ", "):sub(1, 700) or "none readable")
     local tgt = eggTeleportTarget(CFG.EggName)
     line("teleport spawn", tgt and stFull(tgt) or "NONE FOUND")
     local m = findEggByName(CFG.EggName)
@@ -2800,8 +2819,15 @@ function eggEventArea(eggName)
         local def = defs[eggName]
         if type(def.Event) == "string" and def.Event ~= "" then evId = def.Event end
     end
-    local info = EGG_INFO and EGG_INFO[eggName]
-    local home = info and info[1]
+    -- EGG_INFO is declared far below this function (line ~4885);
+    -- reading it here captures a nil global. The known event
+    -- eggs and their home areas are spelled out instead (v110,
+    -- the v109 Hollygala self-test missed its own home area).
+    local homes = {
+        ["Santa Egg"] = "Christmas26", ["Starlight Egg"] = "Christmas26",
+        ["Hollygala Egg"] = "Christmas26", ["Northern Egg"] = "Christmas26",
+    }
+    local home = homes[eggName]
     if not evId and not home then return nil end
     local needles = {}
     if evId then
