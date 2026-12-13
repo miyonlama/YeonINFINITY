@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v101 - admin panel
+--[[ BGSI | YeonINFINITY v102 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -102,6 +102,18 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v102: hatch rebuilt on the reference travel path. The
+             old travel client-moved to a computed stand point; if
+             the egg island was not loaded there was no point at
+             all, so the loop sat on 'no egg' forever. Now: if the
+             egg model is missing or over 300 studs away, the script
+             sends the game's Teleport to the egg island/world/
+             event spawn, waits 2.5 s, clears the finder caches and
+             looks again (reference goTo). Own travel clears the
+             15 s portal pause. The egg picker is now a dropdown
+             (Prev/Next gone); it never overwrites the saved egg,
+             and an egg with an unreadable balance currency stays
+             listed. Hatch counting stays strict payload-only.
              v101: one pickup release watcher (started once, not one
              thread per pass). Collected ids are also dropped from
              the game's own pickup table when it can be found
@@ -504,11 +516,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v101/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v102/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 101
+local YEON_VERSION = 102
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1507,15 +1519,48 @@ addTab("Hatch")
 local hatchPage = Tab.Hatch.page
 hatchToggle = row(hatchPage, "Hatch eggs", CFG.Hatch, function(v) CFG.Hatch = v; Bot.saveSettings() end)
 spacer(hatchPage, 4)
-caption(hatchPage, "EGG (LIVE LIST)")
+caption(hatchPage, "EGG (DROPDOWN - LIVE LIST)")
+-- v102 dropdown: header button shows the picked egg; tapping it opens
+-- the live list under it. Picking saves the egg and closes the list.
+local eggDropFrame = card(hatchPage, 34)
+local eggDropBtn = new("TextButton", {
+    Size = UDim2.new(1, -8, 0, 30),
+    Position = UDim2.fromOffset(4, 2),
+    BackgroundColor3 = COL.btn,
+    Text = "Egg: reading game data...",
+    TextColor3 = COL.text,
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+    BorderSizePixel = 0,
+    ZIndex = 13,
+    AutoButtonColor = false,
+}, eggDropFrame)
+corner(eggDropBtn, 6)
+local eggDropList = new("ScrollingFrame", {
+    Size = UDim2.new(1, -8, 0, 150),
+    Position = UDim2.fromOffset(4, 36),
+    BackgroundColor3 = COL.bg,
+    BorderSizePixel = 0,
+    ScrollBarThickness = 4,
+    CanvasSize = UDim2.new(0, 0, 0, 0),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    Visible = false,
+    ZIndex = 13,
+}, eggDropFrame)
+new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, eggDropList)
+new("UIPadding", { PaddingBottom = UDim.new(0, 6) }, eggDropList)
 local eggPickLbl = infoLabel(hatchPage, "egg list: reading game data...", 30)
-local eggPickPrev = button(hatchPage, "< PREV EGG", COL.btn, function()
-    if Bot.eggPrev then Bot.eggPrev() end
-end)
-local eggPickNext = button(hatchPage, "NEXT EGG >", COL.btn, function()
-    if Bot.eggNext then Bot.eggNext() end
-end)
 Bot.eggPickLbl = eggPickLbl
+Bot.eggDropBtn = eggDropBtn
+Bot.eggDropFrame = eggDropFrame
+Bot.eggDropList = eggDropList
+Bot.eggDropOpen = false
+eggDropBtn.MouseButton1Click:Connect(function()
+    if dead() then return end
+    Bot.eggDropOpen = not Bot.eggDropOpen
+    eggDropList.Visible = Bot.eggDropOpen
+    eggDropFrame.Size = UDim2.new(1, -4, 0, Bot.eggDropOpen and 192 or 34)
+end)
 row(hatchPage, "Go to egg (off = hatch only when already at the egg)", CFG.HatchGoTo, function(v)
     CFG.HatchGoTo = v; Bot.saveSettings()
 end)
@@ -2226,13 +2271,14 @@ local function eggLiveNames()
     local now = os.clock()
     if EggLive.names and now - EggLive.at < 30 then return EggLive.names end
     local d = playerData()
-    local bal = {}
+    local bal, balN = {}, {}
+    local function normCur(s) return tostring(s):lower():gsub("[%s_%-]", "") end
     if type(d) == "table" then
         for k, v in pairs(d) do
             if type(k) == "string" then
                 if type(v) == "table" then v = v.Amount end
                 local n = tonumber(v)
-                if n and n > 0 then bal[k] = n end
+                if n and n > 0 then bal[k] = n balN[normCur(k)] = n end
             end
         end
     end
@@ -2244,7 +2290,10 @@ local function eggLiveNames()
         for name, def in pairs(defs) do
             if type(name) == "string" and type(def) == "table" then
                 local amt, cur = eggDefCost(def)
-                local afford = (amt == nil) or (bal[cur] ~= nil and bal[cur] >= amt)
+                local balVal = bal[cur] or (cur and balN[normCur(cur)]) or nil
+                -- known balance too small hides the egg; an unknown
+                -- currency name keeps it listed (the server decides).
+                local afford = (amt == nil) or (balVal == nil) or (balVal >= amt)
                 local isl = def.Island
                 if type(isl) ~= "string" or isl == "" then isl = def.Area end
                 if type(isl) ~= "string" or isl == "" then isl = nil end
@@ -2273,18 +2322,14 @@ local function eggLiveHas(name)
     return false
 end
 
--- v93 picker: prev/next walk the live list; the label always shows
--- the real count, so the UI can never drift from game data.
+-- v102 picker: a dropdown over the live list. The saved egg is never
+-- overwritten: when it is not in the live list it stays picked, heads
+-- the dropdown, and the label says so. Options rebuild only when the
+-- list or the pick changes.
 function Bot.eggPickRefresh()
-    if not Bot.eggPickLbl then return end
     local names = eggLiveNames()
     local idx = nil
     for i, n in ipairs(names) do if n == CFG.EggName then idx = i break end end
-    if not idx and #names > 0 then
-        CFG.EggName = names[1]
-        idx = 1
-        Bot.saveSettings()
-    end
     local costTxt = ""
     if type(EggLive.defs) == "table" and type(EggLive.defs[CFG.EggName]) == "table" then
         local amt, cur, craw = eggDefCost(EggLive.defs[CFG.EggName])
@@ -2293,24 +2338,56 @@ function Bot.eggPickRefresh()
             costTxt = (" | cost %s %s%s"):format(fmtNum(amt), cur or "Coins", stacked and " (all)" or "")
         end
     end
-    Bot.eggPickLbl.Text = ("egg %d/%d: %s%s"):format(idx or 0, #names, CFG.EggName, costTxt)
+    if Bot.eggPickLbl then
+        if idx then
+            Bot.eggPickLbl.Text = ("egg %d/%d: %s%s"):format(idx, #names, CFG.EggName, costTxt)
+        else
+            Bot.eggPickLbl.Text = ("egg: %s%s | not in live list (%d live)"):format(CFG.EggName, costTxt, #names)
+        end
+    end
+    if Bot.eggDropBtn then
+        Bot.eggDropBtn.Text = ("Egg: %s  [%d/%d]  %s"):format(CFG.EggName, idx or 0, #names, Bot.eggDropOpen and "^" or "v")
+    end
+    local opts = {}
+    if not idx then opts[#opts + 1] = CFG.EggName end
+    for _, n in ipairs(names) do opts[#opts + 1] = n end
+    local sig = table.concat(opts, "\n")
+    if Bot.eggDropList and Bot.eggDropSig ~= sig then
+        Bot.eggDropSig = sig
+        for _, c in ipairs(Bot.eggDropList:GetChildren()) do c:Destroy() end
+        new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, Bot.eggDropList)
+        for _, n in ipairs(opts) do
+            local nm = n
+            local b = new("TextButton", {
+                Size = UDim2.new(1, -6, 0, 26),
+                BackgroundColor3 = COL.panel,
+                Text = "  " .. nm,
+                TextColor3 = COL.text,
+                Font = Enum.Font.Gotham,
+                TextSize = 12,
+                TextXAlignment = Enum.TextXAlignment.Left,
+                BorderSizePixel = 0,
+                ZIndex = 14,
+                AutoButtonColor = false,
+            }, Bot.eggDropList)
+            corner(b, 5)
+            b.MouseButton1Click:Connect(function()
+                if dead() then return end
+                CFG.EggName = nm
+                EggLive.at = 0
+                Bot.saveSettings()
+                Bot.eggDropOpen = false
+                if Bot.eggDropList then Bot.eggDropList.Visible = false end
+                if Bot.eggDropFrame then Bot.eggDropFrame.Size = UDim2.new(1, -4, 0, 34) end
+                local live = eggLiveNames()
+                local li = 0
+                for i, x in ipairs(live) do if x == nm then li = i break end end
+                log(("egg picked: %s (%d/%d live)"):format(nm, li, #live))
+                if Bot.eggPickRefresh then Bot.eggPickRefresh() end
+            end)
+        end
+    end
 end
-local function eggPickMove(d)
-    local names = eggLiveNames()
-    if #names == 0 then return end
-    local idx = 1
-    for i, n in ipairs(names) do if n == CFG.EggName then idx = i break end end
-    idx = idx + d
-    if idx < 1 then idx = #names end
-    if idx > #names then idx = 1 end
-    CFG.EggName = names[idx]
-    EggLive.at = 0
-    Bot.saveSettings()
-    Bot.eggPickRefresh()
-    log(("egg picked: %s (%d/%d live)"):format(CFG.EggName, idx, #names))
-end
-function Bot.eggPrev() eggPickMove(-1) end
-function Bot.eggNext() eggPickMove(1) end
 task.spawn(function()
     while true do
         if dead() then break end
@@ -4577,20 +4654,124 @@ local function hatchReady()
     return at <= nowStamp()
 end
 
+-- Reference egg travel info (world, island) for eggs whose def has
+-- no island/world fields. Def values win; this only backs them up.
+local EGG_INFO = {
+    ["Common Egg"] = { "The Overworld", nil }, ["Spotted Egg"] = { "The Overworld", nil },
+    ["Iceshard Egg"] = { "The Overworld", nil },
+    ["Spikey Egg"] = { "The Overworld", "Floating Island" },
+    ["Magma Egg"] = { "The Overworld", "Outer Space" }, ["Crystal Egg"] = { "The Overworld", "Outer Space" },
+    ["Lunar Egg"] = { "The Overworld", "Twilight" },
+    ["Void Egg"] = { "The Overworld", "The Void" }, ["Hell Egg"] = { "The Overworld", "The Void" },
+    ["Nightmare Egg"] = { "The Overworld", "The Void" },
+    ["Rainbow Egg"] = { "The Overworld", "Zen" },
+    ["Infinity Egg"] = { "The Overworld", nil },
+    ["Showman Egg"] = { "Minigame Paradise", "Dice Island" },
+    ["Mining Egg"] = { "Minigame Paradise", "Minecart Forest" },
+    ["Cyber Egg"] = { "Minigame Paradise", "Robot Factory" },
+    ["Neon Egg"] = { "Minigame Paradise", "Hyperwave Island" },
+    ["Icy Egg"] = { "Seven Seas", "Blizzard Hills" },
+    ["Vine Egg"] = { "Seven Seas", "Poison Jungle" },
+    ["Secret Egg"] = { "Seven Seas", "Poison Jungle" },
+    ["Lava Egg"] = { "Seven Seas", "Infernite Volcano" },
+    ["Atlantis Egg"] = { "Seven Seas", "Lost Atlantis" },
+    ["Classic Egg"] = { "Seven Seas", "Classic Island" },
+    ["Santa Egg"] = { "Christmas26", nil }, ["Starlight Egg"] = { "Christmas26", nil },
+    ["Hollygala Egg"] = { "Christmas26", nil }, ["Northern Egg"] = { "Christmas26", nil },
+}
+local function eggPathPart(dotted)
+    local node = WS
+    for seg in tostring(dotted):gmatch("[^%.]+") do
+        if seg ~= "Workspace" then
+            node = node and node:FindFirstChild(seg)
+            if not node then return nil end
+        end
+    end
+    return node
+end
+-- The spawn part the game's own Teleport needs for this egg (v102,
+-- reference goTo targets): island spawn, else world spawn, else the
+-- Christmas event spawn. nil when no part exists here.
+local function eggTeleportTarget(eggName)
+    local isl, w = eggIslandName(eggName)
+    local info = EGG_INFO[eggName]
+    if not isl and info then isl, w = info[2], info[1] end
+    if isl then
+        local wname = w or "The Overworld"
+        local paths = {
+            ("Worlds.%s.Islands.%s.Island.Portal.Spawn"):format(wname, isl),
+            ("Worlds.%s.Areas.%s.IslandTeleport.Spawn"):format(wname, isl),
+        }
+        for _, p in ipairs(paths) do
+            local part = eggPathPart(p)
+            if part and part:IsA("BasePart") then return part end
+        end
+        local worlds = WS:FindFirstChild("Worlds")
+        local wn = worlds and worlds:FindFirstChild(wname)
+        local holder = wn and (wn:FindFirstChild("Islands") or wn:FindFirstChild("Areas"))
+        local node = holder and holder:FindFirstChild(isl)
+        local sp = node and node:FindFirstChild("Spawn", true)
+        if sp and sp:IsA("BasePart") then return sp end
+        return nil
+    end
+    if w == "Christmas26" or (info and info[1] == "Christmas26") then
+        local sp = eggPathPart("Christmas26.Spawn")
+        if sp and sp:IsA("BasePart") then return sp end
+        return nil
+    end
+    local wname = (w == "Minigame Paradise") and "Minigame Paradise" or "The Overworld"
+    local sp = eggPathPart(("Worlds.%s.FastTravel.Spawn"):format(wname))
+    if sp and sp:IsA("BasePart") then return sp end
+    local xs = eggPathPart("Christmas26.Spawn")
+    if xs and xs:IsA("BasePart") then return xs end
+    return nil
+end
+-- Reference goTo (v102): get next to the egg model. A model over
+-- 300 studs away (or missing) first takes the game's Teleport to the
+-- egg's island/world/event spawn; then the finder caches clear and
+-- the model is looked for again. Own travel clears the portal pause.
+local function hatchGoToEgg()
+    local m = findEggByName(CFG.EggName)
+    local r = here()
+    local dist = nil
+    if m then
+        pcall(function() dist = (m:GetPivot().Position - r).Magnitude end)
+    end
+    if not (m and dist and dist < 300) then
+        local target = eggTeleportTarget(CFG.EggName)
+        if target and r ~= Vector3.zero then
+            local now = os.clock()
+            if now - (Bot.hatchState.travelAt or 0) <= 8 then
+                return false, "travelling to " .. CFG.EggName
+            end
+            Bot.hatchState.travelAt = now
+            fire("Teleport", target:GetFullName())
+            task.wait(2.5)
+            EggFindCache[CFG.EggName] = nil
+            EggFindCache._scanAt = -100
+            Bot._eggMissName, Bot._eggMissAt = nil, 0
+            m = findEggByName(CFG.EggName)
+        end
+    end
+    if not m then return false, "egg not loaded: go near it once" end
+    local cf, size = m:GetBoundingBox()
+    local stand = cf.Position + cf.LookVector * (size.Z / 2 + 6) - Vector3.new(0, size.Y / 2 - 3, 0)
+    if not goTo(stand, 0) then return false, "teleport: " .. tostring(Bot.parkWhy or "no reason set") end
+    Bot.hatchState.pauseUntil = 0
+    Bot.hatchState.lastPos = here()
+    return true, nil
+end
+
 local function hatch(egg)
     if not remoteEvent or not egg then return false, "no egg" end
     -- The send always uses the egg def name, never a model name.
     -- A model that is not the exact def-named Model is a false egg.
-    if not egg:IsA("Model") or egg.Name ~= CFG.EggName then return false, "not an egg model" end
+    if not egg:IsA("Model") or egg.Name:lower() ~= CFG.EggName:lower() then return false, "not an egg model" end
     local base = eggPosition(egg)
     if not base then return false, "no pivot" end
-    -- stand in front of the egg box, like the game's own pad.
-    local cf, size = egg:GetBoundingBox()
-    local stand = cf.Position + cf.LookVector * (size.Z / 2 + 6) - Vector3.new(0, size.Y / 2 - 3, 0)
-    local me = here()
-    if (stand - me).Magnitude > 12 then
-        if not goTo(stand, 0) then return false, "teleport: " .. tostring(Bot.parkWhy or "no reason set") end
-    end
+    -- v102: travel is the step's job (hatchGoToEgg). By the time the
+    -- send runs the player is at the egg or within the walk-to range
+    -- the reference allows (40 studs with Go to egg off).
     if CFG.FastHatch then
         -- v95 strict: fire blind on the timer, then count only the
         -- pets in a FRESH HatchEgg payload (the tap stamps
@@ -4652,6 +4833,21 @@ local function hatchLoopStep()
         if eggLbl then eggLbl.Text = "egg: hatch refused - waiting " .. tostring(math.max(1, math.ceil(Bot.hatchState.failUntil - os.clock()))) .. "s" end
         return 0.5
     end
+    -- v102 portal pause (reference): a >150-stud jump since the last
+    -- pass means a portal took us; wait 15 s. Own egg travel clears
+    -- this in hatchGoToEgg.
+    local me0 = here()
+    local st0 = Bot.hatchState
+    if me0 ~= Vector3.zero then
+        if st0.lastPos and (me0 - st0.lastPos).Magnitude > 150 then
+            st0.pauseUntil = math.max(st0.pauseUntil or 0, os.clock() + 15)
+        end
+        st0.lastPos = me0
+    end
+    if os.clock() < (Bot.hatchState.pauseUntil or 0) then
+        if eggLbl then eggLbl.Text = "egg: paused 15s (you teleported away)" end
+        return 0.5
+    end
     -- v95: a missing egg model is cached for 3 s. findEggByName
     -- walks all of Workspace on a miss, so the old one-second
     -- loop re-scanned every pass while the egg was not in this map.
@@ -4667,37 +4863,26 @@ local function hatchLoopStep()
             Bot._eggMissName, Bot._eggMissAt = nil, 0
         end
     end
-    if not egg then
-        if eggLbl then eggLbl.Text = "egg: no " .. CFG.EggName end
+    local base = egg and eggPosition(egg) or nil
+    local dist = (base and me0 ~= Vector3.zero) and (base - me0).Magnitude or nil
+    local near = egg ~= nil and dist ~= nil and dist <= 18
+    if not near then
         if CFG.HatchGoTo then
-            local now = os.clock()
-            if now - (Bot.hatchState.travelAt or 0) > 8 then
-                Bot.hatchState.travelAt = now
-                local dest, islandName = eggTravelPos(CFG.EggName)
-                if dest then
-                    goTo(dest, CFG.HatchStand)
-                    if eggLbl then eggLbl.Text = ("egg: travelling to %s on %s"):format(CFG.EggName, islandName or "?") end
-                end
+            local okGo, whyGo = hatchGoToEgg()
+            if not okGo then
+                if eggLbl then eggLbl.Text = "egg: " .. tostring(whyGo or "go to egg failed") end
+                return 2
             end
+            task.wait(0.5)
+            egg = findEggByName(CFG.EggName)
+            if not egg then
+                if eggLbl then eggLbl.Text = "egg: no " .. CFG.EggName end
+                return 1
+            end
+        elseif not egg or (dist and dist > 40) then
+            if eggLbl then eggLbl.Text = egg and (CFG.EggName .. ": walk to the egg (or turn on Go to egg)") or ("egg: no " .. CFG.EggName) end
+            return 1
         end
-        return 1
-    end
-    local base = eggPosition(egg)
-    local me = here()
-    if base and me and me ~= Vector3.zero then
-        local st = Bot.hatchState
-        if st.lastPos and (me - st.lastPos).Magnitude > 150 then
-            st.pauseUntil = math.max(st.pauseUntil or 0, os.clock() + 15)
-        end
-        st.lastPos = me
-    end
-    if os.clock() < (Bot.hatchState.pauseUntil or 0) then
-        if eggLbl then eggLbl.Text = "egg: paused 15s (you teleported away)" end
-        return 0.5
-    end
-    if not CFG.HatchGoTo and base and (base - me).Magnitude > 40 then
-        if eggLbl then eggLbl.Text = CFG.EggName .. ": walk to the egg (or turn on Go to egg)" end
-        return 1
     end
     local wasAt = Bot.hatchState.at or 0
     local ok, n = hatch(egg)
