@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v74 - admin panel
+--[[ BGSI | YeonINFINITY v75 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -65,7 +65,12 @@
              ONCE, only when the hard cap is exactly 2 keys, and
              logs how many keys one call spends. Chest logs also
              carry a keys/min figure (60s window) plus session
-             average, so the real speed is visible. v52 (Studio audit): world
+             average, so the real speed is visible.
+             v75: the chest refuses a new open while the last one
+             runs, so the burst now learns the gap. A refused send
+             retries (4 in a row stops the pass) and the gap grows
+             +0.2s, a good open drops it 0.05s. Floor 0.15s,
+             ceiling 1.5s. 20-opens goal, 3x send ceiling. v52 (Studio audit): world
              chests are Parts in workspace.Rendered.Chests and
              rift chests are Models in workspace.Rendered.Rifts;
              both open from the prompt path ClaimChest(name),
@@ -291,11 +296,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v74/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v75/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 74
+local YEON_VERSION = 75
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -4816,13 +4821,20 @@ function Bot.chestRiftBurst(c, maxOpens, probeMulti)
         end
         return spent
     end
+    -- One open, then a gap (v75). The chest refuses a new open while
+    -- its last open still runs (v74 log: the second send of every
+    -- pass spent nothing), so the gap is learned: longer after a
+    -- refused send, shorter after a good one. A refused send retries
+    -- instead of ending the pass, so the pass keeps going.
     local opened, sent, last = 0, 0, have
-    log(("rift burst %s | keys=%d dist=%s goal=%d sends"):format(
-        c.name, have, tostring(math.floor(dist)), goal))
-    for i = 1, goal do
+    local gap, stuck = 0.35, 0
+    log(("rift burst %s | keys=%d dist=%s goal=%d sends | start gap %.2fs"):format(
+        c.name, have, tostring(math.floor(dist)), goal, gap))
+    while opened < goal and last > 0 and sent < goal * 3 do
         if dead() then break end
+        task.wait(gap)
         if not fire("UnlockRiftChest", c.riftkey, false) then
-            log(("rift burst %s | local send failed at %d/%d"):format(c.name, i, goal))
+            log(("rift burst %s | local send failed at send %d"):format(c.name, sent + 1))
             break
         end
         sent = sent + 1
@@ -4837,17 +4849,24 @@ function Bot.chestRiftBurst(c, maxOpens, probeMulti)
                 break
             end
         end
-        if spent <= 0 then
-            log(("rift burst %s | send %d/%d spent no key - stop (chest busy or gated)"):format(c.name, i, goal))
-            break
+        if spent > 0 then
+            opened = opened + spent
+            chestRateAdd(c, spent)
+            stuck = 0
+            if spent > 1 then
+                log(("rift burst %s | one send spent %d keys"):format(c.name, spent))
+            end
+            gap = math.max(0.15, gap - 0.05)
+        else
+            stuck = stuck + 1
+            if stuck >= 4 then
+                log(("rift burst %s | %d sends in a row spent no key - stop (chest busy or gated) | gap %.2fs"):format(c.name, stuck, gap))
+                break
+            end
+            gap = math.min(1.5, gap + 0.2)
         end
-        opened = opened + spent
-        chestRateAdd(c, spent)
-        if spent > 1 then
-            log(("rift burst %s | one send spent %d keys"):format(c.name, spent))
-        end
-        if last <= 0 then break end
     end
+    log(("rift burst %s | done | opened %d | sends %d | gap %.2fs"):format(c.name, opened, sent, gap))
     if opened > 0 then
         log(("rift burst %s | PROVED %d key(s) spent over %d send(s) | keys now %d | %s"):format(
             c.name, opened, sent, last, chestRateText(c)))
