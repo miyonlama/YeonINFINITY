@@ -354,6 +354,14 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v141: nicer UI back in safe steps: colors,
+             shapes and letter badges only. Hero gets an
+             accent line, the brand gets a "Y" chip, each
+             tab gets a two-letter badge (ON MA EV HA RW
+             PA CH MY SH IN PO WH DB) that lights up when
+             selected. No pictures, no image code. The
+             user tests this build before any picture
+             header is tried again.
              v140: plain-text panel (art loader removed)
              and an on-screen error banner built into
              the file. The whole script now runs inside
@@ -744,8 +752,8 @@ function YBanner.show(title, msg, hold, okFlag)
     end)
 end
 function YBanner.ok()
-    YBanner.show("YeonINFINITY v140 loaded. Tap Y or press G.",
-        "Panel is plain text (no art) in this build. Tap X to close.", 5, true)
+    YBanner.show("YeonINFINITY v141 loaded. Tap Y or press G.",
+        "Colors, shapes and letter badges. No pictures in this build. Tap X to close.", 5, true)
 end
 local _yeonOk, _yeonErr = pcall(function()
 
@@ -880,7 +888,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 140
+local YEON_VERSION = 141
 
 local Bot = { running = false, LightingSvc = game:GetService("Lighting"), RunSvc = game:GetService("RunService"), given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1313,6 +1321,7 @@ local COL = {
     good    = Color3.fromRGB(113, 225, 189),
     bad     = Color3.fromRGB(255, 130, 130),
     btn     = Color3.fromRGB(39, 42, 59),
+    hero    = Color3.fromRGB(29, 31, 48),
 }
 
 local gui = Instance.new("ScreenGui")
@@ -1357,7 +1366,7 @@ end
 if playerGui then
     gui.Parent = playerGui
 else
-    YBanner.show("YEON LOAD ERROR v140", "PlayerGui not found, panel has no parent.")
+    YBanner.show("YEON LOAD ERROR v141", "PlayerGui not found, panel has no parent.")
     return
 end
 -- Kill the previous load's UI. Without this every update click leaves one
@@ -1469,9 +1478,21 @@ Bot.sidebar = new("Frame", {
     BorderSizePixel = 0,
     ZIndex = 11,
 }, panel)
+Bot.brandChip = new("TextLabel", {
+    Size = UDim2.fromOffset(26, 26),
+    Position = UDim2.fromOffset(14, 12),
+    BackgroundColor3 = COL.accent,
+    Text = "Y",
+    TextColor3 = COL.rail,
+    Font = Enum.Font.GothamBold,
+    TextSize = 15,
+    BorderSizePixel = 0,
+    ZIndex = 12,
+}, Bot.sidebar)
+corner(Bot.brandChip, 7)
 Bot.brand = new("TextLabel", {
     Size = UDim2.fromOffset(112, 30),
-    Position = UDim2.fromOffset(14, 12),
+    Position = UDim2.fromOffset(48, 12),
     BackgroundTransparency = 1,
     Text = "YeonINFINITY",
     TextColor3 = COL.text,
@@ -1481,7 +1502,7 @@ Bot.brand = new("TextLabel", {
     ZIndex = 12,
 }, Bot.sidebar)
 local tabsBar = new("ScrollingFrame", {
-    Size = UDim2.new(1, 0, 1, -58),
+    Size = UDim2.new(1, 0, 1, -82),
     Position = UDim2.fromOffset(0, 52),
     BackgroundTransparency = 1,
     BorderSizePixel = 0,
@@ -1494,14 +1515,32 @@ local tabsBar = new("ScrollingFrame", {
 }, Bot.sidebar)
 new("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, tabsBar)
 new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 4) }, tabsBar)
+Bot.sideVer = new("TextLabel", {
+    Size = UDim2.fromOffset(140, 16),
+    Position = UDim2.new(0, 14, 1, -22),
+    BackgroundTransparency = 1,
+    Text = "v" .. tostring(YEON_VERSION) .. " | plain UI",
+    TextColor3 = COL.dim,
+    Font = Enum.Font.Code,
+    TextSize = 10,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 12,
+}, Bot.sidebar)
 
 Bot.hero = new("Frame", {
     Size = UDim2.new(1, -168, 0, 64),
     Position = UDim2.fromOffset(168, 0),
-    BackgroundColor3 = COL.panel,
+    BackgroundColor3 = COL.hero,
     BorderSizePixel = 0,
     ZIndex = 11,
 }, panel)
+Bot.heroLine = new("Frame", {
+    Size = UDim2.new(1, 0, 0, 3),
+    Position = UDim2.fromOffset(0, 61),
+    BackgroundColor3 = COL.accent,
+    BorderSizePixel = 0,
+    ZIndex = 12,
+}, Bot.hero)
 local title = new("TextLabel", {
     Size = UDim2.fromOffset(320, 34),
     Position = UDim2.fromOffset(16, 6),
@@ -1707,7 +1746,10 @@ local function select(name)
             local sel = (n == name) and mySelect == selectRunToken
             t.button.BackgroundColor3 = sel and COL.sel or COL.rail
             t.button.TextColor3 = sel and COL.accent or COL.dim
-            if t.glyph then t.glyph.ImageColor3 = sel and COL.accent or COL.dim end
+            if t.glyph then
+                t.glyph.BackgroundColor3 = sel and COL.accent or COL.btn
+                t.glyph.TextColor3 = sel and COL.rail or COL.dim
+            end
         end
     end
     -- the tab was hidden: paint its pending work now,
@@ -1745,8 +1787,24 @@ local function addTab(name)
         ZIndex = 12,
     }, tabsBar)
     btn.TextXAlignment = Enum.TextXAlignment.Left
-    new("UIPadding", { PaddingLeft = UDim.new(0, 10) }, btn)
+    new("UIPadding", { PaddingLeft = UDim.new(0, 42) }, btn)
     corner(btn, 7)
+    local letters = { Onboarding = "ON", Main = "MA", Event = "EV", Hatch = "HA",
+        Rewards = "RW", Pass = "PA", Chests = "CH", Mastery = "MY", Shrine = "SH",
+        Inventory = "IN", Potions = "PO", Webhook = "WH", Debug = "DB" }
+    local badge = new("TextLabel", {
+        Size = UDim2.fromOffset(26, 20),
+        Position = UDim2.fromOffset(8, 6),
+        BackgroundColor3 = COL.btn,
+        Text = letters[name] or "?",
+        TextColor3 = COL.dim,
+        Font = Enum.Font.GothamBold,
+        TextSize = 11,
+        BorderSizePixel = 0,
+        ZIndex = 13,
+    }, btn)
+    corner(badge, 5)
+    Tab[name].glyph = badge
     Tab[name].button = btn
     btn.MouseButton1Click:Connect(function()
         if dead() then return end
@@ -10993,4 +11051,4 @@ task.spawn(function()
 end)
 pcall(YBanner.ok)
 end)
-if not _yeonOk then YBanner.show("YEON LOAD ERROR v140", tostring(_yeonErr)) end
+if not _yeonOk then YBanner.show("YEON LOAD ERROR v141", tostring(_yeonErr)) end
