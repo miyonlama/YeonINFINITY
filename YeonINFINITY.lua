@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v85 - admin panel
+--[[ BGSI | YeonINFINITY v86 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -102,6 +102,12 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v86: hourly/daily Season challenges are read from the
+             Season window (ScreenGui.Season...Challenges), not from
+             Data.Quests, which never holds them. The window is opened
+             once per join through the HUD "Season!" button's own
+             events when too few tasks read. Hatch/Blow/Collect coins
+             run; anything else is logged as not auto.
              v85: Season claim proof also accepts ItemsReceived (the
              reference script found Season.Level unreliable); a paid
              tier no longer logs as FAILED.
@@ -354,11 +360,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v85/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v86/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 85
+local YEON_VERSION = 86
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -3405,6 +3411,167 @@ local function inventoryFull()
     return false
 end
 
+-- v86: the live hourly/daily Season challenges are NOT in Data.Quests.
+-- The reference script (Clauded-BGSI V1.1) proved it: no quest id ever
+-- held "challenge", so the old data filter found nothing. The real tasks
+-- are GUI boxes under ScreenGui.Season.Frame.Content.Challenges.Daily /
+-- Hourly. Each box holds a "NN%" label and a task text ("Hatch 6,000
+-- Nightmare Eggs"). The boxes only exist after the Season window is
+-- opened once per join, so we press the HUD "Season!" button's own
+-- events (no mouse) when fewer than 3 tasks are readable.
+local ChalGui = { at = -100, list = {}, opened = false, note = "not read", skip = nil }
+
+local function chalPlain(lbl)
+    return ((lbl.Text or ""):gsub("<[^>]->", ""))
+end
+
+local function chalAmount(txt)
+    txt = tostring(txt or ""):gsub(",", ""):upper()
+    local n, suf = txt:match("([%d%.]+)%s*([KMBT]?)")
+    n = tonumber(n)
+    if not n then return nil end
+    return n * (({ K = 1e3, M = 1e6, B = 1e9, T = 1e12 })[suf] or 1)
+end
+
+function Bot.openSeasonWindow()
+    if ChalGui.opened then return false end
+    ChalGui.opened = true
+    if type(getconnections) ~= "function" then
+        ChalGui.note = "no getconnections - open the Season window by hand once"
+        log("challenges: " .. ChalGui.note)
+        return false
+    end
+    for _, l in ipairs(playerGui:GetDescendants()) do
+        if l:IsA("TextLabel") and chalPlain(l):find("Season!", 1, true) then
+            local b = l:FindFirstAncestorWhichIsA("GuiButton")
+            if b then
+                local function press()
+                    for _, sig in ipairs({ b.Activated, b.MouseButton1Click, b.MouseButton1Down }) do
+                        local ok, conns = pcall(getconnections, sig)
+                        for _, c in ipairs(ok and conns or {}) do
+                            pcall(function() c:Fire() end)
+                        end
+                    end
+                end
+                press()
+                task.wait(1.5)
+                press()
+                log("challenges: pressed the Season! button once so the hourly/daily boxes load")
+                return true
+            end
+        end
+    end
+    ChalGui.note = "Season! button not found - open the Season window by hand once"
+    log("challenges: " .. ChalGui.note)
+    return false
+end
+
+function Bot.seasonGuiTasks(force)
+    if not force and os.clock() - ChalGui.at < 5 then return ChalGui.list end
+    ChalGui.at = os.clock()
+    local list, seen = {}, {}
+    for _, d in ipairs(playerGui:GetDescendants()) do
+        if d:IsA("TextLabel") then
+            local txt = chalPlain(d)
+            local pct = txt:find("%%") and tonumber(txt:match("^%s*(%d+)%s*%%%s*$")) or nil
+            if pct and d:GetFullName():find("ScreenGui.Season.Frame.Content.Challenges", 1, true) then
+                local box = d.Parent
+                for _ = 1, 3 do
+                    if not box or seen[box] then break end
+                    local task, done
+                    for _, o in ipairs(box:GetDescendants()) do
+                        if o:IsA("TextLabel") then
+                            local tx = chalPlain(o)
+                            if tx:match("^%s*Completed") then done = true end
+                            if not task and tx:match("^%s*%a+%s+[%d,%.]+%s*[KMBTkmbt]?%s+%a") then task = tx end
+                        end
+                    end
+                    if task then
+                        seen[box] = true
+                        local verb, n, what = task:match("^%s*(%a+)%s+([%d,%.]+%s*[KMBTkmbt]?)%s+(.-)%s*$")
+                        local need = chalAmount(n) or 1
+                        local t = { text = task, what = what, need = need, kind = "Other",
+                            done = (done or pct >= 100), path = box:GetFullName() }
+                        t.have = t.done and need or need * pct / 100
+                        verb = tostring(verb or ""):lower()
+                        if verb == "hatch" then
+                            t.kind = "Hatch"
+                            local egg = tostring(what or ""):match("^(.-%S)%s+Eggs?$")
+                            t.egg = egg and (egg .. " Egg") or (tostring(what):find("Pet") and "Spikey Egg") or nil
+                        elseif verb == "blow" then
+                            t.kind = "Bubbles"
+                        elseif verb == "collect" then
+                            t.kind, t.cur = "Collect", what
+                        end
+                        list[#list + 1] = t
+                        break
+                    end
+                    box = box.Parent
+                end
+            end
+        end
+    end
+    ChalGui.list = list
+    ChalGui.note = ("%d GUI task(s)"):format(#list)
+    return list
+end
+
+-- One action for the first task the bot can do from the GUI list.
+function Bot.chalGuiStep(list)
+    local pick, skipped
+    for _, t in ipairs(list) do
+        if not t.done then
+            if t.kind ~= "Other" then pick = t break end
+            skipped = skipped or t
+        end
+    end
+    if not pick then
+        if skipped and ChalGui.skip ~= skipped.text then
+            ChalGui.skip = skipped.text
+            log("challenge not auto: " .. skipped.text .. " (no action mapped)")
+        end
+        return false
+    end
+    if pick.kind == "Bubbles" then
+        fire("BlowBubble")
+        Rw.chalDone += 1
+        return true
+    end
+    if pick.kind == "Hatch" then
+        local wantEgg = pick.egg or CFG.EggName
+        local egg = findEggByName(wantEgg)
+        if egg then
+            local pos = eggPosition(egg)
+            if pos and goTo(pos, CFG.HatchStand) then
+                task.wait(0.12)
+                fire("HatchEgg", egg.Name, 1)
+                Rw.chalDone += 1
+                return true
+            end
+            return true
+        end
+        local dest = eggTravelPos(wantEgg)
+        if dest then
+            goTo(dest, CFG.HatchStand)
+            return true
+        end
+        if ChalGui.skip ~= pick.text then
+            ChalGui.skip = pick.text
+            log(("challenge hatch: egg %s not found | %s"):format(tostring(wantEgg), pick.text))
+        end
+        return false
+    end
+    if tostring(pick.cur or ""):lower():find("coin") then
+        sellAtBest()
+        return true
+    end
+    if ChalGui.skip ~= pick.text then
+        ChalGui.skip = pick.text
+        log(("challenge collect %s: pickups and events feed this; no extra action"):format(tostring(pick.cur)))
+    end
+    return false
+end
+
 -- the game rolls new hourly/daily quests, so read the live list every time
 local function challengeList()
     local d = playerData()
@@ -3477,6 +3644,19 @@ local function passLine()
     local hourly, daily = Bot.poolCount("Hourly"), Bot.poolCount("Daily")
     local pool = (hourly + daily > 0) and ("pool %d/%d"):format(hourly, daily) or "pool n/a"
     local list = challengeList()
+    local gui = Bot.seasonGuiTasks()
+    if gui and #gui > 0 then
+        local done = 0
+        for _, t in ipairs(gui) do if t.done then done += 1 end end
+        local rows = { ("GUI tasks %d | done %d | %s"):format(#gui, done, pool) }
+        for i = 1, math.min(#gui, 5) do
+            local t = gui[i]
+            rows[#rows + 1] = ("%s%s %s/%s"):format(
+                t.done and "[x] " or ("[%s] "):format(t.kind), t.text, fmtNum(t.have), fmtNum(t.need))
+        end
+        chalLbl.Text = table.concat(rows, "\n")
+        return
+    end
     if not list then
         chalLbl.Text = "challenges: reading data\n" .. pool
         return
@@ -3619,10 +3799,22 @@ end
 local function doChallenges()
     if not CFG.AutoChal then return end
     local list = challengeList()
-    if not list or #list == 0 then return end
+    local gui = nil
+    if not list or #list == 0 then
+        -- v86: Data.Quests never holds the season challenges. Read the
+        -- Season window instead, and open it once when it is still empty.
+        gui = Bot.seasonGuiTasks()
+        if #gui < 3 and not ChalGui.opened then
+            Bot.openSeasonWindow()
+            task.wait(1.5)
+            gui = Bot.seasonGuiTasks(true)
+        end
+        if #gui == 0 then return end
+    end
     local now = os.clock()
     if Rw.chalAt > now then return end
     Rw.chalAt = now + 1.2
+    if gui and Bot.chalGuiStep(gui) then return end
 
     local pick
     for _, c in ipairs(list) do
