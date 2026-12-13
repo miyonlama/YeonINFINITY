@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v96 - admin panel
+--[[ BGSI | YeonINFINITY v97 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -102,6 +102,14 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v97: pickup hold no longer blocks the main tick. The
+             hold stays up in the background until the sent models
+             are gone (max 5 s, checked without waiting in the tick);
+             the tick returns at once. The dead empty hold call is
+             gone. sentIds is pruned every 2 minutes: ids whose
+             model is no longer on the ground are dropped, so the
+             set cannot grow all session. Strict payload-only hatch
+             counting is unchanged.
              v96: pickups use the reference collector. The server
              announces each pickup on Remotes.Pickups.SpawnPickups
              with an Id; the bot sends CollectPickup(Id) for every
@@ -455,11 +463,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v96/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v97/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 96
+local YEON_VERSION = 97
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -4725,6 +4733,47 @@ function Pickups.sendId(id)
     if ok then Pickups.sent += 1 end
     return ok
 end
+-- v97 prune: every 2 minutes, drop sent ids whose model is no
+-- longer on the ground. Without this the set grows all session
+-- (thousands of ids per hour) and the sweep slows down.
+local function pickupFolders()
+    local folders, seenF = {}, {}
+    local function addFolder(f)
+        if f and not seenF[f] then seenF[f] = true folders[#folders + 1] = f end
+    end
+    pcall(function()
+        local rend = WS:FindFirstChild("Rendered")
+        if rend then
+            for _, c in ipairs(rend:GetChildren()) do
+                if c.Name == "Chunker" or c.Name == "Pickups" then addFolder(c) end
+            end
+        end
+        for _, area in ipairs({ "IcePalace", "ShadowRealm" }) do
+            local a = WS:FindFirstChild(area)
+            addFolder(a and a:FindFirstChild("Pickups"))
+        end
+        for f in pairs(Pickups.roots) do addFolder(f) end
+    end)
+    return folders
+end
+task.spawn(function()
+    while true do
+        if dead() then break end
+        task.wait(120)
+        if dead() then break end
+        local present = {}
+        for _, f in ipairs(pickupFolders()) do
+            for _, c in ipairs(f:GetChildren()) do present[c.Name] = true end
+        end
+        local dropped = 0
+        for id in pairs(Pickups.sentIds) do
+            if not present[id] then Pickups.sentIds[id] = nil dropped += 1 end
+        end
+        if dropped > 0 then
+            log(("pickups: pruned %d sent id(s) - %d kept"):format(dropped, (function() local n = 0 for _ in pairs(Pickups.sentIds) do n += 1 end return n end)()))
+        end
+    end
+end)
 -- Live announcements: collect at once while a switch is on, else
 -- hold a capped queue (300) for later. Spam logs stay bounded: a
 -- state line prints once per minute while the remote is missing.
@@ -4782,25 +4831,26 @@ function Bot.collectPickups()
     if Pick.at > now then return 0 end
     Pick.at = now + CFG.PickupEvery
 
-    -- v96 hold (fixed): the old hold released the instant the
-    -- teleport returned, before the game's collect ran. The hold
-    -- now stays UP until the pickup models sent this pass are
-    -- gone from the ground (max 5 s), polled here in bounded
-    -- 0.1 s steps. The hatch loop waits the whole time.
+    -- v97 hold: never wait in the tick. Tap the hold with a 5 s
+    -- deadline, then hand the model watch to a background thread.
+    -- The tick returns at once; the hatch loop waits in its own
+    -- thread until the models are gone or the deadline passes.
     local sentNow = {}
     local function holdUntilGone(models)
         if #models == 0 then return end
         hatchHoldTap("pickups", 5)
-        local t0 = os.clock()
-        while os.clock() - t0 < 5 do
-            local left = false
-            for _, m in ipairs(models) do
-                if m.Parent then left = true break end
+        task.spawn(function()
+            local t0 = os.clock()
+            while os.clock() - t0 < 5 do
+                local left = false
+                for _, m in ipairs(models) do
+                    if m.Parent then left = true break end
+                end
+                if not left then break end
+                task.wait(0.1)
             end
-            if not left then break end
-            task.wait(0.1)
-        end
-        hatchHoldRelease("pickups")
+            hatchHoldRelease("pickups")
+        end)
     end
 
     -- Remote collector (v96, reference method): sends by pickup id.
@@ -4828,7 +4878,6 @@ function Bot.collectPickups()
     local function sendId(id)
         return Pickups.sendId(id)
     end
-    holdUntilGone(sentNow)
 
     -- Drain the announcement queue capped at 300 ids.
     local qn = 0
