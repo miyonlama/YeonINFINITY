@@ -342,6 +342,14 @@
              DECREASED, a press that does not spend shows UNCONFIRMED
              and sends nothing more that step. One spend action per
              step stays the rule.
+             v126: Playtime tier 8 (and any tier) now claims via one
+             ClaimAllPlaytime send - the same send the game's Claim All
+             button uses (Frames.Playtime), and the one the reference
+             script uses. The old per-tier InvokeServer("ClaimPlaytime")
+             calls could error server-side and stop the loop, yet the
+             log still counted them as claimed. Now: send once, wait,
+             re-read PlaytimeRewards.Claimed; claim only tiers proven
+             there. Unproven tiers log FAILED and retry in 60s.
              v125: Present Rain collection fixed. Land first, then send
              CollectPresentRain(id) once the box is down; the "got" counter
              now rises only on an ItemsReceived answer, not on the
@@ -656,11 +664,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v125/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v126/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 125
+local YEON_VERSION = 126
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -4558,6 +4566,14 @@ local function claimDaily()
 end
 
 local function claimPlaytime()
+    -- v126: one ClaimAllPlaytime send (the game's Claim All button;
+    -- Frames.Playtime line 274, and the reference script's only
+    -- playtime call). The old code InvokeServer'd ClaimPlaytime
+    -- per ready tier and counted pcall success as claimed, so a
+    -- server-side error mid-loop looked like a claim in the log
+    -- while the tier (e.g. #8) stayed ready forever.
+    -- Proof is the game's own flag: a tier counts only when
+    -- PlaytimeRewards.Claimed gains its key after the send.
     Bot.jobGen = Bot.gen
     local list, elapsed = playtimeInfo()
     if not list then return 0 end
@@ -4568,23 +4584,44 @@ local function claimPlaytime()
         if slot.ready then ready[#ready + 1] = slot.index end
     end
     if #ready == 0 then return 0 end
-    local got = 0
-    if netModule and type(netModule.InvokeServer) == "function" then
+    local d0 = playerData()
+    local claimed0 = (d0 and type(d0.PlaytimeRewards) == "table" and type(d0.PlaytimeRewards.Claimed) == "table")
+        and d0.PlaytimeRewards.Claimed or {}
+    if not fire("ClaimAllPlaytime") then
+        log(("playtime claim send FAILED | %d tier(s) ready [%s] | retry in 60s"):format(#ready, table.concat(ready, ",")))
+        Rw.playAt = now + 60
+        return 0
+    end
+    local gained = {}
+    for _ = 1, 6 do
+        task.wait(0.5)
+        if not Bot.botLive() then return 0 end
+        local d1 = playerData()
+        local claimed1 = (d1 and type(d1.PlaytimeRewards) == "table" and type(d1.PlaytimeRewards.Claimed) == "table")
+            and d1.PlaytimeRewards.Claimed or {}
+        gained = {}
         for _, i in ipairs(ready) do
-            if not Bot.botLive() then return got end
-            local ok = pcall(function() netModule:InvokeServer("ClaimPlaytime", i) end)
-            if ok then got += 1 else break end
-            task.wait(0.25)
+            if claimed1[tostring(i)] ~= nil and claimed0[tostring(i)] == nil then
+                gained[#gained + 1] = i
+            end
         end
+        if #gained >= #ready then break end
     end
-    if got == 0 and Bot.botLive() then
-        fire("ClaimAllPlaytime")
-        got = #ready
+    local missing = {}
+    for _, i in ipairs(ready) do
+        if not table.find(gained, i) then missing[#missing + 1] = i end
     end
-    Rw.playAt = now + 15
-    Rw.playGave += got
-    log(("playtime claim x%d | %s played"):format(got, fmtNum(elapsed)))
-    return got
+    if #gained > 0 then
+        Rw.playGave = (Rw.playGave or 0) + #gained
+        log(("playtime claimed x%d | tiers [%s] proven in Claimed | %s played"):format(#gained, table.concat(gained, ","), fmtNum(elapsed)))
+    end
+    if #missing > 0 then
+        log(("playtime claim FAILED | tiers [%s] still unclaimed after ClaimAllPlaytime | retry in 60s"):format(table.concat(missing, ",")))
+        Rw.playAt = now + 60
+    else
+        Rw.playAt = now + 15
+    end
+    return #gained
 end
 
 Rw.check = function()
