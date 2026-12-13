@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v88 - admin panel
+--[[ BGSI | YeonINFINITY v89 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -102,6 +102,10 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v89: Onboarding tab gets "UNLOCK + VISIT WORLD 2/3". It
+             goes to Zen, presses the portal prompt or Pay button, waits
+             for AreasUnlocked[world], then teleports to every island of
+             that world once. Costs: 1B Coins (World 2), 2.5B (World 3).
              v88: Shrine tab - Bubble Shrine, Ice Palace Shrine, Dreamer
              Shrine donations and a buff reroll that presses the game's
              own Reroll button. Calls come from the reference script.
@@ -380,11 +384,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v88/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v89/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 88
+local YEON_VERSION = 89
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -1242,6 +1246,18 @@ caption(onbPage, "PROGRESS")
 local onbProgLbl = infoLabel(onbPage, "-", 34)
 spacer(onbPage, 2)
 resyncBtn = button(onbPage, "RESYNC DATA", COL.btn, function() end)
+spacer(onbPage, 2)
+caption(onbPage, "WORLDS (ZEN PORTALS)")
+local worldLbl = infoLabel(onbPage, "worlds: not tried", 34)
+worldTwoBtn = button(onbPage, "UNLOCK + VISIT WORLD 2 (1B COINS)", COL.btn, function()
+    if dead() then return end
+    task.spawn(function() pcall(Bot.worldUnlock, "Minigame Paradise") end)
+end)
+worldThreeBtn = button(onbPage, "UNLOCK + VISIT WORLD 3 (2.5B COINS)", COL.btn, function()
+    if dead() then return end
+    task.spawn(function() pcall(Bot.worldUnlock, "Seven Seas") end)
+end)
+Bot.worldLbl = worldLbl
 local onbLogBtn = button(onbPage, "SHOW STATE IN LOG", COL.btn, function() end)
 
 -- Main
@@ -5821,6 +5837,236 @@ function Bot.chestSpy(seconds)
         pcall(function() gm.__namecall = old setreadonly(gm, true) end)
         log(("spy done | %d FireServer call(s) seen"):format(count))
     end)
+end
+
+----------------------------------------------------------------------- worlds
+-- v89: World 2 (Minigame Paradise, 1B Coins) and World 3 (Seven Seas,
+-- 2.5B Coins) unlock from the portals on Zen (~15,955 m). Going into a
+-- world you never paid for still restricts it (the reason the Ticket
+-- Chest refused every claim), so these buttons do the real thing:
+--   1. go to Zen (the game's own Teleport),
+--   2. stand on the portal pad, press its prompt or its Pay button,
+--   3. wait for the server to write AreasUnlocked[<world>],
+--   4. teleport to every island of that world once, which unlocks them.
+-- Costs and names are the ones you gave (2026-12-13).
+local WORLD_COST = { ["Minigame Paradise"] = 1000000000, ["Seven Seas"] = 2500000000 }
+local WORLD_PORTAL = { ["Minigame Paradise"] = "minigame", ["Seven Seas"] = "seven seas" }
+
+Bot.worlds = { busy = false, note = "not tried" }
+
+local function worldNode(worldName)
+    local worlds = WS:FindFirstChild("Worlds")
+    return worlds and worlds:FindFirstChild(worldName)
+end
+
+-- A Spawn part for an island: direct child first, then inside
+-- IslandTeleport (Seven Seas), then anywhere below it.
+local function worldSpawn(node)
+    if not node then return nil end
+    for _, n in ipairs({ "Spawn", "IslandTeleport" }) do
+        local c = node:FindFirstChild(n, true)
+        if c and c:IsA("BasePart") then return c end
+        if c then
+            local s = c:FindFirstChild("Spawn", true)
+            if s and s:IsA("BasePart") then return s end
+        end
+    end
+    return nil
+end
+
+local function worldIslands(worldName)
+    local w = worldNode(worldName)
+    local holder = w and (w:FindFirstChild("Islands") or w:FindFirstChild("Areas"))
+    local out = {}
+    if holder then
+        for _, c in ipairs(holder:GetChildren()) do
+            if c:IsA("Model") or c:IsA("Folder") then out[#out + 1] = c end
+        end
+    end
+    return out, w
+end
+
+local function worldUnlockedFlag(d, worldName)
+    if type(d) ~= "table" then return nil end
+    if type(d.AreasUnlocked) == "table" then return d.AreasUnlocked[worldName] ~= nil end
+    if type(d.WorldsUnlocked) == "table" then return d.WorldsUnlocked[worldName] ~= nil end
+    return nil
+end
+
+-- Press a prompt, the path a real tap uses.
+local function worldPressPrompt(node)
+    local pp = chestFindPrompt(node)
+    if not pp then return false end
+    local ok = pcall(function() pp:InputHoldBegin() end)
+    task.wait(math.max(0.25, (tonumber(pp.HoldDuration) or 0) + 0.2))
+    pcall(function() pp:InputHoldEnd() end)
+    return ok
+end
+
+-- Click the game's own Pay / Unlock button on screen, if one shows.
+local function worldPayButton()
+    for _, d in ipairs(playerGui:GetDescendants()) do
+        if d:IsA("GuiButton") and d.Visible and d.AbsoluteSize.X > 8 then
+            local tx = type(d.Text) == "string" and d.Text:lower() or ""
+            for _, word in ipairs({ "unlock", "pay", "purchase" }) do
+                if tx:find(word, 1, true) then
+                    local pos = d.AbsolutePosition + d.AbsoluteSize / 2
+                    if pcall(function() VU:ClickButton1(pos) end) then return d.Text end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- Teleport to every island of a world once. Called after the unlock is
+-- proved, or straight away when the world was already open.
+function Bot.worldVisit(worldName)
+    local list, w = worldIslands(worldName)
+    if not w then
+        Bot.worlds.note = worldName .. ": not loaded here"
+        log("worlds: " .. Bot.worlds.note .. " - travel to it first")
+        return 0
+    end
+    if #list == 0 then
+        Bot.worlds.note = worldName .. ": no island list under Islands/Areas"
+        log("worlds: " .. Bot.worlds.note)
+        return 0
+    end
+    local visited = 0
+    for i, node in ipairs(list) do
+        if dead() then break end
+        local spawn = worldSpawn(node)
+        if spawn then
+            local sent = fire("Teleport", spawn:GetFullName())
+            visited += 1
+            log(("worlds %s: %d/%d %s (Teleport %s)"):format(
+                worldName, i, #list, node.Name, sent and "sent" or "refused"))
+        else
+            local ok, pivot = pcall(function() return node:GetPivot().Position end)
+            if ok and type(pivot) == "Vector3" then
+                goTo(pivot, 4)
+                visited += 1
+                log(("worlds %s: %d/%d %s (walked, no Spawn part)"):format(worldName, i, #list, node.Name))
+            else
+                log(("worlds %s: %d/%d %s (no Spawn and no pivot)"):format(worldName, i, #list, node.Name))
+            end
+        end
+        task.wait(1.5)
+    end
+    Bot.worlds.note = ("%s: visited %d/%d island(s)"):format(worldName, visited, #list)
+    log("worlds: " .. Bot.worlds.note .. " - check the map")
+    if Bot.worldLbl then Bot.worldLbl.Text = "worlds: " .. Bot.worlds.note end
+    return visited
+end
+
+function Bot.worldUnlock(worldName)
+    local W = Bot.worlds
+    local cost = WORLD_COST[worldName]
+    if not cost then return false end
+    if W.busy then
+        log("worlds: busy with another world - wait")
+        return false
+    end
+    W.busy = true
+    local function fin() W.busy = false end
+
+    local d = playerData()
+    local flag = worldUnlockedFlag(d, worldName)
+    if Bot.worldLbl then
+        Bot.worldLbl.Text = ("worlds: working on %s | coins %s"):format(
+            worldName, fmtNum(type(d) == "table" and tonumber(d.Coins) or 0))
+    end
+    if flag == true then
+        log(("worlds: %s is already unlocked - visiting its islands"):format(worldName))
+        task.spawn(function()
+            Bot.worldVisit(worldName)
+            fin()
+        end)
+        return true
+    end
+    if flag == nil then
+        log("worlds: no AreasUnlocked field in data - cannot tell if it is open, trying anyway")
+    end
+    local coins = type(d) == "table" and tonumber(d.Coins) or nil
+    if not coins or coins < cost then
+        W.note = ("%s needs %s Coins, you have %s"):format(worldName, fmtNum(cost), coins and fmtNum(coins) or "?")
+        log("worlds: " .. W.note .. " - nothing sent")
+        fin()
+        return false
+    end
+
+    -- 1. Zen, the portal island.
+    local zen = nil
+    local ow = worldNode("The Overworld")
+    if ow then
+        zen = ow:FindFirstChild("Zen", true)
+    end
+    if not zen then
+        W.note = "Zen not found in workspace.Worlds.The Overworld"
+        log("worlds: " .. W.note)
+        fin()
+        return false
+    end
+    local zenSpawn = worldSpawn(zen)
+    local me = here()
+    local far = (not zenSpawn) or (zenSpawn.Position - me).Magnitude > 400
+    if far and zenSpawn then
+        fire("Teleport", zenSpawn:GetFullName())
+        log("worlds: going to Zen first")
+        task.wait(4)
+    end
+
+    -- 2. Stand on the portal pad for this world.
+    local key = WORLD_PORTAL[worldName]
+    local portal, portalPart = nil, nil
+    pcall(function()
+        for _, n in ipairs(zen:GetDescendants()) do
+            if type(n.Name) == "string" and n.Name:lower():find(key, 1, true) then
+                if n:IsA("BasePart") then
+                    portalPart, portal = n, n
+                    break
+                elseif not portal and (n:IsA("Model") or n:IsA("Folder")) then
+                    portal = n
+                end
+            end
+        end
+    end)
+    if portalPart then
+        goTo(portalPart.Position + Vector3.new(0, 3, 0), 4)
+    elseif portal then
+        local ok, pivot = pcall(function() return portal:GetPivot().Position end)
+        if ok and type(pivot) == "Vector3" then goTo(pivot, 4) end
+    else
+        W.note = ("no %s portal part found on Zen"):format(worldName)
+        log("worlds: " .. W.note .. " - walking to Zen instead so you can click it by hand")
+    end
+
+    -- 3. Pay: the portal prompt first, then the on-screen Pay button.
+    local pressed = worldPressPrompt(portal or zen)
+    local btnText = nil
+    if not pressed then
+        task.wait(0.3)
+        btnText = worldPayButton()
+    end
+    log(("worlds %s: prompt=%s payButton=%s | waiting for the server to pass the unlock") :format(
+        worldName, tostring(pressed), tostring(btnText or "-")))
+
+    local paid = false
+    for _ = 1, 25 do
+        task.wait(1)
+        if worldUnlockedFlag(playerData(), worldName) == true then paid = true break end
+    end
+    if not paid then
+        W.note = worldName .. ": no unlock in data after 25 s"
+        log("worlds: " .. W.note .. " - open the portal and press Pay by hand once")
+        fin()
+        return false
+    end
+    log(("worlds: server passed the unlock for %s - visiting every island"):format(worldName))
+    Bot.worldVisit(worldName)
+    fin()
+    return true
 end
 
 ----------------------------------------------------------------------- shrines
