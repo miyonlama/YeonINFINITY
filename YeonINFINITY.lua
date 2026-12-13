@@ -531,6 +531,11 @@ local CFG = {
     FastHatch   = true,
     HatchFailBackoff = true,
     HatchGoTo   = true,
+    -- v119 rift interrupt: priority list of rift names, auto-scan
+    -- on (scan every 30 s), clock-based gate on.
+    RiftAuto    = true,
+    RiftPrios   = {},
+    RiftClockOn = true,
 
     -- onboarding
     Onboarding  = true,
@@ -615,11 +620,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v118/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v119/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 118
+local YEON_VERSION = 119
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -672,7 +677,9 @@ function Bot.saveSettings()
             Eggs = { EggName = CFG.EggName, HatchCount = CFG.HatchCount,
                      HatchStand = CFG.HatchStand, Hatch = CFG.Hatch,
                      HatchDelay = CFG.HatchDelay, FastHatch = CFG.FastHatch,
-                     HatchGoTo = CFG.HatchGoTo },
+                     HatchGoTo = CFG.HatchGoTo,
+                     RiftAuto = CFG.RiftAuto, RiftPrios = CFG.RiftPrios,
+                     RiftClockOn = CFG.RiftClockOn },
             Gifts = { Enabled = CFG.Gifts, DefaultCD = CFG.DefaultCD, StandOffset = CFG.StandOffset, IdleCycles = CFG.IdleCycles },
             Onboarding = CFG.Onboarding, AutoPickups = CFG.AutoPickups,
             AutoIceShards = CFG.AutoIceShards, HatchFailBackoff = CFG.HatchFailBackoff,
@@ -806,6 +813,17 @@ function Bot.loadSettings()
             CFG.Potions = picks
         end
     end
+    if type(d.Eggs) == "table" then
+        local ra = bool(d.Eggs.RiftAuto) if ra ~= nil then CFG.RiftAuto = ra end
+        local rc = bool(d.Eggs.RiftClockOn) if rc ~= nil then CFG.RiftClockOn = rc end
+        if type(d.Eggs.RiftPrios) == "table" then
+            local rp = {}
+            for _, v in ipairs(d.Eggs.RiftPrios) do
+                if type(v) == "string" and v ~= "" then rp[#rp + 1] = v end
+            end
+            CFG.RiftPrios = rp
+        end
+    end
     if type(d.WebhookURL) == "string" then CFG.WebhookURL = d.WebhookURL end
     if type(d.Rarities) == "table" then
         for r, v in pairs(d.Rarities) do
@@ -826,7 +844,7 @@ function Bot.loadSettings()
     -- Fresh consent each load (v113/v117): auto boxes, eggs,
     -- fragments and potions spend items, so a saved ON from an old
     -- session loads as OFF. The user turns them ON again by hand.
-    CFG.AutoBoxes, CFG.AutoEggItems, CFG.AutoFragments, CFG.AutoPotions = false, false, false, false
+    CFG.AutoBoxes, CFG.AutoEggItems, CFG.AutoFragments, CFG.AutoPotions, CFG.RiftAuto = false, false, false, false, false
     return true
 end
 
@@ -1747,6 +1765,13 @@ local eggLbl = infoLabel(hatchPage, "egg: scanning", 18)
 -- v118 rifts (from reference): SCAN RIFTS reads Workspace.Rendered.Rifts,
 -- best luck first; TELEPORT TO RIFT sends you 8 studs above the picked rift.
 caption(hatchPage, "RIFTS (BEST LUCK FIRST)")
+row(hatchPage, "Auto jump to rift (30s scan, lowest priority wins)", CFG.RiftAuto, function(v)
+    CFG.RiftAuto = v; Bot.saveSettings()
+end)
+row(hatchPage, "Only when timer shows (clock gate)", CFG.RiftClockOn, function(v)
+    CFG.RiftClockOn = v; Bot.saveSettings()
+end)
+caption(hatchPage, "RIFT PRIORITY (tap a row to cycle: 1 > 2 > 3 > off)")
 Bot._riftLbl = infoLabel(hatchPage, "Press SCAN RIFTS.", 18)
 Bot._riftDropFrame = card(hatchPage, 34)
 Bot._riftDropBtn = new("TextButton", {
@@ -1784,10 +1809,22 @@ Bot._riftDropBtn.MouseButton1Click:Connect(function()
     Bot._riftDropList.Visible = Bot._riftDropOpen
     Bot._riftDropFrame.Size = UDim2.new(1, -4, 0, Bot._riftDropOpen and 192 or 34)
 end)
+Bot._riftPrioStateLbl = infoLabel(hatchPage, "rift priority: press SCAN RIFTS", 18)
 Bot._riftScanBtn = button(hatchPage, "SCAN RIFTS", COL.btn, function()
     if dead() then return end
     if Bot.riftScan then pcall(Bot.riftScan) end
 end)
+-- v119 priority rows live here (Bot.* only, no new chunk locals).
+Bot._riftPrioHost = new("ScrollingFrame", {
+    Size = UDim2.new(1, -4, 0, 132),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    ScrollBarThickness = 4,
+    CanvasSize = UDim2.new(0, 0, 0, 0),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    ZIndex = 11,
+}, hatchPage)
+new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, Bot._riftPrioHost)
 Bot._riftGoBtn = button(hatchPage, "TELEPORT TO RIFT", COL.good, function()
     if dead() then return end
     task.spawn(function()
@@ -2210,6 +2247,11 @@ local function selfTestReport()
     line("travel tries/ok", (Bot.hatchState and Bot.hatchState.travelTries or 0) .. "/" .. (Bot.hatchState and Bot.hatchState.travelOk or 0))
     line("potions picked", (function() local n = 0 if CFG.Potions then for _, v in pairs(CFG.Potions) do if v then n += 1 end end end return tostring(n) end)())
     line("potions auto", (CFG.AutoPotions and "ON" or "OFF") .. " every=" .. tostring(CFG.PotionEveryMin) .. "min amount=" .. tostring(CFG.PotionAmount) .. " next=" .. (Bot.potionNextAt and tostring(math.floor(Bot.potionNextAt)) or "?"))
+    line("rift auto", (CFG.RiftAuto and "ON" or "OFF") .. " clock=" .. (CFG.RiftClockOn and "ON" or "OFF")
+        .. " prios=" .. table.concat(CFG.RiftPrios or {}, ","))
+    line("rift active", (#(Bot._riftActive or {}) .. " live: " .. table.concat(
+        (function() local t = {} for _, r in ipairs(Bot._riftActive or {}) do t[#t + 1] = r.name .. (r.luck and (" x" .. r.luck) or "") end return t end)(), ", ")))
+    line("rift wanted", (function() local w, wp = Bot.riftWanted and Bot.riftWanted(Bot._riftActive) if w then return tostring(wp) .. " " .. w.name end return "none" end)())
     L[#L + 1] = "----- pickups -----"
     line("remote", Pickups.remote() and "ok" or "NOT FOUND")
     line("sent total/got", (Pickups.sent or 0) .. "/" .. (Pickups.got or 0))
@@ -2536,6 +2578,18 @@ function Bot.riftScan()
     end
     table.sort(out, function(a, b) return (a.luck or 0) > (b.luck or 0) end)
     Bot._riftList = out
+    -- v119: keep priority rows in sync with the scan (same call).
+    if Bot._riftPrioRebuild then pcall(Bot._riftPrioRebuild, out) end
+    if Bot._riftPrioStateLbl then
+        local onN = 0
+        for pi, pn in ipairs(CFG.RiftPrios or {}) do
+            local hit = nil
+            for _, r in ipairs(out) do if r.name == pn then hit = r break end end
+            if hit then onN += 1 end
+        end
+        Bot._riftPrioStateLbl.Text = ("rift priority: %d of %d active | %s"):format(onN, #(CFG.RiftPrios or {}),
+            onN > 0 and "will jump" or "none active - hatching normal egg")
+    end
     local names, lines = {}, {}
     for i, r in ipairs(out) do
         names[i] = ("%d. %s%s"):format(i, r.name, r.luck and (" x" .. r.luck) or "")
@@ -2612,6 +2666,150 @@ function Bot.riftGo(pick)
     log(("rift teleport: %s%s | sent=%s | now %s studs away"):format(
         tostring(pick.name), pick.luck and (" x" .. pick.luck) or "", tostring(sent), distTxt))
     return sent
+end
+
+-- v119 rift interrupt. The catalog is every rift name the game
+-- knows (live model names + priority picks + def-suffix matches);
+-- the active list is what is loaded in the server right now.
+-- Lowest priority number wins when several picked rifts are active.
+Bot._riftCatalog = Bot._riftCatalog or {}
+Bot._riftActive = Bot._riftActive or {}
+Bot._riftNextScanAt = 0
+Bot._riftLastPick = nil
+
+function Bot.riftPrioOf(name)
+    for i, n in ipairs(CFG.RiftPrios or {}) do
+        if n == name then return i end
+    end
+    return nil
+end
+
+function Bot.riftCatalog()
+    local seen, out = {}, {}
+    local function add(n)
+        if type(n) == "string" and n ~= "" and not seen[n] then
+            seen[n] = true out[#out + 1] = n
+        end
+    end
+    for _, r in ipairs(Bot._riftList or {}) do add(r.name) end
+    for _, n in ipairs(CFG.RiftPrios or {}) do add(n) end
+    local ok, defs = pcall(function() return require(RS.Shared.Data.Eggs) end)
+    if ok and type(defs) == "table" then
+        for name in pairs(defs) do
+            if type(name) == "string" and name:lower():find("rift", 1, true) then add(name) end
+        end
+    end
+    table.sort(out)
+    Bot._riftCatalog = out
+    return out
+end
+
+function Bot.riftActiveList()
+    local out = Bot.riftScan()
+    Bot._riftActive = out
+    return out
+end
+
+function Bot.riftWanted(active)
+    if not CFG.RiftAuto then return nil end
+    if not Bot.running then return nil end
+    local byName = {}
+    for _, r in ipairs(active or {}) do byName[r.name] = r end
+    for _, pn in ipairs(CFG.RiftPrios or {}) do
+        local r = byName[pn]
+        if r and r.model and r.model.Parent then
+            if CFG.RiftClockOn and not r.timer then
+                -- log once per rift until its timer shows
+                if Bot._riftClockSkip ~= pn then
+                    Bot._riftClockSkip = pn
+                    log(("rift %s: loaded but no timer shown - skipping (clock gate on)"):format(pn))
+                end
+            else
+                Bot._riftClockSkip = nil
+                return r, Bot.riftPrioOf(pn)
+            end
+        end
+    end
+    return nil
+end
+
+function Bot.riftPrioRebuild(active)
+    -- rows for the catalog of rift names. Priority 1/2/3 in order.
+    local catalog = Bot.riftCatalog()
+    if not Bot._riftPrioHost then return end
+    for _, c in ipairs(Bot._riftPrioHost:GetChildren()) do
+        if c:IsA("TextButton") then c:Destroy() end
+    end
+    local holder = Bot._riftPrioHost
+    for _, nm in ipairs(catalog) do
+        local name = nm
+        local prio = Bot.riftPrioOf(name)
+        local actTxt = "off"
+        if prio then
+            actTxt = tostring(prio)
+        end
+        local b = new("TextButton", {
+            Size = UDim2.new(1, -4, 0, 26),
+            BackgroundColor3 = prio and COL.good or COL.panel,
+            Text = ("  [%s]  %s"):format(actTxt, name),
+            TextColor3 = prio and Color3.new(0, 0, 0) or COL.text,
+            Font = Enum.Font.GothamBold,
+            TextSize = 11,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            BorderSizePixel = 0,
+            ZIndex = 12,
+            AutoButtonColor = false,
+        }, holder)
+        corner(b, 5)
+        b.MouseButton1Click:Connect(function()
+            if dead() then return end
+            local list = CFG.RiftPrios or {}
+            local cur = nil
+            for i, n in ipairs(list) do if n == name then cur = i break end end
+            if cur == nil then
+                if #list >= 3 then
+                    log(("rift priority full (1/2/3 set) - tap a picked row to free a slot first"))
+                    return
+                end
+                list[#list + 1] = name
+                log(("rift priority set: %s = %d"):format(name, #list))
+            elseif cur < 3 then
+                table.remove(list, cur)
+                table.insert(list, math.min(cur + 1, 3), name)
+                if #list > 3 then
+                    log(("rift priority: %s -> %d (list capped at 3)"):format(name, math.min(cur + 1, 3)))
+                else
+                    log(("rift priority set: %s = %d"):format(name, cur + 1))
+                end
+            else
+                table.remove(list, cur)
+                log(("rift priority off: %s"):format(name))
+            end
+            CFG.RiftPrios = list
+            Bot.saveSettings()
+            if Bot._riftPrioRebuild then pcall(Bot._riftPrioRebuild, Bot._riftActive) end
+        end)
+    end
+end
+
+-- Egg name for a rift model: strip a trailing "-egg" id style.
+function Bot.riftEggOf(riftName)
+    if type(riftName) ~= "string" then return nil end
+    local want = riftName:lower()
+    if want:sub(-4) == "-egg" then want = want:sub(1, -5) end
+    local ok, defs = pcall(function() return require(RS.Shared.Data.Eggs) end)
+    if ok and type(defs) == "table" then
+        for name in pairs(defs) do
+            if type(name) == "string" then
+                local low = name:lower():gsub(" egg$", "")
+                if low == want then return name end
+            end
+        end
+    end
+    local t = riftName:gsub("%-([%a])", function(c) return " " .. c:upper() end)
+    if t:sub(1, 1) == "-" then t = t:sub(2) end
+    t = t:gsub("^(%a)", function(c) return c:upper() end) .. " Egg"
+    return t
 end
 
 local function fire(key, ...)
@@ -2926,6 +3124,42 @@ task.spawn(function()
         local okR, errR = pcall(Bot.eggPickRefresh)
         if not okR then log("egg picker refresh error: " .. tostring(errR):sub(1, 140)) end
         task.wait(10)
+    end
+end)
+
+-- v119: background rift scan. Every 30 s, read the live rifts and
+-- refresh the priority header. Only while the bot runs. The hatch
+-- loop interrupt above does the jumping; this thread keeps the
+-- header and logs current when several picked rifts are live.
+task.spawn(function()
+    while true do
+        if dead() then break end
+        if Bot.running and CFG.RiftAuto then
+            local okS, errS = pcall(function()
+                local active = Bot.riftActiveList()
+                if Bot._riftPrioStateLbl then
+                    local onN = 0
+                    for _, pn in ipairs(CFG.RiftPrios or {}) do
+                        for _, r in ipairs(active or {}) do
+                            if r.name == pn and r.model and r.model.Parent then onN += 1 break end
+                        end
+                    end
+                    Bot._riftPrioStateLbl.Text = ("rift priority: %d of %d active | %s"):format(
+                        onN, #(CFG.RiftPrios or {}),
+                        onN > 0 and "will jump" or "none active - hatching normal egg")
+                end
+                if Bot._riftPrioRebuild then pcall(Bot._riftPrioRebuild, active) end
+            end)
+            if not okS then log("rift scan error: " .. tostring(errS):sub(1, 140)) end
+            local want, wp = nil, nil
+            local okW, wv, wpp = pcall(Bot.riftWanted, Bot._riftActive)
+            if okW then want, wp = wv, wpp end
+            if want then
+                log(("rift scan: priority %s %s is active (luck %s)"):format(
+                    tostring(wp or "?"), tostring(want.name), tostring(want.luck or "?")))
+            end
+        end
+        task.wait(30)
     end
 end)
 
@@ -5401,31 +5635,32 @@ end
 -- 300 studs away (or missing) first takes the game's Teleport to the
 -- egg's island/world/event spawn; then the finder caches clear and
 -- the model is looked for again. Own travel clears the portal pause.
-local function hatchGoToEgg()
-    local m = findEggByName(CFG.EggName)
+local function hatchGoToEgg(eggName)
+    eggName = eggName or CFG.EggName
+    local m = findEggByName(eggName)
     local r = here()
     local dist = nil
     if m then
         pcall(function() dist = (m:GetPivot().Position - r).Magnitude end)
     end
     if not (m and dist and dist < 300) then
-        local target = eggTeleportTarget(CFG.EggName)
+        local target = eggTeleportTarget(eggName)
         if target and r ~= Vector3.zero then
             local now = os.clock()
             if now - (Bot.hatchState.travelAt or 0) <= 8 then
-                return false, "travelling to " .. CFG.EggName
+                return false, "travelling to " .. eggName
             end
             Bot.hatchState.travelAt = now
             local spawnName = "?"
             pcall(function() spawnName = target:GetFullName() end)
             local sent = fire("Teleport", target:GetFullName())
             task.wait(2.5)
-            EggFindCache[CFG.EggName] = nil
+            EggFindCache[eggName] = nil
             EggFindCache._scanAt = -100
             Bot._eggMissName, Bot._eggMissAt = nil, 0
-            m = findEggByName(CFG.EggName)
+            m = findEggByName(eggName)
             log(("hatch travel: egg=%s | spawn=%s | sent=%s | model after travel=%s"):format(
-                tostring(CFG.EggName), spawnName, tostring(sent), m and "found" or "NOT FOUND"))
+                tostring(eggName), spawnName, tostring(sent), m and "found" or "NOT FOUND"))
             Bot.hatchState.travelTries = (Bot.hatchState.travelTries or 0) + 1
             if m then Bot.hatchState.travelOk = (Bot.hatchState.travelOk or 0) + 1 end
             Bot.hatchState.lastWhy = ("travel spawn=%s sent=%s model=%s"):format(spawnName, tostring(sent), m and "found" or "NOT FOUND")
@@ -5435,13 +5670,13 @@ local function hatchGoToEgg()
             -- returning "egg not loaded" with no travel record.
             local now = os.clock()
             if now - (Bot.hatchState.travelAt or 0) <= 8 then
-                return false, "travelling to " .. CFG.EggName
+                return false, "travelling to " .. eggName
             end
             Bot.hatchState.travelAt = now
             Bot.hatchState.travelTries = (Bot.hatchState.travelTries or 0) + 1
             Bot.hatchState.lastWhy = "travel spawn=NONE FOUND model=NOT FOUND"
             log(("hatch travel: egg=%s | spawn=NONE FOUND | sent=nil | model after travel=NOT FOUND"):format(
-                tostring(CFG.EggName)))
+                tostring(eggName)))
         end
     end
     if not m then return false, "egg not loaded: go near it once" end
@@ -5453,12 +5688,13 @@ local function hatchGoToEgg()
     return true, nil
 end
 
-local function hatch(egg)
+local function hatch(egg, eggName)
+    eggName = eggName or CFG.EggName
     Bot.jobGen = Bot.gen
     if not remoteEvent or not egg then return false, "no egg" end
     -- The send always uses the egg def name, never a model name.
     -- A model that is not the exact def-named Model is a false egg.
-    if not egg:IsA("Model") or egg.Name:lower() ~= CFG.EggName:lower() then return false, "not an egg model" end
+    if not egg:IsA("Model") or egg.Name:lower() ~= eggName:lower() then return false, "not an egg model" end
     local base = eggPosition(egg)
     if not base then return false, "no pivot" end
     -- v102: travel is the step's job (hatchGoToEgg). By the time the
@@ -5471,7 +5707,7 @@ local function hatch(egg)
         -- sent-count fallback: no fresh payload = not counted.
         local beforeAt = Bot.hatchLast.at or 0
         if not Bot.botLive() then return false, "stopped" end
-        local ok = pcall(function() remoteEvent:FireServer("HatchEgg", CFG.EggName, CFG.HatchCount) end)
+        local ok = pcall(function() remoteEvent:FireServer("HatchEgg", eggName, CFG.HatchCount) end)
         if not ok then return false, "send failed" end
         local t0 = os.clock()
         while os.clock() - t0 < 0.8 do
@@ -5488,14 +5724,14 @@ local function hatch(egg)
     for _, count in ipairs({ CFG.HatchCount, 1 }) do
         if not Bot.botLive() then return false, "stopped" end
         local before = LP:GetAttribute("NextEggOpenAt") or 0
-        remoteEvent:FireServer("HatchEgg", CFG.EggName, count)
+        remoteEvent:FireServer("HatchEgg", eggName, count)
         local t0 = os.clock()
         while os.clock() - t0 < CFG.HatchWait do
             local at = LP:GetAttribute("NextEggOpenAt")
             if type(at) == "number" and at > before then return true, count end
             task.wait(0.1)
         end
-        log(("hatch %s x%d: no cooldown jump"):format(CFG.EggName, count))
+        log(("hatch %s x%d: no cooldown jump"):format(eggName, count))
     end
     return false, "no hatch"
 end
@@ -5505,6 +5741,61 @@ local function hatchLoopStep()
     if not CFG.Hatch then
         if eggLbl then eggLbl.Text = "egg: off" end
         return CFG.ScanEvery
+    end
+    -- v119 rift interrupt: when Auto jump is on, a 30 s scan picks
+    -- the lowest-numbered priority rift that is live right now.
+    -- A hit teleports there and hatches its egg (same FastHatch
+    -- counts as the normal egg). No hit falls through to the
+    -- normal egg below.
+    local nowR = os.clock()
+    if CFG.RiftAuto and Bot.running and nowR >= (Bot._riftNextScanAt or 0) then
+        Bot._riftNextScanAt = nowR + 30
+        local active = nil
+        local okA, act = pcall(Bot.riftActiveList)
+        if okA then active = act end
+        local want, wantPrio = nil, nil
+        if active then
+            local okW, wv, wp = pcall(Bot.riftWanted, active)
+            if okW then want, wantPrio = wv, wp end
+        end
+        if want then
+            local eggNameR = Bot.riftEggOf(want.name) or CFG.EggName
+            log(("rift interrupt: priority %s %s active (luck %s%s) - jumping"):format(
+                tostring(wantPrio or "?"), tostring(want.name), tostring(want.luck or "?"),
+                want.timer and (" | " .. want.timer .. " left") or ""))
+            hatchHoldTap("rift jump", 12)
+            local okG, resG = pcall(Bot.riftGo, want)
+            if not Bot.botLive() then return 0.5 end
+            task.wait(0.5)
+            if not Bot.botLive() then return 0.5 end
+            local rm = findEggByName(eggNameR)
+            if not rm then
+                hatchHoldTap("rift jump", 12)
+                local okT, whyT = pcall(hatchGoToEgg, eggNameR)
+                if okT and whyT == true then rm = findEggByName(eggNameR) end
+            end
+            if rm then
+                local okH, nH = hatch(rm, eggNameR)
+                if okH then
+                    Bot.hatchState.failN, Bot.hatchState.failUntil = 0, 0
+                    Bot.hatched += nH
+                    Bot.hatchState.at = os.clock()
+                    if refreshStats then refreshStats() end
+                    log(("hatched rift egg %s x%d"):format(eggNameR, nH))
+                    if eggLbl then eggLbl.Text = "egg: hatched rift " .. eggNameR end
+                else
+                    if eggLbl then eggLbl.Text = "egg: rift " .. eggNameR .. " " .. tostring(nH or "failed") end
+                    log(("rift egg %s: %s - back to normal egg"):format(eggNameR, tostring(nH or "failed")))
+                end
+                return CFG.FastHatch and (CFG.HatchDelay or 0.25) or 0.5
+            else
+                if eggLbl then eggLbl.Text = "egg: rift egg not loaded: " .. eggNameR end
+                log(("rift egg %s not loaded after jump - back to normal egg"):format(eggNameR))
+                return 1
+            end
+        else
+            if eggLbl then eggLbl.Text = "egg: scanning rifts... none picked active" end
+        end
     end
     -- v94: main-loop hold. While gifts, chests, challenges,
     -- pickups, onboarding or inventory move the player (move lock
