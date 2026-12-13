@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v75 - admin panel
+--[[ BGSI | YeonINFINITY v76 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -70,7 +70,15 @@
              runs, so the burst now learns the gap. A refused send
              retries (4 in a row stops the pass) and the gap grows
              +0.2s, a good open drops it 0.05s. Floor 0.15s,
-             ceiling 1.5s. 20-opens goal, 3x send ceiling. v52 (Studio audit): world
+             ceiling 1.5s. 20-opens goal, 3x send ceiling.
+             v76 Inventory tab (bag items, not chests). Studio
+             source: Powerups.Type is "Egg" or "Gift". Egg sends
+             HatchPowerupEgg(name, min(12, count)) behind
+             NextEggOpenAt; a box sends UseGift(name, min(count, 50))
+             and drops Gift models in Rendered.Gifts, each claimed
+             with ClaimGift(name). Spent count and a gone gift are
+             the proofs. Two toggles only.
+             v52 (Studio audit): world
              chests are Parts in workspace.Rendered.Chests and
              rift chests are Models in workspace.Rendered.Rifts;
              both open from the prompt path ClaimChest(name),
@@ -271,6 +279,9 @@ local CFG = {
     KeyNoLimit  = false,
     -- rift chests: walk once, then send the key opens back to back
     ChestFast   = true,
+    -- inventory items (bag, not chests)
+    AutoBoxes   = true,
+    AutoEggItems = true,
     -- key chests: spend at most this many stored keys. 0 = never.
     KeyGolden   = 0,
     KeyRoyal    = 0,
@@ -296,11 +307,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v75/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v76/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 75
+local YEON_VERSION = 76
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -347,6 +358,8 @@ function Bot.saveSettings()
             AutoPeppermint = CFG.AutoPeppermint,
             KeyNoLimit = CFG.KeyNoLimit,
             ChestFast = CFG.ChestFast,
+            AutoBoxes = CFG.AutoBoxes,
+            AutoEggItems = CFG.AutoEggItems,
             KeyCounts = { Golden = CFG.KeyGolden, Royal = CFG.KeyRoyal,
                           Super = CFG.KeySuper, Dice = CFG.KeyDice,
                           Season = CFG.KeySeason,
@@ -381,7 +394,8 @@ function Bot.loadSettings()
     for _, k in ipairs({ "Onboarding", "AutoPickups", "BlockAFK", "KeepAlive", "AutoPrizes",
                          "AutoMiles", "AutoDaily", "AutoPlay", "AutoPass", "AutoChal",
                          "AutoChests", "AutoPeppermint", "AutoPresentRain",
-                         "KeyNoLimit", "ChestFast" }) do
+                         "KeyNoLimit", "ChestFast",
+                         "AutoBoxes", "AutoEggItems" }) do
         local b = bool(d[k]) if b ~= nil then CFG[k] = b end
     end
     if type(d.KeyCounts) == "table" then
@@ -1298,6 +1312,26 @@ chestNowBtn = button(chestPage, "CHECK CHESTS NOW", COL.btn, function()
     Bot.chestCheck()
 end)
 local _chestSeed = pcall(function() if Bot.chestLine then Bot.chestLine() end end)
+
+--------------------------------------------------------------------- inventory tab
+-- Bag items. Studio source pins the paths (v76):
+-- Shared.Data.Powerups.Type is "Egg" or "Gift" (a box/present).
+-- Egg: HatchPowerupEgg(<item>, min(12, count)), gated by the
+--      LocalPlayer attribute NextEggOpenAt.
+-- Box: UseGift(<item>, min(count, 50)) (Constants.MaxSpawnableLimit).
+--      The box drops Gift models in workspace.Rendered.Gifts; a
+--      player hits a gift 8 times and the client sends
+--      ClaimGift(<gift name>). PhysicalItem.Gift.
+addTab("Inventory")
+local invPage = Tab.Inventory.page
+invBoxesToggle = row(invPage, "Auto open all boxes", CFG.AutoBoxes, function(v) CFG.AutoBoxes = v; Bot.saveSettings() end)
+invEggsToggle = row(invPage, "Auto open all eggs", CFG.AutoEggItems, function(v) CFG.AutoEggItems = v; Bot.saveSettings() end)
+caption(invPage, "BAG")
+local invLbl = infoLabel(invPage, "inventory: reading data", 104)
+invNowBtn = button(invPage, "CHECK INVENTORY NOW", COL.btn, function()
+    if dead() then return end
+    Bot.invCheck()
+end)
 
 -- Webhook
 addTab("Webhook")
@@ -5387,6 +5421,224 @@ function Bot.claimPresentRain()
     end
 end
 
+--------------------------------------------------------------------- inventory
+-- Bag items (v76). Pinned from Studio source:
+-- Shared.Data.Powerups marks every item with a Type. "Egg" is an
+-- inventory egg, "Gift" is a box/present. Client.Gui.Frames.Inventory
+-- (startAutoExclusiveEgg, startAutoMysteryBox) shows the real calls:
+--   egg: FireServer("HatchPowerupEgg", <item>, min(12, count))
+--        only when LocalPlayer attribute NextEggOpenAt is past.
+--   box: FireServer("UseGift", <item>, min(count, 50))
+--        (Constants.MaxSpawnableLimit = 50).
+-- The box drops Gift models in workspace.Rendered.Gifts, named after
+-- the item. A player hits a gift 8 times and the client then sends
+-- ClaimGift(<gift name>) (PhysicalItem.Gift -> Collect). This bot
+-- walks to each gift (the game checks 15 studs, flat) and sends
+-- ClaimGift. A gift that leaves the folder is the proof; a spent
+-- item count is the proof for an egg or a box.
+Bot.inv = Bot.inv or { cache = nil, opened = 0, giftsGot = 0, eggsGot = 0 }
+
+function Bot.invLists()
+    Bot.inv = Bot.inv or {}
+    if Bot.inv.cache then return Bot.inv.cache end
+    local boxes, eggs = {}, {}
+    local ok, data = pcall(function() return require(RS.Shared.Data.Powerups) end)
+    if ok and type(data) == "table" then
+        for name, def in pairs(data) do
+            if type(name) == "string" and type(def) == "table" then
+                if def.Type == "Gift" then
+                    boxes[#boxes + 1] = name
+                elseif def.Type == "Egg" then
+                    eggs[#eggs + 1] = name
+                end
+            end
+        end
+    end
+    if #boxes == 0 or #eggs == 0 then
+        -- Data module unreadable in this executor: read the owned
+        -- counts and split by name. Same names, weaker test.
+        log("inventory: Powerups data unreadable - using name fallback")
+        local d = playerData()
+        if type(d) == "table" and type(d.Powerups) == "table" then
+            for name in pairs(d.Powerups) do
+                if type(name) == "string" then
+                    local isEgg = (name:sub(-3) == "Egg")
+                    local isBox = (not isEgg) and (name:find("Box", 1, true) ~= nil
+                        or name:find("Crate", 1, true) ~= nil
+                        or name:find("Gift", 1, true) ~= nil
+                        or name:find("Present", 1, true) ~= nil)
+                    if isEgg and not table.find(eggs, name) then eggs[#eggs + 1] = name end
+                    if isBox and not table.find(boxes, name) then boxes[#boxes + 1] = name end
+                end
+            end
+        end
+    end
+    table.sort(boxes)
+    table.sort(eggs)
+    Bot.inv.cache = { boxes = boxes, eggs = eggs }
+    log(("inventory lists: %d box item(s), %d egg item(s)"):format(#boxes, #eggs))
+    return Bot.inv.cache
+end
+
+local function invGifts()
+    local rendered = WS:FindFirstChild("Rendered")
+    local folder = rendered and rendered:FindFirstChild("Gifts")
+    if not folder then return {} end
+    return folder:GetChildren()
+end
+
+local function invCount(name)
+    local d = playerData()
+    if type(d) ~= "table" or type(d.Powerups) ~= "table" then return nil end
+    return tonumber(d.Powerups[name]) or 0
+end
+
+-- Claim what the boxes dropped. Each gift is a model in
+-- Rendered.Gifts; the client's own path ends in ClaimGift(name).
+function Bot.invClaimGifts()
+    local gifts = invGifts()
+    if #gifts == 0 then return 0 end
+    local got = 0
+    for _, g in ipairs(gifts) do
+        if dead() then break end
+        local name = g.Name
+        local pos = nil
+        pcall(function() pos = g:GetPivot().Position end)
+        if pos then
+            local me = here()
+            local flat = Vector3.new(pos.X - me.X, 0, pos.Z - me.Z).Magnitude
+            if flat > 12 then goTo(pos, 2) task.wait(0.2) end
+            Bot.moveUntil = os.clock() + 10
+            Bot.moveOwner = "inv"
+            Bot.moveWhy = "gift claim"
+            local sent = fire("ClaimGift", name)
+            log(("gift claim %s | flatDist=%s | fireOk=%s"):format(
+                name, tostring(math.floor(flat)), tostring(sent)))
+            local gone = false
+            for _ = 1, 15 do
+                task.wait(0.2)
+                if not g.Parent then gone = true break end
+            end
+            if gone then
+                got = got + 1
+                log(("gift claimed %s | model gone (proof)"):format(name))
+            else
+                log(("gift claim %s REJECT | model still in Rendered.Gifts"):format(name))
+            end
+        end
+    end
+    if Bot.moveOwner == "inv" then Bot.moveUntil = 0 Bot.moveOwner = nil end
+    Bot.inv.giftsGot = (Bot.inv.giftsGot or 0) + got
+    return got
+end
+
+-- Open one box: the first box item with a count above zero. Send is
+-- the game's own call, min(count, 50). Proof: a gift lands in the
+-- folder, or the item count drops.
+function Bot.invOpenBox()
+    local list = Bot.invLists().boxes
+    for _, name in ipairs(list) do
+        local n = invCount(name)
+        if type(n) == "number" and n > 0 then
+            local count = math.min(n, 50)
+            local before = #invGifts()
+            local sent = fire("UseGift", name, count)
+            log(("box open %s | have=%d send=%d | fireOk=%s"):format(name, n, count, tostring(sent)))
+            if not sent then return false end
+            local made = 0
+            for _ = 1, 25 do
+                task.wait(0.15)
+                local nowN = #invGifts()
+                if nowN > before then made = nowN - before break end
+            end
+            local left = invCount(name)
+            if made > 0 or (type(left) == "number" and left < n) then
+                Bot.inv.opened = (Bot.inv.opened or 0) + math.max(1, n - (left or n))
+                log(("box opened %s | gifts now=%d | items now=%s (proof)"):format(
+                    name, #invGifts(), tostring(left)))
+                return true
+            end
+            log(("box open %s REJECT | no gift, no item spent | items still %s"):format(name, tostring(left)))
+            return false
+        end
+    end
+    return false
+end
+
+-- Open one inventory egg. The game sends min(12, count) and gates on
+-- NextEggOpenAt, exactly what hatchReady() reads.
+function Bot.invOpenEgg()
+    if not hatchReady() then return false end
+    local list = Bot.invLists().eggs
+    for _, name in ipairs(list) do
+        local n = invCount(name)
+        if type(n) == "number" and n > 0 then
+            local count = math.min(n, 12)
+            local sent = fire("HatchPowerupEgg", name, count)
+            log(("egg item %s | have=%d send=%d | fireOk=%s"):format(name, n, count, tostring(sent)))
+            if not sent then return false end
+            local after = nil
+            for _ = 1, 30 do
+                task.wait(0.2)
+                local nowN = invCount(name)
+                if type(nowN) == "number" and nowN < n then after = nowN break end
+            end
+            if after then
+                Bot.inv.eggsGot = (Bot.inv.eggsGot or 0) + 1
+                log(("egg item opened %s | count %d -> %d (proof)"):format(name, n, after))
+                return true
+            end
+            log(("egg item %s REJECT | count still %s"):format(name, tostring(n)))
+            return false
+        end
+    end
+    return false
+end
+
+function Bot.invLine()
+    local lists = Bot.invLists()
+    local d = playerData()
+    local rows = {
+        ("boxes: %s | box items owned: %d"):format(CFG.AutoBoxes and "ON" or "OFF", 0),
+        ("eggs: %s | egg items owned: %d"):format(CFG.AutoEggItems and "ON" or "OFF", 0),
+        ("opened %d box(es) | gifts claimed %d | egg batches %d"):format(
+            Bot.inv.opened or 0, Bot.inv.giftsGot or 0, Bot.inv.eggsGot or 0),
+        ("gifts on the ground: %d"):format(#invGifts()),
+    }
+    local bOwned, eOwned = 0, 0
+    if type(d) == "table" and type(d.Powerups) == "table" then
+        for _, name in ipairs(lists.boxes) do
+            local n = tonumber(d.Powerups[name]) or 0
+            if n > 0 then bOwned = bOwned + 1 end
+        end
+        for _, name in ipairs(lists.eggs) do
+            local n = tonumber(d.Powerups[name]) or 0
+            if n > 0 then eOwned = eOwned + 1 end
+        end
+    end
+    rows[1] = ("boxes: %s | box items owned: %d"):format(CFG.AutoBoxes and "ON" or "OFF", bOwned)
+    rows[2] = ("eggs: %s | egg items owned: %d"):format(CFG.AutoEggItems and "ON" or "OFF", eOwned)
+    return table.concat(rows, "\n")
+end
+
+function Bot.openInventory()
+    local did = false
+    if CFG.AutoBoxes then
+        if Bot.invClaimGifts() > 0 then did = true end
+        if #invGifts() == 0 and Bot.invOpenBox() then did = true end
+    end
+    if CFG.AutoEggItems and Bot.invOpenEgg() then did = true end
+    pcall(function() if invLbl then invLbl.Text = Bot.invLine() end end)
+    return did
+end
+
+function Bot.invCheck()
+    log("CHECK INVENTORY | " .. Bot.invLine():gsub("\n", " | "))
+    Bot.inv.cache = nil
+    Bot.openInventory()
+    setFooter("inventory checked")
+end
+
 function Bot.claimLoopStart(name, tokenAttr, fn, waitS)
     local state = { stamp = 0, token = nil, running = false }
     local function startInner()
@@ -5400,7 +5652,8 @@ function Bot.claimLoopStart(name, tokenAttr, fn, waitS)
                     local okAttr, cur = pcall(function() return LP:GetAttribute(tokenAttr) end)
                     if okAttr and cur ~= state.token then break end
                     state.stamp = os.clock()
-                    if CFG.AutoPrizes or CFG.AutoPass or CFG.AutoChests or CFG.AutoPresentRain then
+                    if CFG.AutoPrizes or CFG.AutoPass or CFG.AutoChests or CFG.AutoPresentRain
+                        or CFG.AutoBoxes or CFG.AutoEggItems then
                         local ok, err = pcall(fn)
                         if not ok then log(name .. " loop error: " .. tostring(err)) end
                         -- Lock safety (v62): only the chest pass clears, only its own lock.
@@ -5444,3 +5697,4 @@ Bot.claimLoopStart("prize", "YeonPrizeLoop", claimPrizes, 3)
 Bot.claimLoopStart("pass", "YeonPassLoop", Bot.claimPass, 4)
 Bot.claimLoopStart("chest", "YeonChestLoop", Bot.claimChests, 5)
 Bot.claimLoopStart("rain", "YeonRainLoop", Bot.claimPresentRain, 2)
+Bot.claimLoopStart("inventory", "YeonInvLoop", Bot.openInventory, 2)
