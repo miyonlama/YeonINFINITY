@@ -342,6 +342,18 @@
              DECREASED, a press that does not spend shows UNCONFIRMED
              and sends nothing more that step. One spend action per
              step stays the rule.
+             v130: fast hatch refused in the Ice Palace even
+             with the egg prompt showing, while a manual
+             prompt click worked. The prompt sends x1; fast
+             hatch sent the full batch blind (x6). The
+             Northern Egg costs 5000 Ice Shards each, so x6
+             needs 30000 and the server refuses the whole
+             batch when the balance covers fewer. Fast hatch
+             now clamps the send to what the readable balance
+             affords, retries x1 once if a bulk send gets no
+             payload, waits 2 s for the payload, and names
+             the cost and balance in the refusal label.
+             Counting stays payload-only.
              v129: Auto collect Ice Shards (Main tab) did
              nothing. Clauded runs its pickup collect as an
              own fast loop (0.25 s, separate from its farm
@@ -690,11 +702,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v129/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v130/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 129
+local YEON_VERSION = 130
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -6167,20 +6179,76 @@ local function hatch(egg, eggName)
         -- pets in a FRESH HatchEgg payload (the tap stamps
         -- Bot.hatchLast.at on arrival). No cooldown proof, no
         -- sent-count fallback: no fresh payload = not counted.
-        local beforeAt = Bot.hatchLast.at or 0
-        if not Bot.botLive() then return false, "stopped" end
-        local ok = pcall(function() remoteEvent:FireServer("HatchEgg", eggName, CFG.HatchCount) end)
-        if not ok then return false, "send failed" end
-        local t0 = os.clock()
-        while os.clock() - t0 < 0.8 do
-            if (Bot.hatchLast.at or 0) > beforeAt then
-                local n = #(Bot.hatchLast.pets or {})
-                if n > 0 then return true, n end
-                return false, "payload with no pets - not counted"
+        -- v130: a blind bulk send is refused whole when the
+        -- balance covers fewer eggs than the batch (the game
+        -- prompt sends x1 and works; Northern Egg costs 5000
+        -- IceCrystal each, x6 needs 30000). Clamp the send to
+        -- what the readable balance affords; if a bulk send
+        -- still gets no payload, try x1 once. Counting stays
+        -- payload-only: no fresh payload, no count.
+        local needAmt, needCur = nil, nil
+        local defsNow = EggLive.defs
+        if defsNow and defsNow[eggName] then needAmt, needCur = eggDefCost(defsNow[eggName]) end
+        local bal = nil
+        if needCur then
+            bal = balanceOf(needCur)
+            if bal == nil then
+                local dNow = playerData()
+                if type(dNow) == "table" then
+                    local wantCur = tostring(needCur):lower():gsub("[%s_%-]", "")
+                    for k, v in pairs(dNow) do
+                        if type(k) == "string" and k:lower():gsub("[%s_%-]", "") == wantCur then
+                            if type(v) == "table" then v = v.Amount end
+                            bal = tonumber(v)
+                            if bal ~= nil then break end
+                        end
+                    end
+                end
             end
-            task.wait(0.05)
         end
-        return false, "no pet payload - not counted"
+        local count = CFG.HatchCount
+        if needAmt and bal ~= nil then
+            local afford = math.floor(bal / needAmt)
+            if afford < 1 then
+                return false, ("not enough %s for 1 hatch (need %d, have %s) - not counted"):format(
+                    tostring(needCur), needAmt, fmtNum(bal))
+            end
+            count = math.min(count, afford)
+        end
+        local function trySend(nSend)
+            local beforeAt = Bot.hatchLast.at or 0
+            if not Bot.botLive() then return nil end
+            local okS = pcall(function() remoteEvent:FireServer("HatchEgg", eggName, nSend) end)
+            if not okS then return "send failed" end
+            local t0 = os.clock()
+            while os.clock() - t0 < 2 do
+                if (Bot.hatchLast.at or 0) > beforeAt then
+                    local n = #(Bot.hatchLast.pets or {})
+                    if n > 0 then return n end
+                    return "payload with no pets - not counted"
+                end
+                task.wait(0.05)
+            end
+            return "no pet payload - not counted"
+        end
+        local r1 = trySend(count)
+        if type(r1) == "number" then return true, r1 end
+        if r1 == nil then return false, "stopped" end
+        if r1 == "no pet payload - not counted" and count > 1 then
+            local r2 = trySend(1)
+            if type(r2) == "number" then return true, r2 end
+            if r2 == nil then return false, "stopped" end
+            if needAmt and bal ~= nil then
+                return false, ("%s (sent x1 after x%d refused; %d %s each, have %s) - not counted"):format(
+                    tostring(r2), count, needAmt, tostring(needCur), fmtNum(bal))
+            end
+            return false, tostring(r2) .. " (sent x1 after bulk refused) - not counted"
+        end
+        if needAmt and bal ~= nil and r1 == "no pet payload - not counted" then
+            return false, ("%s (sent x%d; %d %s each, have %s) - not counted"):format(
+                tostring(r1), count, needAmt, tostring(needCur), fmtNum(bal))
+        end
+        return false, r1
     end
     task.wait(0.15)
     for _, count in ipairs({ CFG.HatchCount, 1 }) do
