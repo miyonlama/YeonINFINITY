@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v72 - admin panel
+--[[ BGSI | YeonINFINITY v73 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -51,7 +51,16 @@
              KeyNoLimit ignores the KEYS TO SPEND caps (spends when
              keys > 0). Timers read the Cooldowns ready-at time
              first; an unconfirmed send retries in 60s, never the
-             full guessed cooldown. v52 (Studio audit): world
+             full guessed cooldown.
+             v72 (Studio ClientScript, updateRift -> openChest):
+             rift chests never use ClaimChest. The game requires
+             the root within 10 studs of the renamed Prompt part,
+             a key that covers the cost, then sends
+             UnlockRiftChest(<rift key>, multi).
+             v73: one UnlockRiftChest call spends one key. ChestFast
+             walks once, then sends the calls back to back and reads
+             the key count between sends. A spent key proves the send
+             before it. 20 keys per pass, then 3s to the next pass. v52 (Studio audit): world
              chests are Parts in workspace.Rendered.Chests and
              rift chests are Models in workspace.Rendered.Rifts;
              both open from the prompt path ClaimChest(name),
@@ -250,6 +259,8 @@ local CFG = {
     AutoPresentRain = true,
     AutoPeppermint = true,
     KeyNoLimit  = false,
+    -- rift chests: walk once, then send the key opens back to back
+    ChestFast   = true,
     -- key chests: spend at most this many stored keys. 0 = never.
     KeyGolden   = 0,
     KeyRoyal    = 0,
@@ -275,11 +286,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v72/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v73/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 72
+local YEON_VERSION = 73
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -325,6 +336,7 @@ function Bot.saveSettings()
             AutoPresentRain = CFG.AutoPresentRain,
             AutoPeppermint = CFG.AutoPeppermint,
             KeyNoLimit = CFG.KeyNoLimit,
+            ChestFast = CFG.ChestFast,
             KeyCounts = { Golden = CFG.KeyGolden, Royal = CFG.KeyRoyal,
                           Super = CFG.KeySuper, Dice = CFG.KeyDice,
                           Season = CFG.KeySeason,
@@ -359,7 +371,7 @@ function Bot.loadSettings()
     for _, k in ipairs({ "Onboarding", "AutoPickups", "BlockAFK", "KeepAlive", "AutoPrizes",
                          "AutoMiles", "AutoDaily", "AutoPlay", "AutoPass", "AutoChal",
                          "AutoChests", "AutoPeppermint", "AutoPresentRain",
-                         "KeyNoLimit" }) do
+                         "KeyNoLimit", "ChestFast" }) do
         local b = bool(d[k]) if b ~= nil then CFG[k] = b end
     end
     if type(d.KeyCounts) == "table" then
@@ -1262,6 +1274,7 @@ local chestPepLbl = infoLabel(chestPage, "peppermint: reading data", 18)
 spacer(chestPage, 2)
 caption(chestPage, "KEYS TO SPEND (0 = never)")
 keyNoLimitToggle = row(chestPage, "No limit (ignore caps, spend any keys)", CFG.KeyNoLimit, function(v) CFG.KeyNoLimit = v; Bot.saveSettings() end)
+chestFastToggle = row(chestPage, "Fast open rift chests (burst keys)", CFG.ChestFast, function(v) CFG.ChestFast = v; Bot.saveSettings() end)
 field(chestPage, "Golden keys", CFG.KeyGolden, function(s) local n = tonumber(s); if n then CFG.KeyGolden = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
 field(chestPage, "Royal keys", CFG.KeyRoyal, function(s) local n = tonumber(s); if n then CFG.KeyRoyal = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
 field(chestPage, "Super keys", CFG.KeySuper, function(s) local n = tonumber(s); if n then CFG.KeySuper = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
@@ -4695,6 +4708,88 @@ local function chestRiftPresent()
 
 end
 
+-- Find the spawned rift model for a key chest, the same way the
+-- slow proof loop does. Returns nil when that rift is not here.
+local function chestRiftModel(c)
+    local x = nil
+    pcall(function()
+        local rendered = WS:FindFirstChild("Rendered")
+        local rifts = rendered and rendered:FindFirstChild("Rifts")
+        if not rifts then return end
+        for _, ch in ipairs(rifts:GetChildren()) do
+            local info = CHEST_RIFTKEY[ch.Name]
+            if info and info.name == c.name then x = ch return end
+        end
+    end)
+    return x
+end
+
+-- Fast rift open (v73). The game spends one key per
+-- UnlockRiftChest call, so a spent key is the proof for the send
+-- just before it. Walk ONCE, then send the calls back to back and
+-- read the key count after each send. No walk or cooldown read
+-- between sends. A send that spends no key stops the burst (the
+-- chest is busy or gated), so nothing is claimed without proof.
+function Bot.chestRiftBurst(c, maxOpens)
+    local have = chestKeyCount(c)
+    if type(have) ~= "number" then
+        log(("rift burst %s | key field missing - skipped"):format(c.name))
+        return 0
+    end
+    if have <= 0 then return 0 end
+    local goal = math.min(maxOpens, have)
+    local inst = chestRiftModel(c)
+    if not inst then
+        log(("rift burst %s | no rift model in this world - not sent"):format(c.name))
+        return 0
+    end
+    local dist = chestGoTo(inst)
+    if dist == nil or dist > 10 then
+        log(("rift burst %s | dist %s > 10 (rift prompt range) - not sent"):format(
+            c.name, dist ~= nil and tostring(math.floor(dist)) or "?"))
+        return 0
+    end
+    local opened, sent, last = 0, 0, have
+    log(("rift burst %s | keys=%d dist=%s goal=%d sends"):format(
+        c.name, have, tostring(math.floor(dist)), goal))
+    for i = 1, goal do
+        if dead() then break end
+        if not fire("UnlockRiftChest", c.riftkey, false) then
+            log(("rift burst %s | local send failed at %d/%d"):format(c.name, i, goal))
+            break
+        end
+        sent = sent + 1
+        Bot.moveUntil = os.clock() + 5 Bot.moveOwner = "chest"
+        local spent = 0
+        for _ = 1, 12 do
+            task.wait(0.1)
+            local nowK = chestKeyCount(c)
+            if type(nowK) == "number" and nowK < last then
+                spent = last - nowK
+                last = nowK
+                break
+            end
+        end
+        if spent <= 0 then
+            log(("rift burst %s | send %d/%d spent no key - stop (chest busy or gated)"):format(c.name, i, goal))
+            break
+        end
+        opened = opened + spent
+        if spent > 1 then
+            log(("rift burst %s | one send spent %d keys"):format(c.name, spent))
+        end
+        if last <= 0 then break end
+    end
+    if opened > 0 then
+        log(("rift burst %s | PROVED %d key(s) spent over %d send(s) | keys now %d"):format(
+            c.name, opened, sent, last))
+    elseif sent > 0 then
+        log(("rift burst %s | REJECT %d send(s), no key spent | keys still %d"):format(
+            c.name, sent, last))
+    end
+    return opened
+end
+
 function Bot.claimChests()
     -- Safety clear (v61): the lock auto-expires, but never carry
     -- a stale lock into a new pass.
@@ -4822,7 +4917,20 @@ function Bot.claimChests()
                 end
                 local opened = 0
                 local keysBefore = have
-                for step = 1, spendCap do
+                -- Fast path (v73): rift chests skip the per-step walk
+                -- and proof loop and use one burst (Bot.chestRiftBurst).
+                -- The burst reads the key count after every send, so a
+                -- spent key still proves each open.
+                local fastSkip = false
+                if isRiftChest and CFG.ChestFast then
+                    fastSkip = true
+                    local fastCap = math.min(limit, have, 20)
+                    if fastCap < 1 then fastCap = 1 end
+                    opened = Bot.chestRiftBurst(c, fastCap)
+                    local leftNow = chestKeyCount(c)
+                    if type(leftNow) == "number" then keysBefore = leftNow end
+                end
+                for step = 1, fastSkip and 0 or spendCap do
                     if dead() then break end
                     local ra = chestReadyAt(c.name)
                     local cdTxt = ra ~= nil and ("cdLeft=" .. math.max(0, math.floor(ra - chestNow()))) or "cd=none"
@@ -4987,7 +5095,13 @@ function Bot.claimChests()
                 end
                 -- A full reject parks the chest longer, so the gift
                 -- and hatch loops stop losing moves to this walk.
-                Bot.chests.nextAt[c.name] = os.clock() + (opened > 0 and 20 or 90)
+                local waitNext = (opened > 0 and 20 or 90)
+                if isRiftChest and CFG.ChestFast then
+                    -- Keys left: come back in 3s for the next burst.
+                    -- No spend at all: park it, so the walks stop.
+                    waitNext = (opened > 0 and keysBefore > 0) and 3 or 60
+                end
+                Bot.chests.nextAt[c.name] = os.clock() + waitNext
                 if opened > 0 then
                     log(("key chest claimed %s x%d | %s | keys spent proved"):format(c.name, opened, callDesc))
                 end
