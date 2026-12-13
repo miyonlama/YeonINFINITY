@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v97 - admin panel
+--[[ BGSI | YeonINFINITY v98 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -102,6 +102,18 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v98: box gifts claim fast, like a screen tap. The old way
+             did one gift at a time: walk to it, 8 hits with a wait
+             after each hit, then wait up to 2.5 s to prove it left.
+             The screen tap does the same work to all gifts at once;
+             each gift still needs its own 8 hits, sent back to back.
+             The new way steps in range once, sends 8 hits to every
+             ground gift with no waits between hits and no wait
+             between gifts, then proves all of them with one shared
+             wait. Near gifts are hit first. Far gifts still get a
+             walk, unless "Gift taps need no walk" is on, where a
+             far gift is hit first and walked to only if it stays.
+             The click fallback also fires its clicks back to back.
              v97: pickup hold no longer blocks the main tick. The
              hold stays up in the background until the sent models
              are gone (max 5 s, checked without waiting in the tick);
@@ -418,6 +430,7 @@ local CFG = {
     ChestFast   = true,
     -- inventory items (bag, not chests)
     AutoBoxes   = true,
+    GiftAnywhere = false,
     AutoEggItems = true,
     -- key chests: spend at most this many stored keys. 0 = never.
     KeyGolden   = 0,
@@ -463,11 +476,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v97/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v98/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 97
+local YEON_VERSION = 98
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -521,6 +534,7 @@ function Bot.saveSettings()
             KeyNoLimit = CFG.KeyNoLimit,
             ChestFast = CFG.ChestFast,
             AutoBoxes = CFG.AutoBoxes,
+            GiftAnywhere = CFG.GiftAnywhere,
             AutoEggItems = CFG.AutoEggItems,
             Mastery = CFG.Mastery,
             MasteryKeep = { Coins = CFG.MasteryKeepCoins, Gems = CFG.MasteryKeepGems },
@@ -568,7 +582,7 @@ function Bot.loadSettings()
                          "AutoIndex", "AutoGuild",
                          "AutoChests", "AutoPeppermint", "AutoPresentRain",
                          "KeyNoLimit", "ChestFast",
-                         "AutoBoxes", "AutoEggItems", "Mastery" }) do
+                         "AutoBoxes", "GiftAnywhere", "AutoEggItems", "Mastery" }) do
         local b = bool(d[k]) if b ~= nil then CFG[k] = b end
     end
     if type(d.MasteryKeep) == "table" then
@@ -1684,6 +1698,7 @@ Bot.shrineLbls = { bubble = shrineBubbleLbl, ice = shrineIceLbl, dreamer = shrin
 addTab("Inventory")
 local invPage = Tab.Inventory.page
 invBoxesToggle = row(invPage, "Auto open all boxes", CFG.AutoBoxes, function(v) CFG.AutoBoxes = v; Bot.saveSettings() end)
+invGiftWalkToggle = row(invPage, "Gift taps need no walk (hit far gifts first)", CFG.GiftAnywhere, function(v) CFG.GiftAnywhere = v; Bot.saveSettings() end)
 invEggsToggle = row(invPage, "Auto open all eggs", CFG.AutoEggItems, function(v) CFG.AutoEggItems = v; Bot.saveSettings() end)
 caption(invPage, "BAG")
 local invLbl = infoLabel(invPage, "inventory: reading data", 104)
@@ -7793,32 +7808,40 @@ local function invCount(name)
     return tonumber(d.Powerups[name]) or 0
 end
 
--- Fallback (v77): the module is not readable, so click the gifts
--- like a player. The game's own gift object counts a hit on a mouse
--- or touch press while the gift is in range (15 studs, flat). Walk
--- to each gift, aim the screen at it, then send 8 clicks.
+local function giftFlat(pos)
+    if not pos then return nil end
+    local ok, me = pcall(here)
+    if not ok or not me then return nil end
+    return Vector3.new(pos.X - me.X, 0, pos.Z - me.Z).Magnitude
+end
+
+-- Fallback (v77, batched v98): the module is not readable, so click
+-- the gifts like a player. The game's own gift object counts a hit
+-- on a mouse or touch press while the gift is in range (15 studs,
+-- flat). v98 fires the 8 clicks back to back and proves every gift
+-- in the pass with one shared wait, like the screen tap.
 local function invClickGifts()
     local gifts = invGifts()
     if #gifts == 0 then return 0 end
-    local got, tried = 0, 0
+    for _, g in ipairs(gifts) do
+        pcall(function() g._pos = g:GetPivot().Position end)
+        g._flat = giftFlat(g._pos)
+    end
+    table.sort(gifts, function(a, b) return (a._flat or 1e9) < (b._flat or 1e9) end)
     local cam = WS.CurrentCamera
+    local triedList = {}
+    Bot.moveUntil = os.clock() + 30
+    Bot.moveOwner = "inv"
+    Bot.moveWhy = "gift click"
     for _, g in ipairs(gifts) do
         if dead() then break end
-        if tried >= 8 then break end
-        tried = tried + 1
-        local name = g.Name
-        local pos = nil
-        pcall(function() pos = g:GetPivot().Position end)
-        if pos then
-            local me = here()
-            local flat = Vector3.new(pos.X - me.X, 0, pos.Z - me.Z).Magnitude
-            if flat > 10 then goTo(pos, 2) task.wait(0.25) end
-            Bot.moveUntil = os.clock() + 5
-            Bot.moveOwner = "inv"
-            Bot.moveWhy = "gift click"
+        if #triedList >= 50 then break end
+        if g._pos then
+            if g._flat and g._flat > 10 then goTo(g._pos, 2) task.wait(0.2) end
+            pcall(function() g._pos = g:GetPivot().Position end)
             local at = nil
             pcall(function()
-                local v = cam:WorldToViewportPoint(pos)
+                local v = cam:WorldToViewportPoint(g._pos)
                 at = Vector2.new(v.X, v.Y)
             end)
             if not at then
@@ -7831,22 +7854,29 @@ local function invClickGifts()
                     VU:CaptureController()
                     VU:ClickButton1(at)
                 end)
-                if ok then clicks = clicks + 1 end
-                task.wait(0.12)
+                if ok then clicks += 1 end
             end
-            log(("gift click %s | flatDist=%s | clicks=%d/8"):format(
-                name, tostring(math.floor(flat)), clicks))
-            local gone = false
-            for _ = 1, 25 do
-                task.wait(0.1)
-                if not g.Parent then gone = true break end
+            triedList[#triedList + 1] = { g = g, clicks = clicks }
+        end
+    end
+    local got = 0
+    if #triedList > 0 then
+        log(("gift tap (click path): sent 8 clicks to %d gift(s) back to back"):format(#triedList))
+        local left = {}
+        for _, t in ipairs(triedList) do left[t.g] = t end
+        local t0 = os.clock()
+        while os.clock() - t0 < 2.5 and next(left) ~= nil do
+            task.wait(0.1)
+            for g, t in pairs(left) do
+                if not g.Parent then
+                    left[g] = nil
+                    got += 1
+                    log(("gift claimed %s | left the folder (proof)"):format(g.Name))
+                end
             end
-            if gone then
-                got = got + 1
-                log(("gift claimed %s | left the folder (proof)"):format(name))
-            else
-                log(("gift %s REJECT | clicks did not remove it"):format(name))
-            end
+        end
+        for _, t in pairs(left) do
+            log(("gift %s REJECT | clicks did not remove it"):format(t.g.Name))
         end
     end
     if Bot.moveOwner == "inv" then Bot.moveUntil = 0 Bot.moveOwner = nil end
@@ -7855,57 +7885,90 @@ local function invClickGifts()
 end
 
 -- Claim what the boxes dropped, through the game's own Hit path.
--- 8 hits per gift, walked close first (the game checks 15 studs,
--- flat). A gift that leaves the live list is the proof.
+-- v98 batch: 8 hits per gift, back to back across every gift in
+-- reach, like a screen tap. Near gifts go first; far gifts get one
+-- walk per cluster. With "Gift taps need no walk" on, far gifts are
+-- hit first and walked to only if they stay. A gift that leaves
+-- the live list is the proof.
 function Bot.invClaimGifts()
     local api = invGiftAPI()
     if not api then return invClickGifts() end
-    local gifts = invGiftList()
-    if #gifts == 0 then return 0 end
-    local got, tried = 0, 0
-    for _, g in ipairs(gifts) do
+    if #invGiftList() == 0 then return 0 end
+    local got = 0
+    local anywhereTried = {}
+    Bot.moveUntil = os.clock() + 30
+    Bot.moveOwner = "inv"
+    Bot.moveWhy = "gift hit"
+    for round = 1, 6 do
         if dead() then break end
-        if tried >= 8 then break end
-        tried = tried + 1
-        local name = g.name
-        local pos = nil
-        pcall(function() pos = g.model:GetPivot().Position end)
-        local flat = nil
-        if pos then
-            local me = here()
-            flat = Vector3.new(pos.X - me.X, 0, pos.Z - me.Z).Magnitude
-            if flat > 10 then goTo(pos, 2) task.wait(0.2) end
+        local gifts = invGiftList()
+        if #gifts == 0 then break end
+        for _, g in ipairs(gifts) do
+            pcall(function() g.pos = g.model:GetPivot().Position end)
+            g.flat = giftFlat(g.pos)
         end
-        Bot.moveUntil = os.clock() + 5
-        Bot.moveOwner = "inv"
-        Bot.moveWhy = "gift hit"
-        local hits = 0
-        for _ = 1, 8 do
+        table.sort(gifts, function(a, b) return (a.flat or 1e9) < (b.flat or 1e9) end)
+        local target = {}
+        for _, g in ipairs(gifts) do
+            if not g.flat or g.flat <= 12 then target[#target + 1] = g end
+        end
+        if #target == 0 then
+            if CFG.GiftAnywhere and not anywhereTried[gifts[1].model] then
+                target = gifts
+                for _, g in ipairs(target) do anywhereTried[g.model] = true end
+            else
+                if gifts[1].pos then goTo(gifts[1].pos, 2) task.wait(0.2) end
+                for _, g in ipairs(gifts) do g.flat = giftFlat(g.pos) end
+                table.sort(gifts, function(a, b) return (a.flat or 1e9) < (b.flat or 1e9) end)
+                for _, g in ipairs(gifts) do
+                    if not g.flat or g.flat <= 12 then target[#target + 1] = g end
+                end
+                if #target == 0 then target = { gifts[1] } end
+            end
+        end
+        -- Batch hits, like the screen tap: 8 hits per gift, back to
+        -- back, no waits between hits or gifts.
+        local sent = 0
+        for _, g in ipairs(target) do
             if dead() then break end
-            local ok = pcall(function() g.obj:Hit() end)
-            if ok then hits = hits + 1 end
-            task.wait(0.07)
+            local hits = 0
+            for _ = 1, 8 do
+                local ok = pcall(function() g.obj:Hit() end)
+                if ok then hits += 1 end
+            end
+            g.hits = hits
+            sent += hits
         end
-        log(("gift hit %s | flatDist=%s | hits=%d/8"):format(
-            name, flat ~= nil and tostring(math.floor(flat)) or "?", hits))
-        -- Hit 8 runs Collect: ClaimGift, then the model explodes
-        -- and is destroyed, so it leaves the live list.
-        local gone = false
-        for _ = 1, 25 do
+        log(("gift tap: sent 8 hits to %d gift(s) back to back | %d hits ok | round %d"):format(#target, sent, round))
+        -- One shared proof wait for the whole batch. Hit 8 runs
+        -- Collect: ClaimGift, then the model is destroyed, so it
+        -- leaves the live list.
+        local left = {}
+        for _, g in ipairs(target) do left[g.model] = g end
+        local t0 = os.clock()
+        while os.clock() - t0 < 2.5 and next(left) ~= nil do
             task.wait(0.1)
             local okL, live = pcall(function() return api:GetActiveGifts() end)
             if okL and type(live) == "table" then
-                if live[g.model] == nil then gone = true break end
-            elseif not g.model.Parent then
-                gone = true
-                break
+                for m, g in pairs(left) do
+                    if live[m] == nil then
+                        left[m] = nil
+                        got += 1
+                        log(("gift claimed %s | left the live list (proof)"):format(g.name))
+                    end
+                end
+            else
+                for m, g in pairs(left) do
+                    if not m.Parent then
+                        left[m] = nil
+                        got += 1
+                        log(("gift claimed %s | left the live list (proof)"):format(g.name))
+                    end
+                end
             end
         end
-        if gone then
-            got = got + 1
-            log(("gift claimed %s | left the live list (proof)"):format(name))
-        else
-            log(("gift %s REJECT | still in the live list after %d hit(s)"):format(name, hits))
+        for _, g in pairs(left) do
+            log(("gift %s REJECT | still in the live list after %d hit(s)"):format(g.name, g.hits or 0))
         end
     end
     if Bot.moveOwner == "inv" then Bot.moveUntil = 0 Bot.moveOwner = nil end
