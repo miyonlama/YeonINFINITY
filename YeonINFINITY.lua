@@ -354,6 +354,12 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v142: fix the tab letter badges. In v141 the
+             badge text sat in the middle of the tab row,
+             on top of the tab name ("Main"). The name
+             text no longer uses UIPadding; it sits in a
+             label moved right of the badge, and the
+             badge sits alone at the left of the row.
              v141: nicer UI back in safe steps: colors,
              shapes and letter badges only. Hero gets an
              accent line, the brand gets a "Y" chip, each
@@ -752,8 +758,8 @@ function YBanner.show(title, msg, hold, okFlag)
     end)
 end
 function YBanner.ok()
-    YBanner.show("YeonINFINITY v141 loaded. Tap Y or press G.",
-        "Colors, shapes and letter badges. No pictures in this build. Tap X to close.", 5, true)
+    YBanner.show("YeonINFINITY v142 loaded. Tap Y or press G.",
+        "Letter badges moved left of the tab names, no more overlap. Tap X to close.", 5, true)
 end
 local _yeonOk, _yeonErr = pcall(function()
 
@@ -888,7 +894,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 141
+local YEON_VERSION = 142
 
 local Bot = { running = false, LightingSvc = game:GetService("Lighting"), RunSvc = game:GetService("RunService"), given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1519,7 +1525,7 @@ Bot.sideVer = new("TextLabel", {
     Size = UDim2.fromOffset(140, 16),
     Position = UDim2.new(0, 14, 1, -22),
     BackgroundTransparency = 1,
-    Text = "v" .. tostring(YEON_VERSION) .. " | plain UI",
+    Text = "v" .. tostring(YEON_VERSION) .. " | badges fixed",
     TextColor3 = COL.dim,
     Font = Enum.Font.Code,
     TextSize = 10,
@@ -1750,6 +1756,9 @@ local function select(name)
                 t.glyph.BackgroundColor3 = sel and COL.accent or COL.btn
                 t.glyph.TextColor3 = sel and COL.rail or COL.dim
             end
+            if t.nameLbl then
+                t.nameLbl.TextColor3 = sel and COL.accent or COL.dim
+            end
         end
     end
     -- the tab was hidden: paint its pending work now,
@@ -1778,7 +1787,7 @@ local function addTab(name)
     local btn = new("TextButton", {
         Size = UDim2.new(1, -8, 0, 32),
         BackgroundColor3 = COL.rail,
-        Text = name,
+        Text = "",
         TextColor3 = COL.dim,
         Font = Enum.Font.GothamSemibold,
         TextSize = 13,
@@ -1786,8 +1795,6 @@ local function addTab(name)
         LayoutOrder = ord * 2,
         ZIndex = 12,
     }, tabsBar)
-    btn.TextXAlignment = Enum.TextXAlignment.Left
-    new("UIPadding", { PaddingLeft = UDim.new(0, 42) }, btn)
     corner(btn, 7)
     local letters = { Onboarding = "ON", Main = "MA", Event = "EV", Hatch = "HA",
         Rewards = "RW", Pass = "PA", Chests = "CH", Mastery = "MY", Shrine = "SH",
@@ -1804,7 +1811,20 @@ local function addTab(name)
         ZIndex = 13,
     }, btn)
     corner(badge, 5)
+    local nameLbl = new("TextLabel", {
+        Size = UDim2.new(1, -50, 0, 32),
+        Position = UDim2.fromOffset(42, 0),
+        BackgroundTransparency = 1,
+        Text = name,
+        TextColor3 = COL.dim,
+        Font = Enum.Font.GothamSemibold,
+        TextSize = 13,
+        BorderSizePixel = 0,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 13,
+    }, btn)
     Tab[name].glyph = badge
+    Tab[name].nameLbl = nameLbl
     Tab[name].button = btn
     btn.MouseButton1Click:Connect(function()
         if dead() then return end
