@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v100 - admin panel
+--[[ BGSI | YeonINFINITY v101 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -102,6 +102,12 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v101: one pickup release watcher (started once, not one
+             thread per pass). Collected ids are also dropped from
+             the game's own pickup table when it can be found
+             safely (guarded, at most one search per 30 s), so that
+             table stops growing. Tick stays non-blocking. Hatch
+             counting stays strict payload-only.
              v100: pickup ghosts fixed. The server collects a pickup
              when CollectPickup is sent, but the model stays on the
              ground as a ghost and piles up (thousands in minutes).
@@ -498,11 +504,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v100/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v101/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 100
+local YEON_VERSION = 101
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -4769,6 +4775,9 @@ local Pickups = {
     queue = {}, qn = 0, sentIds = {}, sent = 0, got = 0, known = {}, gifts = {},
     shapes = {}, removed = 0, stripped = 0, roots = {}, cachedRemote = nil,
     hidden = nil, scanAt = 0,
+    -- v101: single release watcher + guarded game-table drop.
+    holdWanted = false, holdDeadline = 0, watcherOn = false,
+    gameTbl = nil, gameChunkers = nil, findAt = -100, dropped = 0, dropLogAt = 0,
 }
 Pickups.hidden = setmetatable({}, { __mode = "k" })
 function Pickups.remote()
@@ -4836,6 +4845,60 @@ function Pickups.strip(v)
     Pickups.stripped += 1
     return true
 end
+-- v101 guarded drop (reference method): the game keeps every pickup
+-- in a table (id -> model). Collected ids are taken out of that table
+-- so it stops growing. Guards: only ids we sent are ever dropped;
+-- the search runs at most once per 30 s and only when getgc and
+-- debug.getupvalues exist; the executor's own closures are skipped;
+-- a table matches only when its first key is a uuid and its value an
+-- Instance, or its metatable is the game's Chunker class. The model
+-- is hidden, never destroyed. Every step is one protected call.
+function Pickups.findGame()
+    if Pickups.gameTbl or type(getgc) ~= "function" or not debug.getupvalues then return Pickups.gameTbl end
+    if os.clock() - (Pickups.findAt or -100) < 30 then return nil end -- getgc is heavy: at most every 30 s until found
+    Pickups.findAt = os.clock()
+    local okC, C = pcall(function() return require(RS.Shared.Utils.Chunker) end)
+    local found = {}
+    local okG, gcList = pcall(getgc)
+    if not okG or type(gcList) ~= "table" then return nil end
+    for _, f in ipairs(gcList) do
+        if type(f) == "function" and not (isexecutorclosure and isexecutorclosure(f)) then
+            local okU, ups = pcall(debug.getupvalues, f)
+            for _, u in pairs(okU and type(ups) == "table" and ups or {}) do
+                if type(u) == "table" then
+                    if okC and C and getmetatable(u) == C then found[u] = true
+                    elseif not Pickups.gameTbl then
+                        local okI, fname = pcall(debug.info, f, "n")
+                        if okI and fname == "update" then
+                            local k, v = next(u)
+                            if type(k) == "string" and k:match("^%x+%-%x+%-%x+%-%x+%-%x+$") and typeof(v) == "Instance" then
+                                Pickups.gameTbl = u
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    Pickups.gameChunkers = found
+    if Pickups.gameTbl then log("pickups: game pickup table found - dropping collected ids from it") end
+    return Pickups.gameTbl
+end
+function Pickups.drop(id)
+    if not Pickups.sentIds[id] then return end -- only ids we collected
+    local t = Pickups.findGame()
+    local m = t and t[id]
+    if typeof(m) ~= "Instance" then return end
+    t[id] = nil
+    for c in pairs(Pickups.gameChunkers or {}) do pcall(c.Remove, c, m) end
+    pcall(Pickups.strip, m)
+    pcall(function() m.Parent = nil end)
+    Pickups.dropped += 1
+    if os.clock() - (Pickups.dropLogAt or 0) >= 60 then
+        Pickups.dropLogAt = os.clock()
+        log(("pickups: dropped %d collected id(s) from the game table"):format(Pickups.dropped))
+    end
+end
 -- Shape of a model: its direct children as "Name:Class", sorted.
 -- Learned from announced pickups; a leftover with a learned shape
 -- and no Root is a pickup ghost too.
@@ -4884,6 +4947,7 @@ local function collectId(r, id)
     local ok = pcall(function() r:FireServer(id) end)
     if ok then Pickups.sent += 1 end
     removeVisual(findVisual(id))
+    Pickups.drop(id)
     return ok
 end
 function Pickups.sendId(id)
@@ -4985,6 +5049,36 @@ task.spawn(function()
     end
 end)
 
+-- v101 single release watcher (started once here, never per pass).
+-- collectPickups only marks the hold wanted with a 5 s deadline.
+-- This one thread re-taps the hold while sent models stay unstripped
+-- and releases it once they are stripped or gone, or at the deadline.
+-- The tick never waits and no thread piles up per pass.
+task.spawn(function()
+    if Pickups.watcherOn then return end
+    Pickups.watcherOn = true
+    while true do
+        if dead() then break end
+        if Pickups.holdWanted then
+            local left = false
+            for _, f in ipairs(pickupFolders()) do
+                for _, c in ipairs(f:GetChildren()) do
+                    if isUuid(c.Name) and Pickups.sentIds[c.Name] and not Pickups.hidden[c] then left = true break end
+                end
+                if left then break end
+            end
+            if left and os.clock() < (Pickups.holdDeadline or 0) then
+                hatchHoldTap("pickups", 5)
+            else
+                Pickups.holdWanted = false
+                hatchHoldRelease("pickups")
+            end
+        end
+        task.wait(0.1)
+    end
+    Pickups.watcherOn = false
+end)
+
 -- v100: remote collector by pickup id, with ghost strip. The sweep
 -- sends only uuid-named models (announced or pre-loaded pickups);
 -- every sent model is stripped at once, so nothing fake stays drawn
@@ -5000,6 +5094,10 @@ function Bot.collectPickups()
         if pickLabel then pickLabel.Text = "pickups: remote NOT FOUND" end
         return 0
     end
+    -- v101: mark the hold wanted; the single watcher thread above
+    -- taps and releases it. No per-pass thread is spawned here.
+    Pickups.holdWanted = true
+    Pickups.holdDeadline = os.clock() + 5
     hatchHoldTap("pickups", 5)
     -- Drain the announcement queue capped at 300 ids.
     local qn = 0
@@ -5014,6 +5112,12 @@ function Bot.collectPickups()
     local ground = 0
     if now - (Pickups.scanAt or -100) >= 2 then
         Pickups.scanAt = now
+        -- v101: clear earlier collected ids (and pre-fix ghosts) from
+        -- the game table too, not only this pass's sends.
+        local gt = Pickups.findGame()
+        if gt then
+            for id in pairs(Pickups.sentIds) do if gt[id] ~= nil then Pickups.drop(id) end end
+        end
         for _, f in ipairs(pickupFolders()) do
             for _, c in ipairs(f:GetChildren()) do
                 ground += 1
@@ -5023,27 +5127,11 @@ function Bot.collectPickups()
             end
         end
     end
-    -- Release the hatch hold in the background once the sent models
-    -- are stripped (or gone), max 5 s. The tick never waits.
-    task.spawn(function()
-        local t0 = os.clock()
-        while os.clock() - t0 < 5 do
-            hatchHoldTap("pickups", 5)
-            local left = false
-            for _, f in ipairs(pickupFolders()) do
-                for _, c in ipairs(f:GetChildren()) do
-                    if isUuid(c.Name) and Pickups.sentIds[c.Name] and not Pickups.hidden[c] then left = true break end
-                end
-                if left then break end
-            end
-            if not left then break end
-            task.wait(0.1)
-        end
-        hatchHoldRelease("pickups")
-    end)
+    -- The single watcher releases the hold in the background. The
+    -- tick never waits and no per-pass thread is spawned.
     if pickLabel then
-        pickLabel.Text = ("pickups: %d on ground | %d sent | %d collected | %d stripped | remote ok"):format(
-            ground, Pickups.sent, Pickups.got, Pickups.stripped)
+        pickLabel.Text = ("pickups: %d on ground | %d sent | %d collected | %d stripped | %d dropped | remote ok"):format(
+            ground, Pickups.sent, Pickups.got, Pickups.stripped, Pickups.dropped)
     end
     return ground
 end
