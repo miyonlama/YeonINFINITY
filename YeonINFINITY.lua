@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v93 - admin panel
+--[[ BGSI | YeonINFINITY v94 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -102,6 +102,19 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v94: fast hatch counts a batch only when the pet payload
+             proves it (short wait for the payload after the send;
+             an unproven send logs once and is not counted). The hatch
+             loop waits while the main loop moves for gifts, chests,
+             challenges, pickups or onboarding (move lock / hatch
+             hold), so the two loops no longer teleport against each
+             other. Freeze fixes from the v93 log: the live egg list
+             builds its name set in one world scan per 30 s instead
+             of one scan per egg def, a missing egg model is cached
+             for 3 s instead of a full scan every second, the gift
+             house search caches a miss for 10 s, the one-time chest
+             scan no longer walks all of Workspace, and a refused
+             season claim retries in 60 s instead of every 10 s.
              v93: hatch moves to its own loop, so an egg can no longer
              stall gifts, chests and challenges (the tick used to wait
              up to 4 s per try and re-teleport to the egg every hatch).
@@ -419,14 +432,15 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v93/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v94/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 93
+local YEON_VERSION = 94
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
-              hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0 } }
+              hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, unprovenAt = 0 },
+              hatchHoldUntil = 0, hatchHoldWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
               blows = 0, hatches = 0, gums = 0, climbs = 0, climbBlows = 0, stall = 0,
               lastProg = nil, progress = nil, unlocked = false, buyAt = 0,
@@ -1427,7 +1441,7 @@ Bot.eggPickLbl = eggPickLbl
 row(hatchPage, "Go to egg (off = hatch only when already at the egg)", CFG.HatchGoTo, function(v)
     CFG.HatchGoTo = v; Bot.saveSettings()
 end)
-row(hatchPage, "Fast hatch (fire with no wait - like the reference)", CFG.FastHatch, function(v)
+row(hatchPage, "Fast hatch (fire blind, count only pet-payload proof)", CFG.FastHatch, function(v)
     CFG.FastHatch = v; Bot.saveSettings()
 end)
 field(hatchPage, "Time between hatches (fast mode, seconds)", CFG.HatchDelay, function(s)
@@ -1860,6 +1874,22 @@ end)
 refreshWebStatus()
 
 ------------------------------------------------------------------ world scan
+-- Hatch hold (v94): while the main loop teleports for gifts,
+-- challenges, pickups or onboarding, the hatch loop waits. This
+-- flag blocks only the hatch loop; park() itself still follows
+-- Bot.moveUntil (chest/rain/inventory locks), which the hatch
+-- loop also obeys.
+local function hatchHoldTap(why, secs)
+    Bot.hatchHoldUntil = os.clock() + (secs or 12)
+    Bot.hatchHoldWhy = why
+end
+local function hatchHoldRelease(why)
+    if why == nil or Bot.hatchHoldWhy == why then
+        Bot.hatchHoldUntil = 0
+        Bot.hatchHoldWhy = nil
+    end
+end
+
 local function park(pos)
     Bot.parkWhy = nil
     -- Move lock (v60): a chest claim holds the lock while it walks and waits.
@@ -2020,6 +2050,28 @@ local function sellAtBest()
     return mult, area
 end
 
+-- v94: one world scan builds the loaded-egg name set for the live
+-- list. The old build ran a full descendant scan per egg def on
+-- every refresh, which stalled the client for seconds each time.
+local LoadedEgg = { set = nil, at = 0 }
+local function loadedEggSet()
+    local now = os.clock()
+    if LoadedEgg.set and now - LoadedEgg.at < 10 then return LoadedEgg.set end
+    local set = {}
+    pcall(function()
+        for _, d in ipairs(Coll:GetTagged("Egg")) do set[d.Name:lower()] = true end
+    end)
+    if next(set) == nil then
+        pcall(function()
+            for _, d in ipairs(WS:GetDescendants()) do
+                if d:IsA("Model") or d:IsA("BasePart") then set[d.Name:lower()] = true end
+            end
+        end)
+    end
+    LoadedEgg.set, LoadedEgg.at = set, now
+    return set
+end
+
 local function sellWhereText(mult, area)
     -- e.g. "Twilight x5" / "hub x2" / "? x?"
     return ("%s x%s"):format(area or "?", mult and fmtNum(mult) or "?")
@@ -2068,7 +2120,7 @@ end
 -- loaded or unlocked. Event eggs (Santa/Starlight/Hollygala/Northern)
 -- are in that same data table, so they appear on their own when the
 -- event is on; there is no second or third hatch area to keep.
-local EggLive = { names = nil, at = 0, sig = "" }
+local EggLive = { names = nil, at = 0, sig = "", defs = nil }
 local function eggDefCost(def)
     if type(def) ~= "table" then return nil, nil end
     local c = def.Cost
@@ -2085,7 +2137,7 @@ local function eggDefCost(def)
 end
 local function eggLiveNames()
     local now = os.clock()
-    if EggLive.names and now - EggLive.at < 10 then return EggLive.names end
+    if EggLive.names and now - EggLive.at < 30 then return EggLive.names end
     local d = playerData()
     local bal = {}
     if type(d) == "table" then
@@ -2106,6 +2158,8 @@ local function eggLiveNames()
     end
     local unlocked = (type(d) == "table" and type(d.AreasUnlocked) == "table") and d.AreasUnlocked or {}
     local ok, defs = pcall(function() return require(RS.Shared.Data.Eggs) end)
+    EggLive.defs = (ok and type(defs) == "table") and defs or nil
+    local loadedSet = loadedEggSet()
     local out = {}
     if ok and type(defs) == "table" then
         for name, def in pairs(defs) do
@@ -2117,7 +2171,7 @@ local function eggLiveNames()
                 if type(isl) ~= "string" or isl == "" then isl = def.Area end
                 if type(isl) ~= "string" or isl == "" then isl = def.World end
                 if type(isl) ~= "string" or isl == "" then isl = nil end
-                local loaded = findEggByName(name) ~= nil
+                local loaded = loadedSet[name:lower()] == true
                 local inWorld = false
                 if isl then
                     local ow = WS:FindFirstChild("Worlds") and WS.Worlds:FindFirstChild("The Overworld")
@@ -2133,10 +2187,16 @@ local function eggLiveNames()
     EggLive.names, EggLive.at = out, now
     return out
 end
+local EggMiss = { name = nil, at = 0 }
 local function eggLiveHas(name)
     if type(name) ~= "string" or name == "" then return false end
-    if findEggByName(name) then return true end
     for _, n in ipairs(eggLiveNames()) do if n == name then return true end end
+    -- Miss cache (v94): a missing egg model costs one full world
+    -- scan. A miss is trusted for 3 s instead of re-scanning every
+    -- second from the hatch loop and challenge checks.
+    if EggMiss.name == name and os.clock() - EggMiss.at < 3 then return false end
+    if findEggByName(name) then EggMiss.name, EggMiss.at = nil, 0 return true end
+    EggMiss.name, EggMiss.at = name, os.clock()
     return false
 end
 
@@ -2153,9 +2213,8 @@ function Bot.eggPickRefresh()
         Bot.saveSettings()
     end
     local costTxt = ""
-    local okD, defs = pcall(function() return require(RS.Shared.Data.Eggs) end)
-    if okD and type(defs) == "table" and type(defs[CFG.EggName]) == "table" then
-        local amt, cur = eggDefCost(defs[CFG.EggName])
+    if type(EggLive.defs) == "table" and type(EggLive.defs[CFG.EggName]) == "table" then
+        local amt, cur = eggDefCost(EggLive.defs[CFG.EggName])
         if amt then costTxt = (" | cost %s %s"):format(fmtNum(amt), cur or "Coins") end
     end
     Bot.eggPickLbl.Text = ("egg %d/%d: %s%s"):format(idx or 0, #names, CFG.EggName, costTxt)
@@ -4110,8 +4169,8 @@ function Bot.claimPass()
                 (after and after.season and after.level) or beforeLevel, (after and after.season and after.ready) or 0))
             Rw.passAt = os.clock() + (((after and after.season and after.ready) or 0) > 0 and 2 or 300)
         else
-            log(("season claim FAILED: ClaimSeason no (%d ready, no reward back) - will retry"):format(beforeReady))
-            Rw.passAt = os.clock() + 10
+            log(("season claim FAILED: ClaimSeason no (%d ready, no reward back) - will retry in 60s"):format(beforeReady))
+            Rw.passAt = os.clock() + 60
         end
         return
     end
@@ -4336,13 +4395,20 @@ end
 passNowBtn.MouseButton1Click:Connect(function() if dead() then return end Bot.passCheck() end)
 
 ----------------------------------------------------------------------- gifts
-function Bot.giveGiftsRoot()
+local function giveGiftsRoot()
+    local now = os.clock()
+    if Bot._giftsRootAt and now - Bot._giftsRootAt < 10 then return Bot._giftsRoot end
+    Bot._giftsRootAt = now
     local xmas = WS:FindFirstChild("Christmas26")
     local folder = xmas and xmas:FindFirstChild("GiveGifts")
-    if folder then return folder end
+    if folder then Bot._giftsRoot = folder return folder end
     for _, d in ipairs(WS:GetDescendants()) do
-        if d:IsA("Folder") and d.Name == "GiveGifts" then return d end
+        if d:IsA("Folder") and d.Name == "GiveGifts" then
+            Bot._giftsRoot = d
+            return d
+        end
     end
+    Bot._giftsRoot = nil
     return nil
 end
 
@@ -4357,7 +4423,7 @@ local function padState(h)
 end
 
 local function houses()
-    local root = Bot.giveGiftsRoot()
+    local root = giveGiftsRoot()
     if not root then return {} end
     local out, me = {}, here()
     for _, h in ipairs(root:GetChildren()) do
@@ -4428,11 +4494,32 @@ local function hatch(egg)
         if not goTo(base, CFG.HatchStand) then return false, "teleport: " .. tostring(Bot.parkWhy or "no reason set") end
     end
     if CFG.FastHatch then
-        -- fast mode: fire and go. The reference sends blind on its
-        -- delay timer; the server refuses anything it cannot hatch.
+        -- v94: fast still fires blind on its timer, but a batch
+        -- counts only when the pet payload proves it. The wait
+        -- loop below gives the tap a short window (payloads land
+        -- in the same beat as the send); NextEggOpenAt is the
+        -- fallback proof when the tap has not seen a payload.
+        local beforeAt = Bot.hatchLast.at or 0
+        local beforeCD = LP:GetAttribute("NextEggOpenAt") or 0
         local ok = pcall(function() remoteEvent:FireServer("HatchEgg", egg.Name, CFG.HatchCount) end)
-        if ok then return true, CFG.HatchCount end
-        return false, "send failed"
+        if not ok then return false, "send failed" end
+        local t0 = os.clock()
+        while os.clock() - t0 < 0.8 do
+            if (Bot.hatchLast.at or 0) > beforeAt then
+                local n = #(Bot.hatchLast.pets or {})
+                if n > 0 then return true, n end
+                return true, CFG.HatchCount
+            end
+            local cd = LP:GetAttribute("NextEggOpenAt")
+            if type(cd) == "number" and cd > beforeCD then
+                return true, #(Bot.hatchLast.pets or {}) > 0 and #(Bot.hatchLast.pets or {}) or CFG.HatchCount
+            end
+            task.wait(0.05)
+        end
+        -- No proof: do not count the send as hatched. Log once per
+        -- 30 s (throttled in hatchLoopStep) so a refused egg does
+        -- not spam, and park the loop on the HatchDelay timer.
+        return false, "unproven (no pet payload - not counted)"
     end
     task.wait(0.15)
     for _, count in ipairs({ CFG.HatchCount, 1 }) do
@@ -4458,11 +4545,22 @@ end
 -- the HatchDelay timer like the reference. A hatch the user walks
 -- away from pauses the loop for 15 s (portal guard, like the
 -- reference), so farming teleports never fight the egg stand.
-Bot.hatchState = Bot.hatchState or { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0 }
+Bot.hatchState = Bot.hatchState or { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, unprovenAt = 0 }
 local function hatchLoopStep()
     if not CFG.Hatch then
         if eggLbl then eggLbl.Text = "egg: off" end
         return CFG.ScanEvery
+    end
+    -- v94: main-loop hold. While gifts, chests, challenges,
+    -- pickups, onboarding or inventory move the player (move lock
+    -- or hatch hold), the hatch loop waits and never teleports.
+    if (Bot.hatchHoldUntil or 0) > os.clock() then
+        if eggLbl then eggLbl.Text = "egg: waiting (" .. tostring(Bot.hatchHoldWhy or "main loop moving") .. ")" end
+        return 0.5
+    end
+    if (Bot.moveUntil or 0) > os.clock() and Bot.moveOwner ~= "hatch" then
+        if eggLbl then eggLbl.Text = "egg: waiting (" .. tostring(Bot.moveWhy or Bot.moveOwner or "moving") .. ")" end
+        return 0.5
     end
     if not hatchReady() and not CFG.FastHatch then
         if eggLbl then eggLbl.Text = "egg: cooling down" end
@@ -4525,6 +4623,15 @@ local function hatchLoopStep()
         return CFG.FastHatch and (CFG.HatchDelay or 0.25) or 0.15
     end
     if eggLbl then eggLbl.Text = "egg: " .. tostring(n or "failed") end
+    -- v94: log an unproven fast send at most once per 30 s.
+    if type(n) == "string" and n:find("unproven", 1, true) then
+        local now = os.clock()
+        if now - (Bot.hatchState.unprovenAt or 0) >= 30 then
+            Bot.hatchState.unprovenAt = now
+            log(("hatch %s: send unproven - not counted (no pet payload in 0.8s)"):format(egg.Name))
+        end
+        return CFG.HatchDelay or 0.25
+    end
     return 1
 end
 function Bot.hatchLoopStart(my)
@@ -4602,6 +4709,7 @@ local function tick(my)
 
     -- 1. onboarding owns the body while it runs
     if CFG.Onboarding and not Onb.done and playerData() ~= nil then
+        hatchHoldTap("onboarding", 12)
         onboardOnce()
         if not Bot.running_now(my) then return 0, 0 end
         setFooter("onboarding " .. tostring(Onb.id))
@@ -4646,7 +4754,11 @@ local function tick(my)
     for _, h in ipairs(list) do
         if not Bot.running or my ~= Bot.gen then return #list, ready end
         if h.state == "ready" and (Bot.busy[h.name] or 0) <= os.clock() then
+            -- v94: hold the hatch loop for the whole gift trip, so
+            -- it cannot teleport back to the egg mid-claim.
+            hatchHoldTap("gifts", 12)
             local ok, cd, why = claim(h)
+            hatchHoldRelease("gifts")
             if not Bot.running or my ~= Bot.gen then return #list, ready end
             if ok then
                 Bot.given += 1
@@ -4666,7 +4778,9 @@ local function tick(my)
     if Bot.shrineTick then pcall(Bot.shrineTick) end
 
     Bot.collectPickups()
+    hatchHoldTap("challenges", 12)
     doChallenges()
+    hatchHoldRelease("challenges")
     if not Bot.running_now(my) then return #list, ready end
     if Rw.labelAt < os.clock() then
         Rw.labelAt = os.clock() + 3
@@ -5783,6 +5897,8 @@ function Bot.claimChests()
     -- v79: eggs first. A chest pass holds the move lock for many
     -- seconds per chest, and with gifts off that starved the egg job,
     -- so the bot looked AFK. Skip a pass while a hatch is ready.
+    -- v94: the hatch loop obeys the chest move lock, so this skip
+    -- stays only as a priority hint (hatch now, chest next pass).
     if CFG.Hatch and hatchReady() then
         -- Only skip when the egg model is here. A missing egg (other
         -- island) must never block the chest pass for good.
@@ -5804,17 +5920,21 @@ function Bot.claimChests()
         local d = playerData()
         chestCdDiag(d)
         chestKeyDiag(d)
-        -- One-time world scan: log every chest-shaped model so the
-        -- spawn names and positions can be confirmed live.
+        -- One-time world scan: chest-shaped models under Rendered
+        -- only (v94). The old walk covered all of Workspace and
+        -- stalled the client when the chest loop first ran.
         local found = {}
-        for _, inst in ipairs(WS:GetDescendants()) do
-            local nm = inst.Name
-            if inst:IsA("Model") and nm:lower():find("chest") then
-                local p = nil
-                pcall(function() p = inst:GetPivot().Position end)
-                found[#found + 1] = nm .. " @" .. (p and tostring(p) or "?")
-            end
-        end
+        pcall(function()
+            local rend = WS:FindFirstChild("Rendered")
+            if rend then for _, inst in ipairs(rend:GetDescendants()) do
+                local nm = inst.Name
+                if inst:IsA("Model") and nm:lower():find("chest") then
+                    local p = nil
+                    pcall(function() p = inst:GetPivot().Position end)
+                    found[#found + 1] = nm .. " @" .. (p and tostring(p) or "?")
+                end
+            end end
+        end)
         if #found > 0 then
             log("chest diag: chest models in world: " .. table.concat(found, ", "))
         else
