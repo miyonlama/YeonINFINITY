@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v107 - admin panel
+--[[ BGSI | YeonINFINITY v108 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -112,6 +112,15 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v108: a picked egg with no island in our table (Flaming Egg
+             in the v107 self-test) sent travel to the Overworld
+             spawn, so the model never loaded and nothing hatched.
+             The island now also reads from the egg def's own
+             string fields: a field that names an island folder in
+             any world (or a known island) is that egg's island,
+             and the spawn search covers every world. A missing
+             spawn now logs and stamps lastWhy instead of silence.
+             The self-test also prints the picked egg's def fields.
              v103: hatch travel now logs the teleport spawn chosen
              for the picked egg and whether the egg model was found
              after travel, so a failed travel shows where it failed.
@@ -529,11 +538,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v107/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v108/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 107
+local YEON_VERSION = 108
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1885,6 +1894,16 @@ local function selfTestReport()
     if def then
         local amt, cur = eggDefCost(def)
         line("cost", amt and (("%s %s"):format(stNum(amt), cur or "Coins")) or "unknown (kept listed)")
+        -- v108: the def's own fields name where this egg lives
+        -- (the v107 report showed island "- / -" for Flaming Egg).
+        local parts = {}
+        for k, v in pairs(def) do
+            if type(v) == "string" or type(v) == "number" or type(v) == "boolean" then
+                parts[#parts + 1] = tostring(k) .. "=" .. tostring(v)
+            end
+        end
+        table.sort(parts)
+        line("egg def fields", #parts > 0 and table.concat(parts, " | "):sub(1, 700) or "none readable")
     else
         line("cost def", "egg not in game defs (kept as saved pick)")
     end
@@ -1908,7 +1927,7 @@ local function selfTestReport()
     line("travel tries/ok", (Bot.hatchState and Bot.hatchState.travelTries or 0) .. "/" .. (Bot.hatchState and Bot.hatchState.travelOk or 0))
     L[#L + 1] = "----- pickups -----"
     line("remote", Pickups.remote() and "ok" or "NOT FOUND")
-    line("on ground/sent/got", "see Main tab label")
+    line("sent total/got", (Pickups.sent or 0) .. "/" .. (Pickups.got or 0))
     line("stripped/dropped", Pickups.stripped .. "/" .. Pickups.dropped)
     line("sent ids held", stCount(Pickups.sentIds))
     line("game table", Pickups.gameTbl and "found" or "not found (searched every 30s)")
@@ -2679,6 +2698,47 @@ function eggIslandName(eggName)
             local w = (type(def.World) == "string" and def.World ~= "") and def.World or nil
             if type(def.Island) == "string" and def.Island ~= "" then return def.Island, w end
             if type(def.Area) == "string" and def.Area ~= "" then return def.Area, w end
+            -- v108: eggs missing from our island table (Flaming Egg,
+            -- v107 self-test: island showed "- / -" and travel fell
+            -- back to the Overworld spawn, so the model never
+            -- loaded). Read the island from the def's own string
+            -- fields: a value that names an island folder in any
+            -- loaded world, or a known island name, is the island.
+            local knownIslands = {
+                ["Floating Island"] = true, ["Outer Space"] = true, ["Twilight"] = true,
+                ["The Void"] = true, ["Zen"] = true,
+                ["Dice Island"] = true, ["Minecart Forest"] = true, ["Robot Factory"] = true,
+                ["Hyperwave Island"] = true, ["Fisher's Island"] = true,
+                ["Blizzard Hills"] = true, ["Poison Jungle"] = true,
+                ["Infernite Volcano"] = true, ["Lost Atlantis"] = true,
+                ["Dream Island"] = true, ["Classic Island"] = true,
+            }
+            local function islandMatch(v)
+                if type(v) ~= "string" or v == "" or v == w then return nil end
+                local worlds = WS:FindFirstChild("Worlds")
+                if worlds then
+                    for _, wn in ipairs(worlds:GetChildren()) do
+                        local holder = wn:FindFirstChild("Islands") or wn:FindFirstChild("Areas")
+                        if holder and holder:FindFirstChild(v) then
+                            return v, w or wn.Name
+                        end
+                    end
+                end
+                if knownIslands[v] then return v, w end
+                return nil
+            end
+            for k, v in pairs(def) do
+                if k ~= "World" then
+                    local hit, hw = islandMatch(v)
+                    if hit then return hit, hw end
+                    if type(v) == "table" then
+                        for _, vv in pairs(v) do
+                            local hit2, hw2 = islandMatch(vv)
+                            if hit2 then return hit2, hw2 end
+                        end
+                    end
+                end
+            end
             if w and w ~= "The Overworld" then return w, w end
             return nil, w
         end
@@ -4807,7 +4867,18 @@ function eggTeleportTarget(eggName)
         local node = holder and holder:FindFirstChild(isl)
         local sp = node and node:FindFirstChild("Spawn", true)
         if sp and sp:IsA("BasePart") then return sp end
-        return nil
+        -- v108: the named world may be wrong or guessed. Search
+        -- every world for this island's spawn before giving up.
+        if worlds then
+            for _, wnode in ipairs(worlds:GetChildren()) do
+                local hold2 = wnode:FindFirstChild("Islands") or wnode:FindFirstChild("Areas")
+                local node2 = hold2 and hold2:FindFirstChild(isl)
+                local sp2 = node2 and node2:FindFirstChild("Spawn", true)
+                if sp2 and sp2:IsA("BasePart") then return sp2 end
+            end
+        end
+        -- No island spawn anywhere: fall through to the world
+        -- spawn below (the old code returned nil here, silent).
     end
     if w == "Christmas26" or (info and info[1] == "Christmas26") then
         local sp = eggPathPart("Christmas26.Spawn")
@@ -4853,6 +4924,19 @@ local function hatchGoToEgg()
             Bot.hatchState.travelTries = (Bot.hatchState.travelTries or 0) + 1
             if m then Bot.hatchState.travelOk = (Bot.hatchState.travelOk or 0) + 1 end
             Bot.hatchState.lastWhy = ("travel spawn=%s sent=%s model=%s"):format(spawnName, tostring(sent), m and "found" or "NOT FOUND")
+        elseif not target then
+            -- v108: no spawn part found for this egg at all. Log
+            -- it (gated 8 s like a real travel) instead of
+            -- returning "egg not loaded" with no travel record.
+            local now = os.clock()
+            if now - (Bot.hatchState.travelAt or 0) <= 8 then
+                return false, "travelling to " .. CFG.EggName
+            end
+            Bot.hatchState.travelAt = now
+            Bot.hatchState.travelTries = (Bot.hatchState.travelTries or 0) + 1
+            Bot.hatchState.lastWhy = "travel spawn=NONE FOUND model=NOT FOUND"
+            log(("hatch travel: egg=%s | spawn=NONE FOUND | sent=nil | model after travel=NOT FOUND"):format(
+                tostring(CFG.EggName)))
         end
     end
     if not m then return false, "egg not loaded: go near it once" end
