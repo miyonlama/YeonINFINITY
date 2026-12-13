@@ -342,6 +342,15 @@
              DECREASED, a press that does not spend shows UNCONFIRMED
              and sends nothing more that step. One spend action per
              step stays the rule.
+             v120: Northern Egg has two copies (Ice Palace +
+             main Christmas egg area, reference spy). Travel now
+             tries the Ice Palace copy first (game Teleport to a
+             Spawn inside Workspace.IcePalace, else a direct move
+             onto the palace floor at Pickups), then the Christmas
+             egg area copy. The travel log now says where the
+             player stands after the teleport, and a stop counter
+             ends the repeat after 3 failed travel tries in a row
+             (parked 120 s, then a fresh try).
              v117: Potions tab (reference Clauded): pick potions by
              display name ("Lucky V", elixirs), how many of each,
              drink every N minutes, DRINK NOW button, auto drink off
@@ -620,11 +629,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v119/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v120/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 119
+local YEON_VERSION = 120
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -2231,6 +2240,21 @@ local function selfTestReport()
     line("top-level areas", #areaNames > 0 and table.concat(areaNames, ", "):sub(1, 700) or "none readable")
     local tgt = eggTeleportTarget(CFG.EggName)
     line("teleport spawn", tgt and stFull(tgt) or "NONE FOUND")
+    -- v120: Northern Egg copy info. Lookup only.
+    do
+        local pal = WS:FindFirstChild("IcePalace")
+        local palSpawn = pal and pal:FindFirstChild("Spawn", true)
+        local palPick = pal and pal:FindFirstChild("Pickups")
+        line("ice palace", pal and "loaded" or "NOT LOADED")
+        line("ice palace spawn", palSpawn and stFull(palSpawn) or "NONE FOUND")
+        line("ice palace pickups", palPick and stFull(palPick) or "NONE FOUND")
+        local nm = Bot._eggNorthernModel and Bot._eggNorthernModel("Ice Palace")
+        local nm2 = Bot._eggNorthernModel and Bot._eggNorthernModel("Main Egg Area")
+        local nsp = Bot._eggNorthernSpot and Bot._eggNorthernSpot()
+        line("northern palace copy", nm and "found" or "NOT FOUND")
+        line("northern main copy", nm2 and "found" or "NOT FOUND")
+        line("northern spot", nsp and "ok" or "NONE")
+    end
     local m = findEggByName(CFG.EggName)
     if m then
         local dp = "?"
@@ -3105,6 +3129,9 @@ function Bot.eggPickRefresh()
                 if dead() then return end
                 CFG.EggName = nm
                 EggLive.at = 0
+                if Bot.hatchState then
+                    Bot.hatchState.travelParkEgg, Bot.hatchState.travelParkUntil, Bot.hatchState.travelFailN, Bot.hatchState.travelAt = nm, nil, 0, 0
+                end
                 Bot.saveSettings()
                 Bot.eggDropOpen = false
                 if Bot.eggDropList then Bot.eggDropList.Visible = false end
@@ -5576,6 +5603,11 @@ end
 -- reference goTo targets): island spawn, else world spawn, else the
 -- Christmas event spawn. nil when no part exists here.
 function eggTeleportTarget(eggName)
+    -- v120: Northern Egg has two copies (Ice Palace + main
+    -- Christmas egg area). hatchGoToEgg owns its travel and
+    -- tries both; the single target here would send it to the
+    -- Christmas spawn only, which is the v118 stuck loop.
+    if eggName == "Northern Egg" then return nil end
     local isl, w = eggIslandName(eggName)
     local info = EGG_INFO[eggName]
     if not isl and info then isl, w = info[2], info[1] end
@@ -5635,59 +5667,247 @@ end
 -- 300 studs away (or missing) first takes the game's Teleport to the
 -- egg's island/world/event spawn; then the finder caches clear and
 -- the model is looked for again. Own travel clears the portal pause.
+-- v120 Northern Egg copies (reference Eggs.findNorthern /
+-- northernSpot): the egg exists twice, under Workspace.IcePalace
+-- and in the main Christmas egg area (next to the Hollygala Egg).
+-- The nearest-copy rule kept the bot at whichever copy was near,
+-- so travel must pick the copy by place, not by distance.
+-- Ice Palace first, then the main area (user order, v120).
+do
+local function eggNorthernModel(where)
+    local pal = WS:FindFirstChild("IcePalace")
+    local xm = WS:FindFirstChild("Christmas26")
+    local palA, mainA = nil, nil
+    pcall(function()
+        local pp = pal and (pal:FindFirstChild("Pickups") or pal:FindFirstChild("Spawn", true))
+        if pp and pp:IsA("BasePart") then palA = pp.Position end
+        local mp = xm and xm:FindFirstChild("Spawn", true)
+        if mp and mp:IsA("BasePart") then mainA = mp.Position end
+    end)
+    local function inPalace(m)
+        if pal and m:IsDescendantOf(pal) then return true end
+        local pos = nil
+        pcall(function() pos = m:GetPivot().Position end)
+        if not pos then return false end
+        if palA and mainA then return (pos - palA).Magnitude < (pos - mainA).Magnitude end
+        if mainA then return (pos - mainA).Magnitude > 600 end
+        return false
+    end
+    local wantPalace = (where == "Ice Palace")
+    local c = Bot._northCache
+    if c and c.Parent and c:IsDescendantOf(WS) and inPalace(c) == wantPalace then return c end
+    Bot._northCache = nil
+    local nowN = os.clock()
+    if nowN - (Bot._northScanAt or -100) < 4 then return nil end
+    Bot._northScanAt = nowN
+    local found = nil
+    pcall(function()
+        for _, d in ipairs(WS:GetDescendants()) do
+            if d:IsA("Model") and d.Name:lower() == "northern egg" and inPalace(d) == wantPalace then
+                found = d
+                break
+            end
+        end
+    end)
+    if found then Bot._northCache = found end
+    return found
+end
+-- Where to stand for the Northern Egg, by copy. Ice Palace copy:
+-- in front of its bounding box. Main area copy: next to the
+-- Hollygala Egg (right of it), like the reference spot. Returns
+-- a Vector3 or nil.
+local function eggNorthernSpot()
+    local m = eggNorthernModel("Ice Palace")
+    if m then
+        local cf, size = m:GetBoundingBox()
+        return cf.Position + cf.LookVector * (size.Z / 2 + 6) - Vector3.new(0, size.Y / 2 - 3, 0)
+    end
+    local holly = findEggByName("Hollygala Egg")
+    if not holly then return nil end
+    local m2 = eggNorthernModel("Main Egg Area")
+    local cf2 = holly:GetPivot()
+    local base = nil
+    if m2 then
+        pcall(function() base = m2:GetPivot().Position end)
+    end
+    if not base or (base - cf2.Position).Magnitude > 30 then
+        base = cf2.Position + cf2.RightVector * 13
+    end
+    return base + cf2.LookVector * 5 + Vector3.new(0, 3, 0)
+end
+-- Ice Palace entry (reference Game.goIcePalace): the game's own
+-- Teleport to a Spawn inside Workspace.IcePalace; if that does not
+-- move the player, a direct move onto the palace floor at Pickups.
+-- Returns (ok, how). The caller logs where the player stands after.
+local function goIcePalaceTry()
+    local pal = WS:FindFirstChild("IcePalace")
+    if not pal then return false, "ice palace not loaded" end
+    local start = here()
+    local spawn = pal:FindFirstChild("Spawn", true)
+    if spawn and spawn:IsA("BasePart") then
+        local spawnName = "?"
+        pcall(function() spawnName = spawn:GetFullName() end)
+        fire("Teleport", spawnName)
+        task.wait(1.5)
+        local nowP = here()
+        if nowP ~= Vector3.zero and start ~= Vector3.zero and (nowP - start).Magnitude > 50 then
+            return true, "teleported to " .. spawnName
+        end
+    end
+    local area = pal:FindFirstChild("Pickups")
+    local spot = (area and area:IsA("BasePart") and area) or (spawn and spawn:IsA("BasePart") and spawn) or nil
+    if not spot then return false, "no spot inside ice palace" end
+    local hitPos = nil
+    pcall(function()
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = { LP.Character }
+        params.RespectCanCollide = true
+        local from = spot.Position + Vector3.new(0, spot.Size.Y / 2 + 3, 0)
+        local hit = WS:Raycast(from, Vector3.new(0, -(spot.Size.Y + 80), 0), params)
+        if hit then hitPos = hit.Position end
+    end)
+    local dest = (hitPos or spot.Position) + Vector3.new(0, 4, 0)
+    local wasBypass = Bot.moveBypass
+    Bot.moveBypass = true
+    local okM = nil
+    pcall(function() okM = goTo(dest, 0) end)
+    Bot.moveBypass = wasBypass
+    if okM ~= nil then return true, "moved to palace floor" end
+    return false, "move to palace floor failed"
+end
 local function hatchGoToEgg(eggName)
     eggName = eggName or CFG.EggName
-    local m = findEggByName(eggName)
+    -- v120 stop counter: 3 failed travel tries in a row park this
+    -- egg for 120 s instead of repeating the same failed teleport
+    -- every 8 s forever (v118 Northern Egg log). A found model
+    -- clears the counter.
+    local hs = Bot.hatchState
+    if hs.travelParkEgg ~= eggName then
+        hs.travelParkEgg, hs.travelParkUntil, hs.travelFailN = eggName, nil, 0
+    end
+    if hs.travelParkUntil and os.clock() < hs.travelParkUntil then
+        return false, "travel stopped for " .. eggName .. " - retry in " .. math.max(1, math.ceil(hs.travelParkUntil - os.clock())) .. "s"
+    end
+    if hs.travelParkUntil and os.clock() >= hs.travelParkUntil then
+        hs.travelParkUntil, hs.travelFailN = nil, 0
+    end
+    local isNorthern = (eggName == "Northern Egg")
+    local m = isNorthern and (eggNorthernModel("Ice Palace") or eggNorthernModel("Main Egg Area")) or findEggByName(eggName)
     local r = here()
     local dist = nil
     if m then
         pcall(function() dist = (m:GetPivot().Position - r).Magnitude end)
     end
+    if m and dist and dist < 300 then
+        hs.travelFailN = 0
+    end
     if not (m and dist and dist < 300) then
-        local target = eggTeleportTarget(eggName)
-        if target and r ~= Vector3.zero then
-            local now = os.clock()
-            if now - (Bot.hatchState.travelAt or 0) <= 8 then
-                return false, "travelling to " .. eggName
+        local now = os.clock()
+        if now - (hs.travelAt or 0) <= 8 then
+            return false, "travelling to " .. eggName
+        end
+        hs.travelAt = now
+        local function stopCount(okFound)
+            if okFound then
+                hs.travelFailN = 0
+            else
+                hs.travelFailN = (hs.travelFailN or 0) + 1
+                if hs.travelFailN >= 3 then
+                    hs.travelParkUntil = os.clock() + 120
+                    log(("hatch travel: egg=%s | STOPPED after %d failed tries - parked 120s, other jobs continue"):format(
+                        tostring(eggName), hs.travelFailN))
+                end
             end
-            Bot.hatchState.travelAt = now
-            local spawnName = "?"
-            pcall(function() spawnName = target:GetFullName() end)
-            local sent = fire("Teleport", target:GetFullName())
-            task.wait(2.5)
+        end
+        if isNorthern then
+            -- v120: Ice Palace copy first, then main Christmas area.
+            local okPal, howPal = pcall(goIcePalaceTry)
+            local palPos = here()
+            local whereTxt = (" | ice palace try ok=%s how=%s | player at=%s | player after palace=%s"):format(
+                tostring(okPal), tostring(howPal),
+                palPos ~= Vector3.zero and tostring(palPos) or "?",
+                palPos ~= Vector3.zero and tostring(palPos) or "?")
             EggFindCache[eggName] = nil
             EggFindCache._scanAt = -100
+            Bot._northCache, Bot._northScanAt = nil, -100
             Bot._eggMissName, Bot._eggMissAt = nil, 0
-            m = findEggByName(eggName)
-            log(("hatch travel: egg=%s | spawn=%s | sent=%s | model after travel=%s"):format(
-                tostring(eggName), spawnName, tostring(sent), m and "found" or "NOT FOUND"))
-            Bot.hatchState.travelTries = (Bot.hatchState.travelTries or 0) + 1
-            if m then Bot.hatchState.travelOk = (Bot.hatchState.travelOk or 0) + 1 end
-            Bot.hatchState.lastWhy = ("travel spawn=%s sent=%s model=%s"):format(spawnName, tostring(sent), m and "found" or "NOT FOUND")
-        elseif not target then
-            -- v108: no spawn part found for this egg at all. Log
-            -- it (gated 8 s like a real travel) instead of
-            -- returning "egg not loaded" with no travel record.
-            local now = os.clock()
-            if now - (Bot.hatchState.travelAt or 0) <= 8 then
-                return false, "travelling to " .. eggName
+            task.wait(0.5)
+            m = eggNorthernModel("Ice Palace")
+            if not m then
+                local xs = eggPathPart("Christmas26.Spawn")
+                if xs and xs:IsA("BasePart") then
+                    local xsName = "?"
+                    pcall(function() xsName = xs:GetFullName() end)
+                    fire("Teleport", xsName)
+                    task.wait(2.5)
+                    EggFindCache[eggName] = nil
+                    EggFindCache._scanAt = -100
+                    Bot._northCache, Bot._northScanAt = nil, -100
+                    Bot._eggMissName, Bot._eggMissAt = nil, 0
+                    local midPos = here()
+                    whereTxt = whereTxt .. (" | christmas try spawn=%s | player after=%s"):format(xsName, midPos ~= Vector3.zero and tostring(midPos) or "?")
+                    m = eggNorthernModel("Main Egg Area")
+                end
             end
-            Bot.hatchState.travelAt = now
-            Bot.hatchState.travelTries = (Bot.hatchState.travelTries or 0) + 1
-            Bot.hatchState.lastWhy = "travel spawn=NONE FOUND model=NOT FOUND"
-            log(("hatch travel: egg=%s | spawn=NONE FOUND | sent=nil | model after travel=NOT FOUND"):format(
-                tostring(eggName)))
+            local afterPos = here()
+            whereTxt = whereTxt .. (" | player after=%s"):format(
+                afterPos ~= Vector3.zero and tostring(afterPos) or "?")
+            log(("hatch travel: egg=%s | spot=two-copy | model after travel=%s%s"):format(
+                tostring(eggName), m and "found" or "NOT FOUND", whereTxt))
+            hs.travelTries = (hs.travelTries or 0) + 1
+            if m then hs.travelOk = (hs.travelOk or 0) + 1 end
+            stopCount(m ~= nil)
+            hs.lastWhy = ("travel two-copy model=%s%s"):format(m and "found" or "NOT FOUND", whereTxt)
+        else
+            local target = eggTeleportTarget(eggName)
+            if target and r ~= Vector3.zero then
+                local spawnName = "?"
+                pcall(function() spawnName = target:GetFullName() end)
+                local sent = fire("Teleport", target:GetFullName())
+                task.wait(2.5)
+                EggFindCache[eggName] = nil
+                EggFindCache._scanAt = -100
+                Bot._eggMissName, Bot._eggMissAt = nil, 0
+                m = findEggByName(eggName)
+                local afterPos = here()
+                local afterTxt = afterPos ~= Vector3.zero and tostring(afterPos) or "?"
+                log(("hatch travel: egg=%s | spawn=%s | sent=%s | model after travel=%s | player after=%s"):format(
+                    tostring(eggName), spawnName, tostring(sent), m and "found" or "NOT FOUND", afterTxt))
+                hs.travelTries = (hs.travelTries or 0) + 1
+                if m then hs.travelOk = (hs.travelOk or 0) + 1 end
+                stopCount(m ~= nil)
+                hs.lastWhy = ("travel spawn=%s sent=%s model=%s player=%s"):format(spawnName, tostring(sent), m and "found" or "NOT FOUND", afterTxt)
+            elseif not target then
+                -- v108: no spawn part found for this egg at all.
+                hs.travelTries = (hs.travelTries or 0) + 1
+                hs.lastWhy = "travel spawn=NONE FOUND model=NOT FOUND"
+                log(("hatch travel: egg=%s | spawn=NONE FOUND | sent=nil | model after travel=NOT FOUND"):format(
+                    tostring(eggName)))
+                stopCount(false)
+            end
         end
     end
     if not m then return false, "egg not loaded: go near it once" end
+    if isNorthern then
+        local spot = eggNorthernSpot()
+        if not spot then return false, "egg not loaded: go near it once" end
+        if not goTo(spot, 0) then return false, "teleport: " .. tostring(Bot.parkWhy or "no reason set") end
+        hs.pauseUntil = 0
+        hs.lastPos = here()
+        return true, nil
+    end
     local cf, size = m:GetBoundingBox()
     local stand = cf.Position + cf.LookVector * (size.Z / 2 + 6) - Vector3.new(0, size.Y / 2 - 3, 0)
     if not goTo(stand, 0) then return false, "teleport: " .. tostring(Bot.parkWhy or "no reason set") end
-    Bot.hatchState.pauseUntil = 0
-    Bot.hatchState.lastPos = here()
+    hs.pauseUntil = 0
+    hs.lastPos = here()
     return true, nil
 end
-
+Bot._eggNorthernModel = eggNorthernModel
+Bot._eggNorthernSpot = eggNorthernSpot
+Bot._hatchGoToEgg = hatchGoToEgg
+end
 local function hatch(egg, eggName)
     eggName = eggName or CFG.EggName
     Bot.jobGen = Bot.gen
@@ -5771,7 +5991,7 @@ local function hatchLoopStep()
             local rm = findEggByName(eggNameR)
             if not rm then
                 hatchHoldTap("rift jump", 12)
-                local okT, whyT = pcall(hatchGoToEgg, eggNameR)
+                local okT, whyT = pcall(Bot._hatchGoToEgg, eggNameR)
                 if okT and whyT == true then rm = findEggByName(eggNameR) end
             end
             if rm then
@@ -5854,7 +6074,7 @@ local function hatchLoopStep()
     local near = egg ~= nil and dist ~= nil and dist <= 18
     if not near then
         if CFG.HatchGoTo then
-            local okGo, whyGo = hatchGoToEgg()
+            local okGo, whyGo = Bot._hatchGoToEgg()
             if not okGo then
                 if eggLbl then eggLbl.Text = "egg: " .. tostring(whyGo or "go to egg failed") end
                 return 2
