@@ -342,6 +342,14 @@
              DECREASED, a press that does not spend shows UNCONFIRMED
              and sends nothing more that step. One spend action per
              step stays the rule.
+             v132: one permanent load link from now on.
+             SCRIPT_URL and LOADER.txt now fetch the main
+             branch, not a version tag, so the same link
+             always loads the newest shipped version and
+             the in-script UPDATE SCRIPT check can move up.
+             Tags are still made each ship for rollback.
+             YEON_VERSION still rises by 1 each ship so the
+             update check can tell versions apart.
              v131: the v130 cost guess was wrong (the user
              had 11b Ice Shards). The game caps one hatch
              send at GetMaxEggHatches (StatsUtil): 1 plus
@@ -716,11 +724,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v131/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/main/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 131
+local YEON_VERSION = 132
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
