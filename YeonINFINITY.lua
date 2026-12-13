@@ -342,6 +342,11 @@
              DECREASED, a press that does not spend shows UNCONFIRMED
              and sends nothing more that step. One spend action per
              step stays the rule.
+             v123: Infinite fallback. If the segment
+             read fails in Infinite mode, the pass marks
+             one tier ready and tries one ClaimSeason per
+             pass with the same Level/ItemsReceived proof
+             and the same FAILED log, instead of silence.
              v122: Infinite Season track claims. Studio
              SeasonUtil.GetInfiniteSegment + Frames.Season:
              after the 15 standard tiers, IsInfinite keeps
@@ -642,11 +647,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v122/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v123/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 122
+local YEON_VERSION = 123
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -4777,12 +4782,15 @@ local function seasonPassInfo(d)
     -- next rewards for the pet check below.
     local infinite = sn.IsInfinite == true
     local infNextReq, infNextTier, infRewards = nil, nil, nil
-    if infinite and SeasonUtil and type(SeasonUtil.GetInfiniteSegment) == "function" and cur then
+    local infUnknown = false
+    if infinite then
         infNextTier = level + 1
-        local okInf, seg = pcall(function() return SeasonUtil:GetInfiniteSegment(d, cur, infNextTier, true) end)
-        if okInf and type(seg) == "table" then
-            infNextReq = tonumber(seg.Requirement)
-            if type(seg.Rewards) == "table" then infRewards = seg.Rewards end
+        if SeasonUtil and type(SeasonUtil.GetInfiniteSegment) == "function" and cur then
+            local okInf, seg = pcall(function() return SeasonUtil:GetInfiniteSegment(d, cur, infNextTier, true) end)
+            if okInf and type(seg) == "table" then
+                infNextReq = tonumber(seg.Requirement)
+                if type(seg.Rewards) == "table" then infRewards = seg.Rewards end
+            end
         end
         if infRewards == nil and type(sn.InfinityTiers) == "table" then
             for _, row in ipairs(sn.InfinityTiers) do
@@ -4800,6 +4808,14 @@ local function seasonPassInfo(d)
                 ready = 0
                 readyList = {}
             end
+        else
+            -- v123 fallback: the segment read failed (no SeasonUtil,
+            -- no current season, call error, or no Requirement).
+            -- Do not stay silent: mark one tier ready so claimPass
+            -- tries ONE ClaimSeason per pass with the same proof.
+            infUnknown = true
+            ready = 1
+            readyList = { infNextTier }
         end
     end
     local petBlocked = false
@@ -4834,7 +4850,7 @@ local function seasonPassInfo(d)
     return { season = true, points = points, tier = earned, ready = ready, final = finalTier,
              readyList = readyList, petBlocked = petBlocked, rawPoints = sn.Points,
              claimedList = claimedList, freeSkips = nil, premium = sn.Premium,
-             level = level, infinite = infinite, infNextReq = infNextReq, infNextTier = infNextTier,
+             level = level, infinite = infinite, infNextReq = infNextReq, infNextTier = infNextTier, infUnknown = infUnknown,
              earnedPoints = finishedChallengePoints(d), seasonId = sn.ID }
 end
 
@@ -5203,7 +5219,7 @@ local function passLine()
             fmtNum(info.points), info.tier, info.final, info.ready)
     else
         passLbl.Text = info
-            and (info.season and info.infinite and (("season points %s | INFINITE level %d | earned tier %d/%d | ready %d"):format(fmtNum(info.points), info.level or 0, info.tier, info.final, info.ready) .. ("\nnext infinite tier %s | needs %s points | have %s"):format(tostring(info.infNextTier or "?"), info.infNextReq ~= nil and fmtNum(info.infNextReq) or "?", fmtNum(info.points))) or (info.season and ("season points %s | level %d | earned tier %d/%d | ready %d"):format(fmtNum(info.points), info.level or 0, info.tier, info.final, info.ready) or ("points %s | tier %d/%d | ready %d"):format(fmtNum(info.points), info.tier, info.final, info.ready)))
+            and (info.season and info.infinite and (("season points %s | INFINITE level %d | earned tier %d/%d | ready %d"):format(fmtNum(info.points), info.level or 0, info.tier, info.final, info.ready) .. ("\nnext infinite tier %s | needs %s points | have %s"):format(tostring(info.infNextTier or "?"), info.infNextReq ~= nil and fmtNum(info.infNextReq) or "unknown - fallback try", fmtNum(info.points))) or (info.season and ("season points %s | level %d | earned tier %d/%d | ready %d"):format(fmtNum(info.points), info.level or 0, info.tier, info.final, info.ready) or ("points %s | tier %d/%d | ready %d"):format(fmtNum(info.points), info.tier, info.final, info.ready)))
             or "pass: reading data"
         if info and info.earnedPoints and info.earnedPoints > 0 then
             passLbl.Text = passLbl.Text .. ("\nready in challenges: +%s points (finished challenges, Season points)"):format(fmtNum(info.earnedPoints))
@@ -5284,7 +5300,8 @@ function Bot.claimPass()
             local beforeLevel = curInfo.level or 0
             local beforeReady = curInfo.ready
             local beforeItems = Rw.itemsN or 0
-            local tagInf = curInfo.infinite and (" | INFINITE next tier " .. tostring(curInfo.infNextTier or "?") .. " needs " .. (curInfo.infNextReq ~= nil and fmtNum(curInfo.infNextReq) or "?")) or ""
+            local isFallback = curInfo.infinite and (curInfo.infNextReq == nil)
+            local tagInf = isFallback and (" | INFINITE FALLBACK next tier " .. tostring(curInfo.infNextTier or "?") .. " needs ? (segment unreadable, one try per pass)") or (curInfo.infinite and (" | INFINITE next tier " .. tostring(curInfo.infNextTier or "?") .. " needs " .. (curInfo.infNextReq ~= nil and fmtNum(curInfo.infNextReq) or "?")) or "")
             if not fire("ClaimSeason") then
                 log("season claim send FAILED - will retry" .. tagInf)
                 Rw.passAt = os.clock() + 10
@@ -5304,14 +5321,14 @@ function Bot.claimPass()
                 totalGot += got
                 Rw.passGave += got
                 log(("season claimed x%d tier(s) via ClaimSeason | points %s | level %d/%d%s"):format(got, fmtNum(after.points), after.level, after.final, after.infinite and " | INFINITE" or ""))
-                if not after.infinite then break end
+                if not after.infinite or isFallback then break end
             elseif (Rw.itemsN or 0) > beforeItems then
                 -- A tier paid out even if the level field did not move.
                 totalGot += 1
                 Rw.passGave += 1
                 log(("season tier PAID (ItemsReceived) | level %d | %d tier(s) still ready%s"):format(
                     (after and after.season and after.level) or beforeLevel, (after and after.season and after.ready) or 0, after and after.infinite and " | INFINITE" or ""))
-                if not (after and after.infinite) then break end
+                if not (after and after.infinite) or isFallback then break end
             else
                 log(("season claim FAILED: ClaimSeason no (%d ready, no reward back) - will retry in 60s%s"):format(beforeReady, tagInf))
                 Rw.passAt = os.clock() + 60
@@ -5514,8 +5531,8 @@ function Bot.passLogState(tag)
             tostring(info.freeSkips), tostring(info.premium), table.concat(keys, " "))
     end
     if info.season then
-        rawStr = rawStr .. (" | seasonPoints=%s level=%s premium=%s infinite=%s id=%s infNextTier=%s infNextReq=%s"):format(
-            tostring(info.rawPoints), tostring(info.level), tostring(info.premium), tostring(info.infinite), tostring(info.seasonId), tostring(info.infNextTier), tostring(info.infNextReq))
+        rawStr = rawStr .. (" | seasonPoints=%s level=%s premium=%s infinite=%s id=%s infNextTier=%s infNextReq=%s infUnknown=%s"):format(
+            tostring(info.rawPoints), tostring(info.level), tostring(info.premium), tostring(info.infinite), tostring(info.seasonId), tostring(info.infNextTier), tostring(info.infNextReq), tostring(info.infUnknown))
     end
     local doneChals = Bot.challengeDoneList()
     local doneStr = "none done"
