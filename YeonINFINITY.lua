@@ -342,6 +342,20 @@
              DECREASED, a press that does not spend shows UNCONFIRMED
              and sends nothing more that step. One spend action per
              step stays the rule.
+             v131: the v130 cost guess was wrong (the user
+             had 11b Ice Shards). The game caps one hatch
+             send at GetMaxEggHatches (StatsUtil): 1 plus
+             Extra Hatch buffs, MultiEgg mastery, Triple
+             Hatch pass +2, milestone Hatches, Egg buffs -
+             clamped 1..12. The prompt shows Multi only
+             when that cap is above 1, else Hatch (x1). Our
+             blind x6 send is refused whole when the cap is
+             lower. Fast hatch now reads the game's own cap
+             live each send and sends min(HatchCount, cap);
+             the cost clamp stays as a second guard. The
+             field is now your max. Clauded sends its max
+             blind (its own slider, no cap read) - the cap
+             read is the honest form of the same send.
              v130: fast hatch refused in the Ice Palace even
              with the egg prompt showing, while a manual
              prompt click worked. The prompt sends x1; fast
@@ -702,11 +716,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v130/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v131/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 130
+local YEON_VERSION = 131
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1834,7 +1848,7 @@ field(hatchPage, "Time between hatches (fast mode, seconds)", CFG.HatchDelay, fu
     local n = tonumber(s)
     if n and n > 0 then CFG.HatchDelay = math.clamp(n, 0.05, 3) Bot.saveSettings() end
 end)
-field(hatchPage, "Eggs per hatch (fast mode) / first try (safe mode)", CFG.HatchCount, function(s)
+field(hatchPage, "Eggs per hatch max (fast mode) / first try (safe mode)", CFG.HatchCount, function(s)
     local n = tonumber(s)
     if n and n >= 1 then CFG.HatchCount = math.clamp(math.floor(n), 1, 99) Bot.saveSettings() end
 end)
@@ -6207,6 +6221,19 @@ local function hatch(egg, eggName)
             end
         end
         local count = CFG.HatchCount
+        -- v131: the game's own per-send cap (prompt Multi /
+        -- Hatch label source). Read live; it changes with
+        -- buffs and mastery mid-session. A send above the
+        -- cap is refused whole, so cap the batch here.
+        local cap = nil
+        if StatsUtil and StatsUtil.GetMaxEggHatches then
+            local dCap = playerData()
+            if dCap then
+                local okC, capV = pcall(function() return StatsUtil:GetMaxEggHatches(dCap) end)
+                if okC then cap = tonumber(capV) end
+            end
+        end
+        if cap and cap >= 1 then count = math.min(count, math.floor(cap)) end
         if needAmt and bal ~= nil then
             local afford = math.floor(bal / needAmt)
             if afford < 1 then
@@ -6251,7 +6278,18 @@ local function hatch(egg, eggName)
         return false, r1
     end
     task.wait(0.15)
-    for _, count in ipairs({ CFG.HatchCount, 1 }) do
+    -- v131: same game cap as fast mode; the x1 fallback below
+    -- stays for when the cap read fails.
+    local firstTry = CFG.HatchCount
+    if StatsUtil and StatsUtil.GetMaxEggHatches then
+        local dCapS = playerData()
+        if dCapS then
+            local okCS, capS = pcall(function() return StatsUtil:GetMaxEggHatches(dCapS) end)
+            local capN = okCS and tonumber(capS) or nil
+            if capN and capN >= 1 then firstTry = math.min(firstTry, math.floor(capN)) end
+        end
+    end
+    for _, count in ipairs({ firstTry, 1 }) do
         if not Bot.botLive() then return false, "stopped" end
         local before = LP:GetAttribute("NextEggOpenAt") or 0
         remoteEvent:FireServer("HatchEgg", eggName, count)
