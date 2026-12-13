@@ -1,4 +1,4 @@
---[[ BGSI | YeonINFINITY v98 - admin panel
+--[[ BGSI | YeonINFINITY v99 - admin panel
      Floating button toggles a draggable panel. Tabs: Onboarding, Main, Event,
      Hatch, Rewards, Webhook. The panel scales up on small screens.
 
@@ -102,6 +102,18 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v99: hatch eggs come from the game's own egg table
+             (Shared.Data.Eggs defs), not a model scan. The live list
+             is the def names that pass the island, unlock and cost
+             tests. Costs read the game's cost shape only: a table
+             with Type Currency, or a plain number; counts may stack
+             to a total (Stacks) and the label shows the total.
+             Eggs are found by exact model name only: game data
+             folder Rendered.Generic first, then tagged spawns, then
+             one full scan at most every 8 s. No substring matches,
+             so props are never flagged as eggs. The hatch send uses
+             the egg def name (CFG.EggName), never a model name.
+             Travel goes island -> world spawn, like the reference.
              v98: box gifts claim fast, like a screen tap. The old way
              did one gift at a time: walk to it, 8 hits with a wait
              after each hit, then wait up to 2.5 s to prove it left.
@@ -476,11 +488,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v98/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v99/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 98
+local YEON_VERSION = 99
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -2104,62 +2116,57 @@ local function sellAtBest()
     return mult, area
 end
 
--- v94: one world scan builds the loaded-egg name set for the live
--- list. The old build ran a full descendant scan per egg def on
--- every refresh, which stalled the client for seconds each time.
-local LoadedEgg = { set = nil, at = 0 }
-local function loadedEggSet()
-    local now = os.clock()
-    if LoadedEgg.set and now - LoadedEgg.at < 10 then return LoadedEgg.set end
-    local set = {}
+-- v99 egg finder: exact model name only. Rendered.Generic (the
+-- game's own egg table) first, then tagged spawns, then one full
+-- scan at most every 8 s. No substring or descendant-name scan, so
+-- a prop can never pass for an egg. A found model is cached.
+local EggFindCache = {}
+local function findEggByName(name)
+    if type(name) ~= "string" or name == "" then return nil end
+    local c = EggFindCache[name]
+    if c and c.Parent then return c end
+    EggFindCache[name] = nil
+    local want = name:lower()
+    -- 1. the game's own egg table: loaded eggs sit in
+    --    Workspace.Rendered.Generic under their own name.
+    local quick = nil
     pcall(function()
-        for _, d in ipairs(Coll:GetTagged("Egg")) do set[d.Name:lower()] = true end
+        local rend = WS:FindFirstChild("Rendered")
+        local gen = rend and rend:FindFirstChild("Generic")
+        local q = gen and gen:FindFirstChild(name)
+        if q and q:IsA("Model") then quick = q end
     end)
-    if next(set) == nil then
-        pcall(function()
-            for _, d in ipairs(WS:GetDescendants()) do
-                if d:IsA("Model") or d:IsA("BasePart") then set[d.Name:lower()] = true end
+    if quick then EggFindCache[name] = quick return quick end
+    -- 2. tagged spawn points with the exact def name.
+    local tagged = nil
+    pcall(function()
+        for _, d in ipairs(Coll:GetTagged("Egg")) do
+            if d:IsA("Model") and d.Name:lower() == want then tagged = d break end
+        end
+    end)
+    if tagged then EggFindCache[name] = tagged return tagged end
+    -- 3. one full scan, nearest exact-named Model wins.
+    local now = os.clock()
+    if now - (EggFindCache._scanAt or -100) < 8 then return nil end
+    EggFindCache._scanAt = now
+    local best, bestD = nil, math.huge
+    local me = here()
+    pcall(function()
+        for _, d in ipairs(WS:GetDescendants()) do
+            if d:IsA("Model") and d.Name:lower() == want then
+                local dist = 0
+                pcall(function() dist = (d:GetPivot().Position - me).Magnitude end)
+                if dist < bestD then best, bestD = d, dist end
             end
-        end)
-    end
-    LoadedEgg.set, LoadedEgg.at = set, now
-    return set
+        end
+    end)
+    if best then EggFindCache[name] = best end
+    return best
 end
 
 local function sellWhereText(mult, area)
     -- e.g. "Twilight x5" / "hub x2" / "? x?"
     return ("%s x%s"):format(area or "?", mult and fmtNum(mult) or "?")
-end
-
-local function findEggByName(name)
-    if type(name) ~= "string" or name == "" then return nil end
-    local want = name:lower()
-    -- tagged egg spawns first: exact name wins over substring lookalikes
-    -- (e.g. "Lunar Egg" must not match the "Lunar Egg Golden" asset)
-    local taggedBest, taggedScore = nil, -1
-    for _, d in ipairs(Coll:GetTagged("Egg")) do
-        if d:IsA("Model") or d:IsA("BasePart") or d:IsA("Folder") then
-            local dn = d.Name:lower()
-            if dn == want or dn:find(want, 1, true) then
-                local score = (dn == want) and 10 or 0
-                if d:FindFirstChild("Prompt", true) then score += 2 end
-                if d:GetAttribute("Unlocked") ~= nil then score += 1 end
-                if score > taggedScore then taggedBest, taggedScore = d, score end
-            end
-        end
-    end
-    if taggedBest then return taggedBest end
-    local best, bestScore = nil, -1
-    for _, d in ipairs(WS:GetDescendants()) do
-        if (d:IsA("Model") or d:IsA("BasePart")) and d.Name:lower():find(want, 1, true) then
-            local score = (d.Name:lower() == want) and 10 or 0
-            if d:IsA("Model") then score += 1 end
-            if d:FindFirstChild("Prompt", true) then score += 2 end
-            if d:GetAttribute("Unlocked") ~= nil then score += 1 end
-            if score > bestScore then best, bestScore = d, score end
-        end
-    end
-    return best
 end
 
 local function eggPosition(egg)
@@ -2168,26 +2175,36 @@ local function eggPosition(egg)
     return ok and p or nil
 end
 
--- v93 live egg list. Names come from RS.Shared.Data.Eggs at run time,
--- never a typed list. An egg shows when the player can pay for it in
--- any currency its def names, and stands in an area the player has
--- loaded or unlocked. Event eggs (Santa/Starlight/Hollygala/Northern)
--- are in that same data table, so they appear on their own when the
--- event is on; there is no second or third hatch area to keep.
+-- v99 live egg list. Names come from RS.Shared.Data.Eggs defs at run
+-- time, never a typed list and never a model scan. An egg shows when
+-- the player can pay its readable cost and its island/world is
+-- unlocked. A def with no readable cost stays on the list (the
+-- server decides). Eggs not in the defs never show.
 local EggLive = { names = nil, at = 0, sig = "", defs = nil }
+-- Game cost shape only (same reader itemCost uses): a table with
+-- Type Currency, or a plain number (Coins). Amount may be the price
+-- for one, or a Stacks table of prices; the total is the sum.
 local function eggDefCost(def)
-    if type(def) ~= "table" then return nil, nil end
+    if type(def) ~= "table" then return nil, nil, nil end
     local c = def.Cost
-    if type(c) == "table" then
-        local amt = tonumber(c.Amount)
-        if amt then return amt, (type(c.Currency) == "string" and c.Currency or "Coins") end
-        return nil, nil
+    local total, cur = nil, nil
+    if type(c) == "table" and c.Type == "Currency" then
+        cur = (type(c.Currency) == "string" and c.Currency) or "Coins"
+        local a = c.Amount
+        if type(a) == "table" then
+            local s = 0
+            for _, v in pairs(a) do
+                local n = tonumber(v)
+                if n then s += n end
+            end
+            total = s > 0 and s or nil
+        else
+            total = tonumber(a)
+        end
+    elseif type(c) == "number" then
+        total, cur = c, "Coins"
     end
-    local n = tonumber(c)
-    if n then return n, "Coins" end
-    local pr = tonumber(def.Price)
-    if pr then return pr, "Coins" end
-    return nil, nil
+    return total, cur, c
 end
 local function eggLiveNames()
     local now = os.clock()
@@ -2195,15 +2212,8 @@ local function eggLiveNames()
     local d = playerData()
     local bal = {}
     if type(d) == "table" then
-        for _, cur in ipairs({ "Coins", "Gems", "Candycanes", "CandyCanes", "Tickets", "Stars" }) do
-            local v = d[cur]
-            if type(v) == "table" then v = v.Amount end
-            local n = tonumber(v)
-            if n then bal[cur] = n end
-        end
-        -- any other top-level numeric balance the game may use for eggs
         for k, v in pairs(d) do
-            if type(k) == "string" and bal[k] == nil then
+            if type(k) == "string" then
                 if type(v) == "table" then v = v.Amount end
                 local n = tonumber(v)
                 if n and n > 0 then bal[k] = n end
@@ -2213,26 +2223,24 @@ local function eggLiveNames()
     local unlocked = (type(d) == "table" and type(d.AreasUnlocked) == "table") and d.AreasUnlocked or {}
     local ok, defs = pcall(function() return require(RS.Shared.Data.Eggs) end)
     EggLive.defs = (ok and type(defs) == "table") and defs or nil
-    local loadedSet = loadedEggSet()
     local out = {}
     if ok and type(defs) == "table" then
         for name, def in pairs(defs) do
             if type(name) == "string" and type(def) == "table" then
                 local amt, cur = eggDefCost(def)
-                -- no readable cost: keep the egg, the server decides
                 local afford = (amt == nil) or (bal[cur] ~= nil and bal[cur] >= amt)
                 local isl = def.Island
                 if type(isl) ~= "string" or isl == "" then isl = def.Area end
-                if type(isl) ~= "string" or isl == "" then isl = def.World end
                 if type(isl) ~= "string" or isl == "" then isl = nil end
-                local loaded = loadedSet[name:lower()] == true
-                local inWorld = false
-                if isl then
-                    local ow = WS:FindFirstChild("Worlds") and WS.Worlds:FindFirstChild("The Overworld")
-                    local islands = ow and ow:FindFirstChild("Islands")
-                    inWorld = islands ~= nil and islands:FindFirstChild(isl) ~= nil
+                local w = def.World
+                -- The Overworld itself is always open. Any other named
+                -- island or world needs an unlock entry. No island and
+                -- no world in the def: the egg is always in reach.
+                local reach = true
+                if isl and isl ~= "The Overworld" then reach = unlocked[isl] ~= nil end
+                if reach and type(w) == "string" and w ~= "" and w ~= "The Overworld" then
+                    reach = unlocked[w] ~= nil
                 end
-                local reach = loaded or inWorld or (isl ~= nil and unlocked[isl] ~= nil) or isl == nil
                 if afford and reach then out[#out + 1] = name end
             end
         end
@@ -2241,16 +2249,11 @@ local function eggLiveNames()
     EggLive.names, EggLive.at = out, now
     return out
 end
-local EggMiss = { name = nil, at = 0 }
+-- v99: "live" means the name is in the def-driven list. No model
+-- scan here; the finder (findEggByName) does the exact model work.
 local function eggLiveHas(name)
     if type(name) ~= "string" or name == "" then return false end
     for _, n in ipairs(eggLiveNames()) do if n == name then return true end end
-    -- Miss cache (v94): a missing egg model costs one full world
-    -- scan. A miss is trusted for 3 s instead of re-scanning every
-    -- second from the hatch loop and challenge checks.
-    if EggMiss.name == name and os.clock() - EggMiss.at < 3 then return false end
-    if findEggByName(name) then EggMiss.name, EggMiss.at = nil, 0 return true end
-    EggMiss.name, EggMiss.at = name, os.clock()
     return false
 end
 
@@ -2268,8 +2271,11 @@ function Bot.eggPickRefresh()
     end
     local costTxt = ""
     if type(EggLive.defs) == "table" and type(EggLive.defs[CFG.EggName]) == "table" then
-        local amt, cur = eggDefCost(EggLive.defs[CFG.EggName])
-        if amt then costTxt = (" | cost %s %s"):format(fmtNum(amt), cur or "Coins") end
+        local amt, cur, craw = eggDefCost(EggLive.defs[CFG.EggName])
+        if amt then
+            local stacked = type(craw) == "table" and type(craw.Amount) == "table"
+            costTxt = (" | cost %s %s%s"):format(fmtNum(amt), cur or "Coins", stacked and " (all)" or "")
+        end
     end
     Bot.eggPickLbl.Text = ("egg %d/%d: %s%s"):format(idx or 0, #names, CFG.EggName, costTxt)
 end
@@ -2482,29 +2488,31 @@ local function eggIslandName(eggName)
     if ok and type(defs) == "table" then
         local def = defs[eggName]
         if type(def) == "table" then
-            if type(def.Island) == "string" and def.Island ~= "" then return def.Island end
-            if type(def.Area) == "string" and def.Area ~= "" then return def.Area end
-            if type(def.World) == "string" and def.World ~= "" and def.World ~= "The Overworld" then return def.World end
+            local w = (type(def.World) == "string" and def.World ~= "") and def.World or nil
+            if type(def.Island) == "string" and def.Island ~= "" then return def.Island, w end
+            if type(def.Area) == "string" and def.Area ~= "" then return def.Area, w end
+            if w and w ~= "The Overworld" then return w, w end
+            return nil, w
         end
     end
     -- tagged spawn points carry the island on an attribute or an ancestor
     for _, d in ipairs(Coll:GetTagged("Egg")) do
-        if d.Name:lower() == eggName:lower() then
+        if d:IsA("Model") and d.Name:lower() == eggName:lower() then
             local isl = d:GetAttribute("Island") or d:GetAttribute("Area")
-            if type(isl) == "string" and isl ~= "" then return isl end
+            if type(isl) == "string" and isl ~= "" then return isl, nil end
             local node = d
             while node and node ~= WS do
                 if node.Name == "The Overworld" then break end
                 if node:IsA("Model") or node:IsA("Folder") then
                     for _, sib in ipairs(node:GetChildren()) do
-                        if sib.Name == "EggPlatformSpawn" or sib.Name == "Ei" then return node.Name end
+                        if sib.Name == "EggPlatformSpawn" or sib.Name == "Ei" then return node.Name, nil end
                     end
                 end
                 node = node.Parent
             end
         end
     end
-    return nil
+    return nil, nil
 end
 
 -- Island Input/Output pads are teleport pads, not floors: CanCollide is
@@ -2610,16 +2618,31 @@ end
 -- else the island's EggPlatformSpawn, else the island Input pad. Parking on
 -- the hub Shop pad never loads a higher-island egg.
 local function eggTravelPos(eggName)
-    local islandName = eggIslandName(eggName)
-    if not islandName then return nil, nil end
+    local islandName, worldName = eggIslandName(eggName)
+    if islandName then
+        local worlds = WS:FindFirstChild("Worlds")
+        local wname = worldName or "The Overworld"
+        local w = worlds and worlds:FindFirstChild(wname)
+        local holder = w and (w:FindFirstChild("Islands") or w:FindFirstChild("Areas"))
+        local node = holder and holder:FindFirstChild(islandName)
+        if node then
+            local pos = islandTravelPos(node, islandName, "egg")
+            if pos then return pos, islandName end
+        end
+        return nil, islandName
+    end
+    -- no island in the def: go to the egg's world spawn (Overworld hub
+    -- FastTravel, or the event spawn) and let the finder look again.
+    local spawnName = (worldName == "Minigame Paradise" and "Minigame Paradise") or "The Overworld"
     local worlds = WS:FindFirstChild("Worlds")
-    local ow = worlds and worlds:FindFirstChild("The Overworld")
-    local islands = ow and ow:FindFirstChild("Islands")
-    local node = islands and islands:FindFirstChild(islandName)
-    if not node then return nil, islandName end
-    local pos = islandTravelPos(node, islandName, "egg")
-    if pos then return pos, islandName end
-    return nil, islandName
+    local w = worlds and worlds:FindFirstChild(spawnName)
+    local ft = w and w:FindFirstChild("FastTravel")
+    local sp = ft and ft:FindFirstChild("Spawn")
+    if sp and sp:IsA("BasePart") then return sp.Position, worldName or spawnName end
+    local xm = WS:FindFirstChild("Christmas26")
+    local xs = xm and xm:FindFirstChild("Spawn")
+    if xs and xs:IsA("BasePart") then return xs.Position, worldName or "Christmas" end
+    return nil, worldName
 end
 
 -- Flavors belong to an island (Gold = Outer Space) and the server checks
@@ -4038,7 +4061,7 @@ function Bot.chalGuiStep(list)
             local pos = eggPosition(egg)
             if pos and goTo(pos, CFG.HatchStand) then
                 task.wait(0.12)
-                fire("HatchEgg", egg.Name, 1)
+                fire("HatchEgg", wantEgg, 1)
                 Rw.chalDone += 1
                 return true
             end
@@ -4347,7 +4370,7 @@ local function doChallenges()
             local pos = eggPosition(egg)
             if pos and goTo(pos, CFG.HatchStand) then
                 task.wait(0.12)
-                fire("HatchEgg", egg.Name, 1)
+                fire("HatchEgg", pick.task.Egg, 1)
                 Rw.chalDone += 1
             end
             return
@@ -4540,12 +4563,17 @@ end
 
 local function hatch(egg)
     if not remoteEvent or not egg then return false, "no egg" end
+    -- The send always uses the egg def name, never a model name.
+    -- A model that is not the exact def-named Model is a false egg.
+    if not egg:IsA("Model") or egg.Name ~= CFG.EggName then return false, "not an egg model" end
     local base = eggPosition(egg)
     if not base then return false, "no pivot" end
-    -- stand at the egg once; staying there costs no teleport per hatch
+    -- stand in front of the egg box, like the game's own pad.
+    local cf, size = egg:GetBoundingBox()
+    local stand = cf.Position + cf.LookVector * (size.Z / 2 + 6) - Vector3.new(0, size.Y / 2 - 3, 0)
     local me = here()
-    if (base - me).Magnitude > 12 then
-        if not goTo(base, CFG.HatchStand) then return false, "teleport: " .. tostring(Bot.parkWhy or "no reason set") end
+    if (stand - me).Magnitude > 12 then
+        if not goTo(stand, 0) then return false, "teleport: " .. tostring(Bot.parkWhy or "no reason set") end
     end
     if CFG.FastHatch then
         -- v95 strict: fire blind on the timer, then count only the
@@ -4553,7 +4581,7 @@ local function hatch(egg)
         -- Bot.hatchLast.at on arrival). No cooldown proof, no
         -- sent-count fallback: no fresh payload = not counted.
         local beforeAt = Bot.hatchLast.at or 0
-        local ok = pcall(function() remoteEvent:FireServer("HatchEgg", egg.Name, CFG.HatchCount) end)
+        local ok = pcall(function() remoteEvent:FireServer("HatchEgg", CFG.EggName, CFG.HatchCount) end)
         if not ok then return false, "send failed" end
         local t0 = os.clock()
         while os.clock() - t0 < 0.8 do
@@ -4569,28 +4597,18 @@ local function hatch(egg)
     task.wait(0.15)
     for _, count in ipairs({ CFG.HatchCount, 1 }) do
         local before = LP:GetAttribute("NextEggOpenAt") or 0
-        remoteEvent:FireServer("HatchEgg", egg.Name, count)
+        remoteEvent:FireServer("HatchEgg", CFG.EggName, count)
         local t0 = os.clock()
         while os.clock() - t0 < CFG.HatchWait do
             local at = LP:GetAttribute("NextEggOpenAt")
             if type(at) == "number" and at > before then return true, count end
             task.wait(0.1)
         end
-        log(("hatch %s x%d: no cooldown jump"):format(egg.Name, count))
+        log(("hatch %s x%d: no cooldown jump"):format(CFG.EggName, count))
     end
     return false, "no hatch"
 end
 
--- v93 hatch loop: its OWN thread, started with the bot. The old egg
--- job sat inside the main tick, so one hatch held up gifts, chests
--- and challenges for seconds, and a far egg dragged the tick into
--- travelling. Now the tick never touches eggs; this loop only waits
--- on the egg while every other job keeps running. Safe mode still
--- proves each hatch by the NextEggOpenAt jump; fast mode fires on
--- the HatchDelay timer like the reference. A hatch the user walks
--- away from pauses the loop for 15 s (portal guard, like the
--- reference), so farming teleports never fight the egg stand.
-Bot.hatchState = Bot.hatchState or { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0 }
 local function hatchLoopStep()
     if not CFG.Hatch then
         if eggLbl then eggLbl.Text = "egg: off" end
