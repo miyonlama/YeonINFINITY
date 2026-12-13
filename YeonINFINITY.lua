@@ -102,6 +102,11 @@
              after 90 s it is logged and cleared. Added a chest spy:
              it logs the game's own FireServer calls for 25 s, so a
              hand click on a chest shows the exact call it uses.
+             v92: guild claimer stops a track at its first refused tier
+             (data is re-read after each send; a tier that does not land
+             in Guild.Claims ends that track for the pass). Free spin,
+             egg index and guild sends now log the data field right
+             after the send, so the log shows what was really claimed.
              v91: Rewards tab parity with the reference free-rewards group.
              New: free wheel spin ("ClaimFreeWheelSpin"), egg index rewards
              ("EggPrizeClaim", egg, false, skipped when the egg is in
@@ -399,11 +404,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v91/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v92/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 91
+local YEON_VERSION = 92
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil }
 local Onb = { done = false, id = nil, step = nil, detail = "idle", last = 0,
@@ -6187,12 +6192,55 @@ Bot.freeSpinAt = Bot.freeSpinAt or 0
 Bot.indexAt = Bot.indexAt or 0
 Bot.guildAt = Bot.guildAt or 0
 
+-- Short text form of a data value, for log lines. Tables show their
+-- keys and plain values; past depth 2 a table shows only its key count.
+local function dataShort(v, depth)
+    if type(v) == "number" or type(v) == "boolean" then return tostring(v) end
+    if type(v) == "string" then return ("%q"):format(v:sub(1, 60)) end
+    if type(v) ~= "table" then return tostring(v) end
+    if (depth or 0) >= 2 then
+        local n = 0
+        for _ in pairs(v) do n += 1 end
+        return ("{table,%d keys}"):format(n)
+    end
+    local keys = {}
+    for k in pairs(v) do keys[#keys + 1] = k end
+    table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+    local parts = {}
+    for _, k in ipairs(keys) do
+        parts[#parts + 1] = tostring(k) .. "=" .. dataShort(v[k], (depth or 0) + 1)
+        if #parts >= 12 then parts[#parts + 1] = "..." break end
+    end
+    return "{" .. table.concat(parts, ", ") .. "}"
+end
+
+-- Every top level data field whose name holds Spin or Wheel, so the
+-- log shows the real field after a free spin send.
+local function spinDataText(d)
+    if type(d) ~= "table" then return "no data" end
+    local parts = {}
+    for k, v in pairs(d) do
+        if type(k) == "string" then
+            local lk = k:lower()
+            if lk:find("spin", 1, true) or lk:find("wheel", 1, true) then
+                parts[#parts + 1] = k .. "=" .. dataShort(v, 0)
+            end
+        end
+    end
+    table.sort(parts)
+    if #parts == 0 then return "no Spin/Wheel field at top level" end
+    return table.concat(parts, " | ")
+end
+
 function Bot.claimFreeSpin(force)
     local now = os.clock()
     if not force and (Bot.freeSpinAt or 0) > now then return false end
     Bot.freeSpinAt = now + 300
+    log("free wheel spin data before: " .. spinDataText(playerData()))
     local ok = fire("ClaimFreeWheelSpin")
     log("free wheel spin: claim " .. (ok and "sent" or "FAILED"))
+    task.wait(1)
+    log("free wheel spin data after: " .. spinDataText(playerData()))
     return ok
 end
 
@@ -6221,20 +6269,34 @@ function Bot.claimIndex(force)
         return 0
     end
     Bot.indexAt = now + 120
-    local sent, left = 0, 0
+    local sent, left, refused = 0, 0, 0
+    local newly = {}
     for _, egg in ipairs(names) do
         if done[egg] == nil then
             left = left + 1
             local ok = fire("EggPrizeClaim", egg, false)
             if ok then sent = sent + 1 end
-            task.wait(0.3)
+            task.wait(0.5)
+            -- Proof is the data field, read fresh after the send.
+            local d2 = playerData()
+            local done2 = (type(d2) == "table" and type(d2.EggPrizesClaimed) == "table")
+                and d2.EggPrizesClaimed or done
+            if done2[egg] ~= nil then
+                newly[#newly + 1] = egg
+                done = done2
+            else
+                refused = refused + 1
+            end
         end
     end
+    local totalDone = 0
+    for _ in pairs(done) do totalDone += 1 end
     if Bot.rwIndexLbl then
         Bot.rwIndexLbl.Text = ("egg index: %d eggs | %d claimed in data | %d sent"):format(
-            #names, #names - left, sent)
+            #names, totalDone, sent)
     end
-    log(("egg index: %d eggs known, %d unclaimed, %d claim sends"):format(#names, left, sent))
+    log(("egg index: %d eggs known, %d unclaimed, %d claim sends | data after: %d claimed in EggPrizesClaimed, newly [%s], refused %d"):format(
+        #names, left, sent, totalDone, table.concat(newly, ", "), refused))
     return sent
 end
 
@@ -6252,23 +6314,48 @@ function Bot.claimGuild(force)
     Bot.guildAt = now + 60
     local sent, skipped = 0, 0
     local cap = Bot.guildTierCount()
+    -- Send tiers in order. After each send, read the data field again:
+    -- a tier that does not land in Guild.Claims was refused, so that
+    -- track stops here. The other track still runs. This stops the
+    -- old pass from sending up to 100 refused calls every minute.
+    local newly, stops = {}, {}
     for _, track in ipairs({ "Guild", "Global" }) do
+        local stopTier = nil
         for tier = 1, cap do
             if claims[track .. ":" .. tier] ~= nil then
                 skipped = skipped + 1
             else
                 local ok = fire("GuildClaimReward", track, tier)
                 if ok then sent = sent + 1 end
-                task.wait(0.25)
+                task.wait(0.5)
+                local d2 = playerData()
+                local g2 = (type(d2) == "table" and type(d2.Guild) == "table") and d2.Guild or {}
+                local season2 = type(g2.Season) == "table" and g2.Season.Id or season
+                local claims2 = (season2 ~= nil and type(g2.Claims) == "table"
+                    and type(g2.Claims[season2]) == "table") and g2.Claims[season2] or claims
+                if claims2[track .. ":" .. tier] ~= nil then
+                    newly[#newly + 1] = track .. " " .. tier
+                    claims = claims2
+                    season = season2
+                else
+                    stopTier = tier
+                    claims = claims2
+                    season = season2
+                    break
+                end
             end
         end
+        stops[#stops + 1] = track .. " " .. (stopTier and ("stops at " .. stopTier) or ("all " .. cap .. " in data"))
     end
+    local totalInData = 0
+    for _ in pairs(claims) do totalInData += 1 end
     if Bot.rwGuildLbl then
         Bot.rwGuildLbl.Text = ("guild: season %s | %d claimed in data | %d sent"):format(
-            tostring(season or "?"), skipped, sent)
+            tostring(season or "?"), totalInData, sent)
     end
-    log(("guild: season %s, %d tiers in data, %d claim sends (server refuses unreached tiers)"):format(
-        tostring(season or "?"), skipped, sent))
+    log(("guild: season %s, %d tiers in data after, %d claim sends | newly claimed [%s] | %s"):format(
+        tostring(season or "?"), totalInData, sent, table.concat(newly, ", "),
+        table.concat(stops, " | ")))
     return sent
 end
 
