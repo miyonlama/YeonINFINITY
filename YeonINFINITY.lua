@@ -342,6 +342,18 @@
              DECREASED, a press that does not spend shows UNCONFIRMED
              and sends nothing more that step. One spend action per
              step stays the rule.
+             v129: Auto collect Ice Shards (Main tab) did
+             nothing. Clauded runs its pickup collect as an
+             own fast loop (0.25 s, separate from its farm
+             loop); ours ran only at the end of the main
+             tick, which stops early in onboarding, during
+             a chest walk (move lock), and when the farm
+             loop had stopped for no houses. The pickup
+             collect now also runs as an own loop (see the
+             pickups line at the bottom of this file), so
+             coins, gems and Ice Shards collect at once
+             whichever job is busy. The Ice Shards toggle
+             moved to the Event tab.
              v128: the palace Northern Egg stand spot now
              checks the landing like the palace entry move.
              A server pull-back logs FAILED with the distance
@@ -605,7 +617,7 @@ local CFG = {
     AutoPickups = true,
     AutoIceShards = true,
     PickupRange = 30,
-    PickupEvery = 1.2,
+    PickupEvery = 0.4,
 
     -- rewards
     AutoPrizes  = true,
@@ -678,11 +690,11 @@ local CFG = {
 
 local RARITY_ORDER = { "Common", "Unique", "Rare", "Epic", "Legendary", "Secret" }
 
-local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v128/YeonINFINITY.lua"
+local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/v129/YeonINFINITY.lua"
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 128
+local YEON_VERSION = 129
 
 local Bot = { running = false, given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1683,10 +1695,6 @@ pickToggle = row(mainPage, "Collect ground pickups (coins/gems, no walk)", CFG.A
     Bot.saveSettings()
     if pickLabel then pickLabel.Text = v and "pickups: scanning" or "pickups: off" end
 end)
-iceShardToggle = row(mainPage, "Auto collect Ice Shards", CFG.AutoIceShards, function(v)
-    CFG.AutoIceShards = v
-    Bot.saveSettings()
-end)
 pickLabel = infoLabel(mainPage, "pickups: scanning", 16)
 afkToggle = row(mainPage, "Block AFK auto-rejoin", CFG.BlockAFK, function(v)
     CFG.BlockAFK = v
@@ -1741,6 +1749,10 @@ end)
 field(eventPage, "Stand height above pad (studs)", CFG.StandOffset, function(s)
     local n = tonumber(s)
     if n then CFG.StandOffset = n Bot.saveSettings() end
+end)
+iceShardToggle = row(eventPage, "Auto collect Ice Shards", CFG.AutoIceShards, function(v)
+    CFG.AutoIceShards = v
+    Bot.saveSettings()
 end)
 rainToggle = row(eventPage, "Auto collect Present Rain giftboxes", CFG.AutoPresentRain, function(v) CFG.AutoPresentRain = v; Bot.saveSettings() end)
 rainLbl = infoLabel(eventPage, "present rain: -", 18)
@@ -6861,7 +6873,6 @@ local function tick(my)
     if Bot.masteryTick then pcall(Bot.masteryTick) end
     if Bot.shrineTick then pcall(Bot.shrineTick) end
 
-    Bot.collectPickups()
     hatchHoldTap("challenges", 12)
     doChallenges()
     hatchHoldRelease("challenges")
@@ -10289,7 +10300,8 @@ function Bot.claimLoopStart(name, tokenAttr, fn, waitS)
                     if okAttr and cur ~= state.token then break end
                     state.stamp = os.clock()
                     if Bot.running and (CFG.AutoPrizes or CFG.AutoPass or CFG.AutoChests or CFG.AutoPresentRain
-                        or CFG.AutoBoxes or CFG.AutoEggItems or CFG.AutoFragments or CFG.AutoPotions) then
+                        or CFG.AutoBoxes or CFG.AutoEggItems or CFG.AutoFragments or CFG.AutoPotions
+                        or CFG.AutoPickups or CFG.AutoIceShards) then
                         local ok, err = pcall(fn)
                         if not ok then log(name .. " loop error: " .. tostring(err)) end
                         -- Lock safety (v62): only the chest pass clears, only its own lock.
@@ -10335,6 +10347,13 @@ Bot.claimLoopStart("chest", "YeonChestLoop", Bot.claimChests, 5)
 Bot.claimLoopStart("rain", "YeonRainLoop", Bot.claimPresentRain, 2)
 Bot.claimLoopStart("inventory", "YeonInvLoop", Bot.openInventory, 2)
 Bot.claimLoopStart("potions", "YeonPotionLoop", Bot.potionTick, 5)
+-- v129: pickups collect on an own fast loop, like Clauded
+-- (0.25 s). The main tick cannot be trusted with this: it
+-- returns early in onboarding and during a chest walk
+-- (move lock), so this loop is the only collector now.
+-- Bot.collectPickups self-checks both toggles and the
+-- Bot.botLive() STOP gate, so no second gate is needed here.
+Bot.claimLoopStart("pickups", "YeonPickLoop", Bot.collectPickups, 0.25)
 -- v127: the Pass panel refreshes itself every 3s, also while the
 -- main tick is busy (onboarding, gifts, a chest walk), so CHECK
 -- PASS NOW is not needed just to see the numbers move.
