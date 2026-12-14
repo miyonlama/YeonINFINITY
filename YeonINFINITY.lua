@@ -354,6 +354,14 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v163: guild walk no longer stops at the first
+             refused tier. The self-test showed gaps in the
+             claimed keys (Guild:4 and Global:5 missing while
+             higher tiers are claimed), so a stop at the first
+             refusal blocked every tier above the gap forever.
+             The walk now sends every missing tier, like the
+             reference, and logs the first refused tier. The
+             self-test lists the first missing tiers per track.
              v162: the v161 guild pass stayed silent in the
              log. The Guild rewards switch loads OFF by
              default and a saved OFF kept it off, so no
@@ -1023,7 +1031,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 162
+local YEON_VERSION = 163
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -3396,6 +3404,16 @@ local function selfTestReport()
             local btns = Bot.guildClaimButtons and Bot.guildClaimButtons() or {}
             line("guild claim buttons", tostring(#btns))
             line("drive text", Bot.guildProgressText and Bot.guildProgressText(Bot.guildRoot and Bot.guildRoot()) or "no helper")
+            local gs = Bot.guildClaimSet and Bot.guildClaimSet(claims)
+            if gs and Bot.guildTierClaimed then
+                for _, tr in ipairs({ "Guild", "Global" }) do
+                    local miss = {}
+                    for tier = 1, 50 do
+                        if not Bot.guildTierClaimed(gs, tr, tier) and #miss < 8 then miss[#miss + 1] = tier end
+                    end
+                    line("guild missing " .. tr, #miss > 0 and table.concat(miss, ", ") or "none in 1-50")
+                end
+            end
         else
             line("guild data", "NO Guild table in player data")
         end
@@ -10790,7 +10808,7 @@ function Bot.claimGuild(force)
     local landed, refused = 0, 0
     local walk = {}
     for _, track in ipairs({ "Guild", "Global" }) do
-        local landT, sentT = 0, 0
+        local landT, sentT, firstRef = 0, 0, 0
         for tier = 1, Bot.guildTierCount() do
             if not Bot.botLive() then break end
             if not Bot.guildTierClaimed(set, track, tier) then
@@ -10806,13 +10824,14 @@ function Bot.claimGuild(force)
                     landT += 1
                 else
                     refused += 1
-                    pcall(Bot.guildNoticeClose)
-                    break
+                    if firstRef == 0 then firstRef = tier end
+                    -- v163: no stop here. Claimed keys have gaps,
+                    -- so higher tiers sit above a refused one.
                 end
             end
         end
         landed += landT
-        walk[#walk + 1] = ("%s %d landed / %d sent"):format(track, landT, sentT)
+        walk[#walk + 1] = ("%s %d landed / %d sent, first refused %s"):format(track, landT, sentT, firstRef > 0 and tostring(firstRef) or "none")
     end
     pcall(Bot.guildNoticeClose)
     local _, season2, claims2 = guildClaimsOf(playerData() or d)
