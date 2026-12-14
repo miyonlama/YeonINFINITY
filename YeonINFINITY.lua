@@ -354,6 +354,11 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v144: the picture header now says why it failed.
+             Each step of the atlas build names itself in the
+             sidebar ("art: <reason>") and in the log. Both
+             CreateEditableImage forms are tried. v143 did
+             nothing wrong on screen, it just stayed text.
              v143: picture header, step 2 of the nicer UI.
              The mountain picture from Astra's atlas is drawn
              behind the hero title. Every step is pcall-wrapped
@@ -763,8 +768,8 @@ function YBanner.show(title, msg, hold, okFlag)
     end)
 end
 function YBanner.ok()
-    YBanner.show("YeonINFINITY v143 loaded. Tap Y or press G.",
-        "Picture header added behind the title. If it fails, the text header stays. Tap X to close.", 5, true)
+    YBanner.show("YeonINFINITY v144 loaded. Tap Y or press G.",
+        "Picture header now reports why it did not draw. Read the sidebar line or the log.", 5, true)
 end
 local _yeonOk, _yeonErr = pcall(function()
 
@@ -899,7 +904,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 143
+local YEON_VERSION = 144
 
 local Bot = { running = false, LightingSvc = game:GetService("Lighting"), RunSvc = game:GetService("RunService"), given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1530,7 +1535,7 @@ Bot.sideVer = new("TextLabel", {
     Size = UDim2.fromOffset(140, 16),
     Position = UDim2.new(0, 14, 1, -22),
     BackgroundTransparency = 1,
-    Text = "v" .. tostring(YEON_VERSION) .. " | text header",
+    Text = "v" .. tostring(YEON_VERSION) .. " | art: trying",
     TextColor3 = COL.dim,
     Font = Enum.Font.Code,
     TextSize = 10,
@@ -1545,25 +1550,52 @@ Bot.sideVer = new("TextLabel", {
 -- plain text header is the fallback.
 do
     local ART_B64 = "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"
-    Bot.loadHeroArt = function()
-        if buffer == nil then return nil end
-        local okES, ES = pcall(function() return game:GetService("EncodingService") end)
-        if not okES or not ES then return nil end
-        local okAS, AS = pcall(function() return game:GetService("AssetService") end)
-        if not okAS or not AS then return nil end
-        local okFn, make = pcall(function() return AS.CreateEditableImage end)
-        if not okFn or not make then return nil end
-        local ok, content = pcall(function()
-            local bytes = ES:Base64Decode(buffer.fromstring(ART_B64))
-            local rgba = ES:DecompressBuffer(bytes, Enum.CompressionAlgorithm.Zstd)
-            if buffer.len(rgba) ~= 340 * 216 * 4 then return nil end
-            local tex = make(AS, { Size = Vector2.new(340, 216) })
-            if not tex then return nil end
-            tex:WritePixelsBuffer(Vector2.zero, tex.Size, rgba)
-            return Content.fromObject(tex)
-        end)
-        if ok then return content end
+    -- v144: every step names its own failure in Bot.heroArtWhy,
+    -- so a client that cannot draw the picture says where it
+    -- stopped instead of failing silently. Tries both the table
+    -- form and the Vector2 form of CreateEditableImage.
+    local function why(s)
+        if not Bot.heroArtWhy then Bot.heroArtWhy = s end
         return nil
+    end
+    Bot.loadHeroArt = function()
+        Bot.heroArtWhy = nil
+        if buffer == nil then return why("no buffer lib") end
+        local okBF, fromStr = pcall(function() return buffer.fromstring end)
+        if not okBF or not fromStr then return why("no buffer.fromstring") end
+        local okES, ES = pcall(function() return game:GetService("EncodingService") end)
+        if not okES or not ES then return why("no EncodingService") end
+        local okB, bytes = pcall(function() return ES:Base64Decode(fromStr(ART_B64)) end)
+        if not okB or not bytes then return why("base64 failed") end
+        local okZ, rgba = pcall(function()
+            return ES:DecompressBuffer(bytes, Enum.CompressionAlgorithm.Zstd)
+        end)
+        if not okZ or not rgba then return why("zstd failed") end
+        local okL, n = pcall(function() return buffer.len(rgba) end)
+        if not okL then return why("buffer.len failed") end
+        if n ~= 340 * 216 * 4 then return why("size " .. tostring(n)) end
+        local okAS, AS = pcall(function() return game:GetService("AssetService") end)
+        if not okAS or not AS then return why("no AssetService") end
+        local sz = Vector2.new(340, 216)
+        local tex
+        local okT, t1 = pcall(function()
+            if AS.CreateEditableImage then return AS:CreateEditableImage({ Size = sz }) end
+            return nil
+        end)
+        if okT and t1 then tex = t1 end
+        if not tex then
+            local okT2, t2 = pcall(function()
+                if AS.CreateEditableImageAsync then return AS:CreateEditableImageAsync(sz) end
+                return nil
+            end)
+            if okT2 and t2 then tex = t2 end
+        end
+        if not tex then return why("editable image failed") end
+        local okW = pcall(function() tex:WritePixelsBuffer(Vector2.zero, tex.Size, rgba) end)
+        if not okW then return why("write pixels failed") end
+        local okC, content = pcall(function() return Content.fromObject(tex) end)
+        if not okC or not content then return why("Content.fromObject failed") end
+        return content
     end
 end
 
@@ -1593,6 +1625,10 @@ do
         pic.ImageRectOffset = Vector2.zero
         pic.ResampleMode = Enum.ResamplerMode.Pixelated
     end)
+    if not okPic then
+        pcall(function() pic:Destroy() end)
+        Bot.heroArtWhy = Bot.heroArtWhy or "image property failed"
+    end
     if okPic then
         Bot.heroArt = pic
         local scrim = new("Frame", {
@@ -1614,6 +1650,11 @@ do
         end)
         if Bot.sideVer then Bot.sideVer.Text = "v" .. tostring(YEON_VERSION) .. " | picture header" end
     end
+    end
+end
+if not Bot.heroArt then
+    if Bot.sideVer then
+        Bot.sideVer.Text = "v" .. tostring(YEON_VERSION) .. " | art: " .. tostring(Bot.heroArtWhy or "no picture")
     end
 end
 Bot.heroLine = new("Frame", {
@@ -7837,6 +7878,7 @@ select("Onboarding")
 applyAFK()
 refreshStats()
 print("[Yeon] script chunk reached end, version " .. tostring(YEON_VERSION))
+if not Bot.heroArt then pcall(function() log("hero picture: " .. tostring(Bot.heroArtWhy or "not loaded")) end) end
 log(("loaded - press G | egg: %s | settings %s"):format((function() local e=findEggByName(CFG.EggName) return e and e.Name end)() or "not in this map", Bot.settingsStatus or (hasFileIO() and "saved to file" or "defaults (no file IO)")))
 Bot.restoreGiftCDs()
 prizeLine()
@@ -11147,4 +11189,4 @@ task.spawn(function()
 end)
 pcall(YBanner.ok)
 end)
-if not _yeonOk then YBanner.show("YEON LOAD ERROR v141", tostring(_yeonErr)) end
+if not _yeonOk then YBanner.show("YEON LOAD ERROR v" .. tostring(YEON_VERSION), tostring(_yeonErr)) end
