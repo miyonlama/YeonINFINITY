@@ -856,6 +856,10 @@ local CFG = {
     Hatch       = true,
     EggName     = "Hollygala Egg",
     HatchCount  = 6,
+    -- v160: true = send the game's own Multi amount (the number
+    -- its Hatch prompt uses), so the count field cannot make the
+    -- batch smaller than the game allows.
+    HatchUseCap = true,
     HatchStand  = 4,
     HatchWait   = 2.0,
     HatchDelay  = 0.25,
@@ -997,7 +1001,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 159
+local YEON_VERSION = 160
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -1070,6 +1074,7 @@ function Bot.saveSettings()
     local ok, data = pcall(function()
         return Http:JSONEncode({
             Eggs = { EggName = CFG.EggName, HatchCount = CFG.HatchCount,
+                     HatchUseCap = CFG.HatchUseCap,
                      HatchStand = CFG.HatchStand, Hatch = CFG.Hatch,
                      HatchDelay = CFG.HatchDelay, FastHatch = CFG.FastHatch,
                      HatchGoTo = CFG.HatchGoTo,
@@ -1158,6 +1163,7 @@ function Bot.loadSettings()
     if type(d.Eggs) == "table" then
         if type(d.Eggs.EggName) == "string" and d.Eggs.EggName ~= "" then CFG.EggName = d.Eggs.EggName end
         local hc = num(d.Eggs.HatchCount) if hc then CFG.HatchCount = math.clamp(math.floor(hc), 1, 99) end
+        local hcu = bool(d.Eggs.HatchUseCap) if hcu ~= nil then CFG.HatchUseCap = hcu end
         local hs = num(d.Eggs.HatchStand) if hs then CFG.HatchStand = hs end
         local hb = bool(d.Eggs.Hatch) if hb ~= nil then CFG.Hatch = hb end
         local hd = num(d.Eggs.HatchDelay) if hd then CFG.HatchDelay = math.clamp(hd, 0.05, 3) end
@@ -2689,11 +2695,26 @@ end)
 row(hatchPage, "Refused fast hatch backoff (2s/5s/15s/30s)", CFG.HatchFailBackoff, function(v)
     CFG.HatchFailBackoff = v; Bot.saveSettings()
 end)
+-- v160: hatch the same number the game's own Multi button uses. The
+-- cap moves with buffs, so it is read live on every send.
+row(hatchPage, "Hatch the game's Multi amount (off = use the field above)", CFG.HatchUseCap, function(v)
+    CFG.HatchUseCap = v; Bot.saveSettings()
+end)
+Bot._capLbl = infoLabel(hatchPage, "game Multi amount: press READ MULTI AMOUNT", 18)
+button(hatchPage, "READ MULTI AMOUNT", COL.btn, function()
+    if dead() then return end
+    local cap, why = Bot.multiCap()
+    if cap then
+        Bot._capLbl.Text = ("game Multi: x%d%s"):format(cap, CFG.HatchUseCap and "  (we send this)" or "  (the count field caps it)")
+    else
+        Bot._capLbl.Text = "game Multi: " .. tostring(why or "not readable")
+    end
+end)
 field(hatchPage, "Time between hatches (fast mode, seconds)", CFG.HatchDelay, function(s)
     local n = tonumber(s)
     if n and n > 0 then CFG.HatchDelay = math.clamp(n, 0.05, 3) Bot.saveSettings() end
 end)
-field(hatchPage, "Eggs per hatch max (fast mode) / first try (safe mode)", CFG.HatchCount, function(s)
+field(hatchPage, "Eggs per hatch (only used when game Multi amount is off)", CFG.HatchCount, function(s)
     local n = tonumber(s)
     if n and n >= 1 then CFG.HatchCount = math.clamp(math.floor(n), 1, 99) Bot.saveSettings() end
 end)
@@ -7137,6 +7158,19 @@ Bot._eggNorthernModel = eggNorthernModel
 Bot._eggNorthernSpot = eggNorthernSpot
 Bot._hatchGoToEgg = hatchGoToEgg
 end
+-- v160: one reader for the game's own per-send cap. This is the
+-- number its Hatch prompt shows as Multi (+2 Triple Hatch pass,
+-- Extra Hatch buffs, MultiEgg mastery...). A send above it is
+-- refused whole, so this value is the safe batch.
+function Bot.multiCap()
+    if not (StatsUtil and StatsUtil.GetMaxEggHatches) then return nil, "no StatsUtil" end
+    local d = playerData()
+    if not d then return nil, "no player data" end
+    local ok, v = pcall(function() return StatsUtil:GetMaxEggHatches(d) end)
+    local n = ok and tonumber(v) or nil
+    if not n or n < 1 then return nil, "cap not readable" end
+    return math.clamp(math.floor(n), 1, 99)
+end
 local function hatch(egg, eggName)
     eggName = eggName or CFG.EggName
     Bot.jobGen = Bot.gen
@@ -7186,22 +7220,35 @@ local function hatch(egg, eggName)
         -- Hatch label source). Read live; it changes with
         -- buffs and mastery mid-session. A send above the
         -- cap is refused whole, so cap the batch here.
-        local cap = nil
-        if StatsUtil and StatsUtil.GetMaxEggHatches then
-            local dCap = playerData()
-            if dCap then
-                local okC, capV = pcall(function() return StatsUtil:GetMaxEggHatches(dCap) end)
-                if okC then cap = tonumber(capV) end
-            end
+        -- v160: with HatchUseCap on (default) the batch IS that
+        -- cap, so the script sends exactly what the game's Multi
+        -- prompt sends. The count field only caps it when the
+        -- switch is off. Every send logs its plan, so a batch
+        -- smaller than Multi always has a printed reason.
+        local cap = Bot.multiCap()
+        if cap then
+            if CFG.HatchUseCap then count = cap else count = math.min(count, cap) end
         end
-        if cap and cap >= 1 then count = math.min(count, math.floor(cap)) end
+        local clampedBy = nil
         if needAmt and bal ~= nil then
             local afford = math.floor(bal / needAmt)
             if afford < 1 then
                 return false, ("not enough %s for 1 hatch (need %d, have %s)"):format(
                     tostring(needCur), needAmt, fmtNum(bal))
             end
-            count = math.min(count, afford)
+            if afford < count then
+                clampedBy = ("balance allows %d (%d %s each, have %s)"):format(afford, needAmt, tostring(needCur), fmtNum(bal))
+                count = afford
+            end
+        end
+        do
+            local plan = ("send x%d | game Multi x%s"):format(count, cap and tostring(cap) or "not readable")
+            if not cap then plan = plan .. " | count field " .. tostring(count) end
+            if clampedBy then plan = plan .. " | " .. clampedBy end
+            if Bot.hatchState.plan ~= plan then
+                Bot.hatchState.plan = plan
+                log("hatch " .. tostring(eggName) .. ": " .. plan)
+            end
         end
         -- v136 pet-count proof (Astra check): when no reply
         -- comes in 2 s, count pets in LocalData before and
@@ -7222,14 +7269,17 @@ local function hatch(egg, eggName)
             local petBefore = petCount()
             local okS = pcall(function() remoteEvent:FireServer("HatchEgg", eggName, nSend) end)
             if not okS then return "send failed" end
+            -- v160: a good send answers in well under 1 s, so the
+            -- window is 0.9 s, not 2 s. A rise in the pet count is
+            -- proof the send worked, so it counts as a hatch.
             local t0 = os.clock()
-            while os.clock() - t0 < 2 do
+            while os.clock() - t0 < 0.9 do
                 if (Bot.hatchLast.at or 0) > beforeAt then
                     local n = #(Bot.hatchLast.pets or {})
                     if n > 0 then return n end
                     local petAfter1 = petCount()
                     if petBefore ~= nil and petAfter1 ~= nil and petAfter1 > petBefore then
-                        return "UNCONFIRMED-REPLY-" .. tostring(petAfter1 - petBefore)
+                        return "PETCOUNT-" .. tostring(petAfter1 - petBefore)
                     end
                     return "REPLY-NO-PETS"
                 end
@@ -7237,7 +7287,7 @@ local function hatch(egg, eggName)
             end
             local petAfter = petCount()
             if petBefore ~= nil and petAfter ~= nil and petAfter > petBefore then
-                return "UNCONFIRMED-REPLY-" .. tostring(petAfter - petBefore)
+                return "PETCOUNT-" .. tostring(petAfter - petBefore)
             end
             local petNote = ""
             if petBefore ~= nil and petAfter ~= nil then
@@ -7248,6 +7298,17 @@ local function hatch(egg, eggName)
         local r1 = trySend(count)
         if type(r1) == "number" then return true, r1 end
         if r1 == nil then return false, "stopped" end
+        -- v160: the pets landed (count rose), only the reply was late
+        -- or empty. Count it and go on; the old code threw it away
+        -- and then waited the 2 s / 5 s / 15 s refusal backoff.
+        local function petsGrew(r)
+            if type(r) ~= "string" or r:sub(1, 9) ~= "PETCOUNT-" then return nil end
+            local nG = tonumber(r:sub(10))
+            if nG and nG > 0 then return nG end
+            return nil
+        end
+        local grew1 = petsGrew(r1)
+        if grew1 then return true, grew1 end
         local function unconf(r, sentN)
             local proved = type(r) == "string" and r:sub(1, 18) == "UNCONFIRMED-REPLY-"
             local nP = proved and tonumber(r:sub(19)) or nil
@@ -7267,6 +7328,8 @@ local function hatch(egg, eggName)
             local r2 = trySend(1)
             if type(r2) == "number" then return true, r2 end
             if r2 == nil then return false, "stopped" end
+            local grew2 = petsGrew(r2)
+            if grew2 then return true, grew2 end
             if type(r2) == "string" and r2:sub(1, 11) == "UNCONFIRMED" then
                 return false, unconf(r2, 1) .. " (x1 retry after bulk unconfirmed)"
             end
@@ -7287,13 +7350,9 @@ local function hatch(egg, eggName)
     -- v131: same game cap as fast mode; the x1 fallback below
     -- stays for when the cap read fails.
     local firstTry = CFG.HatchCount
-    if StatsUtil and StatsUtil.GetMaxEggHatches then
-        local dCapS = playerData()
-        if dCapS then
-            local okCS, capS = pcall(function() return StatsUtil:GetMaxEggHatches(dCapS) end)
-            local capN = okCS and tonumber(capS) or nil
-            if capN and capN >= 1 then firstTry = math.min(firstTry, math.floor(capN)) end
-        end
+    local capS = Bot.multiCap()
+    if capS then
+        if CFG.HatchUseCap then firstTry = capS else firstTry = math.min(firstTry, capS) end
     end
     for _, count in ipairs({ firstTry, 1 }) do
         if not Bot.botLive() then return false, "stopped" end
