@@ -354,6 +354,12 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v155: world unlock. The world popup's buy button shows
+             only the price ("1B"), so the old "unlock/pay/purchase"
+             text match never clicked it. The button is now matched by
+             the price inside a frame that names the world, clicked
+             through its own Activated connection, and retried for 8 s
+             while the popup fades in.
              v154: every shop has its own slot count and its own
              slot picks. The count comes from the shop data when it
              can be read, else the wiki number. A shop with its own
@@ -974,7 +980,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 154
+local YEON_VERSION = 155
 
 local Bot = { running = false, LightingSvc = game:GetService("Lighting"), RunSvc = game:GetService("RunService"), given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -9700,6 +9706,8 @@ end
 -- Costs and names are the ones you gave (2026-12-13).
 local WORLD_COST = { ["Minigame Paradise"] = 1000000000, ["Seven Seas"] = 2500000000 }
 local WORLD_PORTAL = { ["Minigame Paradise"] = "minigame", ["Seven Seas"] = "seven seas" }
+-- v155: the popup title. The buy button under it shows the price only.
+local WORLD_LABEL = { ["Minigame Paradise"] = "world 2", ["Seven Seas"] = "world 3" }
 
 Bot.worlds = { busy = false, note = "not tried" }
 
@@ -9735,10 +9743,26 @@ local function worldIslands(worldName)
     return out, w
 end
 
+-- v155: the data key may be the display name ("Minigame Paradise") or
+-- an id that holds the portal word ("minigame..."). Both count.
 local function worldUnlockedFlag(d, worldName)
     if type(d) ~= "table" then return nil end
-    if type(d.AreasUnlocked) == "table" then return d.AreasUnlocked[worldName] ~= nil end
-    if type(d.WorldsUnlocked) == "table" then return d.WorldsUnlocked[worldName] ~= nil end
+    local token = WORLD_PORTAL[worldName]
+    local want = tostring(worldName):lower()
+    for _, tbl in ipairs({ d.AreasUnlocked, d.WorldsUnlocked }) do
+        if type(tbl) == "table" then
+            if tbl[worldName] ~= nil then return true end
+            for k in pairs(tbl) do
+                if type(k) == "string" then
+                    local lk = k:lower()
+                    if lk == want then return true end
+                    if token and lk:find(token, 1, true) then return true end
+                    if #lk >= 5 and want:find(lk, 1, true) then return true end
+                end
+            end
+            return false
+        end
+    end
     return nil
 end
 
@@ -9752,15 +9776,82 @@ local function worldPressPrompt(node)
     return ok
 end
 
--- Click the game's own Pay / Unlock button on screen, if one shows.
-local function worldPayButton()
+-- 1e9 -> "1B", 25e8 -> "2.5B", 1500000 -> "1.5M". The popup's green
+-- button prints the price in this short form, so it is the only text
+-- that can identify it.
+local function shortNum(n)
+    n = tonumber(n) or 0
+    for _, u in ipairs({ { "T", 1e12 }, { "B", 1e9 }, { "M", 1e6 }, { "K", 1e3 } }) do
+        if n >= u[2] then
+            local v = n / u[2]
+            local s = (v == math.floor(v)) and ("%d"):format(v) or ("%.1f"):format(v)
+            return s .. u[1]
+        end
+    end
+    return tostring(math.floor(n))
+end
+
+-- Digits only, so "1B", "1 B" and "1,000,000,000" can be compared.
+local function digitsOnly(s)
+    return (tostring(s or ""):lower():gsub("[^%d%.bmkt]", ""))
+end
+
+-- Click a GuiButton the way the game expects: its own connections
+-- first, then a virtual mouse click at its centre.
+local function guiClick(b)
+    local fired = false
+    if type(getconnections) == "function" then
+        for _, sig in ipairs({ b.Activated, b.MouseButton1Click, b.MouseButton1Down }) do
+            local okC, conns = pcall(getconnections, sig)
+            for _, c in ipairs(okC and conns or {}) do
+                if pcall(function() c:Fire() end) then fired = true end
+            end
+        end
+    end
+    if not fired then
+        local pos = b.AbsolutePosition + b.AbsoluteSize / 2
+        fired = pcall(function() VU:ClickButton1(pos) end)
+    end
+    return fired
+end
+
+-- The popup names the world ("World 2") and the buy button shows the
+-- price ("1B"). Both are needed: another frame can hold a button with
+-- the same text.
+local function worldPayButton(worldName, cost)
+    local amt = cost or WORLD_COST[worldName] or 0
+    local wantShort = digitsOnly(shortNum(amt))
+    local wantPlain = digitsOnly(amt)
+    local label = WORLD_LABEL[worldName]
     for _, d in ipairs(playerGui:GetDescendants()) do
         if d:IsA("GuiButton") and d.Visible and d.AbsoluteSize.X > 8 then
-            local tx = type(d.Text) == "string" and d.Text:lower() or ""
-            for _, word in ipairs({ "unlock", "pay", "purchase" }) do
-                if tx:find(word, 1, true) then
-                    local pos = d.AbsolutePosition + d.AbsoluteSize / 2
-                    if pcall(function() VU:ClickButton1(pos) end) then return d.Text end
+            local tx = digitsOnly(type(d.Text) == "string" and d.Text or "")
+            local wordy = type(d.Text) == "string" and d.Text:lower() or ""
+            local priceHit = tx ~= "" and (tx == wantShort or tx == wantPlain)
+            local wordHit = wordy:find("unlock", 1, true) or wordy:find("pay", 1, true)
+                or wordy:find("purchase", 1, true)
+            if priceHit or wordHit then
+                -- the frame must name this world
+                local named = true
+                if label then
+                    named = false
+                    local node = d.Parent
+                    for _ = 1, 5 do
+                        if not node then break end
+                        for _, t in ipairs(node:GetDescendants()) do
+                            if t:IsA("TextLabel") and type(t.Text) == "string"
+                                and t.Text:lower():find(label, 1, true) then
+                                named = true
+                                break
+                            end
+                        end
+                        if named then break end
+                        local up = node.Parent
+                        node = (up and up:IsA("GuiObject")) and up or nil
+                    end
+                end
+                if named and guiClick(d) then
+                    return tostring(d.Text or d.Name)
                 end
             end
         end
@@ -9891,14 +9982,19 @@ function Bot.worldUnlock(worldName)
         log("worlds: " .. W.note .. " - walking to Zen instead so you can click it by hand")
     end
 
-    -- 3. Pay: the portal prompt first, then the on-screen Pay button.
+    -- 3. Pay: the portal prompt first, then the popup's price button.
+    -- v155: the popup fades in after you stand on the pad, so the
+    -- button is looked for once a second for 8 s, not once.
     local pressed = worldPressPrompt(portal or zen)
+    if pressed then log(("worlds %s: portal prompt held"):format(worldName)) end
     local btnText = nil
-    if not pressed then
-        task.wait(0.3)
-        btnText = worldPayButton()
+    for _ = 1, 8 do
+        if dead() then break end
+        btnText = worldPayButton(worldName, cost)
+        if btnText then break end
+        task.wait(1)
     end
-    log(("worlds %s: prompt=%s payButton=%s | waiting for the server to pass the unlock") :format(
+    log(("worlds %s: prompt=%s payButton=%s | waiting for the server to pass the unlock"):format(
         worldName, tostring(pressed), tostring(btnText or "-")))
 
     local paid = false
@@ -9907,6 +10003,15 @@ function Bot.worldUnlock(worldName)
         if worldUnlockedFlag(playerData(), worldName) == true then paid = true break end
     end
     if not paid then
+        local dd = playerData()
+        local keys = {}
+        if type(dd) == "table" and type(dd.AreasUnlocked) == "table" then
+            for k in pairs(dd.AreasUnlocked) do keys[#keys + 1] = tostring(k) end
+        end
+        table.sort(keys)
+        if #keys > 0 then
+            log("worlds: AreasUnlocked keys: " .. table.concat(keys, ", "))
+        end
         W.note = worldName .. ": no unlock in data after 25 s"
         log("worlds: " .. W.note .. " - open the portal and press Pay by hand once")
         fin()
