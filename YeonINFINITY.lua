@@ -997,7 +997,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 158
+local YEON_VERSION = 159
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -1517,7 +1517,16 @@ function Bot.wsSnap(ttl)
     local now = os.clock()
     if Bot.ws.list and now - Bot.ws.at < (ttl or 3) then return Bot.ws.list end
     local ok, list = pcall(function() return WS:GetDescendants() end)
-    Bot.ws.list = (ok and type(list) == "table") and list or {}
+    -- v159: a destroyed instance cannot be a pad, an egg or a chest.
+    -- Drop it here so the stale entry never reaches a caller.
+    local keep = {}
+    if ok and type(list) == "table" then
+        for i = 1, #list do
+            local d = list[i]
+            if d and d.Parent ~= nil then keep[#keep + 1] = d end
+        end
+    end
+    Bot.ws.list = keep
     Bot.ws.at = now
     return Bot.ws.list
 end
@@ -1525,7 +1534,14 @@ function Bot.pgSnap(ttl)
     local now = os.clock()
     if Bot.pg.list and now - Bot.pg.at < (ttl or 2) then return Bot.pg.list end
     local ok, list = pcall(function() return playerGui and playerGui:GetDescendants() or {} end)
-    Bot.pg.list = (ok and type(list) == "table") and list or {}
+    local keep = {}
+    if ok and type(list) == "table" then
+        for i = 1, #list do
+            local d = list[i]
+            if d and d.Parent ~= nil then keep[#keep + 1] = d end
+        end
+    end
+    Bot.pg.list = keep
     Bot.pg.at = now
     return Bot.pg.list
 end
@@ -3878,7 +3894,7 @@ local function findPad(modelName, partName)
     local best, bestD = nil, math.huge
     local me = here()
     for _, d in ipairs(Bot.wsSnap(2)) do
-        if d.Name == modelName and (d:IsA("Model") or d:IsA("Folder")) then
+        if d.Parent and d.Name == modelName and (d:IsA("Model") or d:IsA("Folder")) then
             local part = d:FindFirstChild(partName or "Root", true)
             if part and part:IsA("BasePart") then
                 local dist = (part.Position - me).Magnitude
@@ -3930,7 +3946,7 @@ function Bot.bestSellPad()
     end
     local bestPart, bestMult, bestCur, bestArea
     for _, s in ipairs(Bot.wsSnap(5)) do
-        if s.Name == "Sell" and (s:IsA("Model") or s:IsA("Folder")) then
+        if s.Parent and s.Name == "Sell" and (s:IsA("Model") or s:IsA("Folder")) then
             local mult = tonumber(s:GetAttribute("Multiplier"))
             local cur = s:GetAttribute("Currency") or "Coins"
             if mult and cur == "Coins" then
@@ -3997,15 +4013,15 @@ function findEggByName(name)
     local me = here()
     pcall(function()
         for _, d in ipairs(Bot.wsSnap(8)) do
-            if d:IsA("Model") and d.Name:lower() == want then
+            if d.Parent and d:IsA("Model") and d.Name:lower() == want then
                 local dist = 0
                 pcall(function() dist = (d:GetPivot().Position - me).Magnitude end)
                 if dist < bestD then best, bestD = d, dist end
             end
         end
     end)
-    if best then EggFindCache[name] = best end
-    return best
+    if best and best.Parent then EggFindCache[name] = best end
+    return best and best.Parent and best or nil
 end
 
 local function sellWhereText(mult, area)
@@ -6045,7 +6061,7 @@ function Bot.seasonGuiTasks(force)
     ChalGui.at = os.clock()
     local list, seen = {}, {}
     for _, d in ipairs(Bot.pgSnap(5)) do
-        if d:IsA("TextLabel") then
+        if d.Parent and d:IsA("TextLabel") then
             local txt = chalPlain(d)
             local pct = txt:find("%%") and tonumber(txt:match("^%s*(%d+)%s*%%%s*$")) or nil
             if pct and d:GetFullName():find("ScreenGui.Season.Frame.Content.Challenges", 1, true) then
@@ -6645,7 +6661,7 @@ local function giveGiftsRoot()
     local folder = xmas and xmas:FindFirstChild("GiveGifts")
     if folder then Bot._giftsRoot = folder return folder end
     for _, d in ipairs(Bot.wsSnap(10)) do
-        if d:IsA("Folder") and d.Name == "GiveGifts" then
+        if d.Parent and d:IsA("Folder") and d.Name == "GiveGifts" then
             Bot._giftsRoot = d
             return d
         end
@@ -6867,7 +6883,7 @@ local function eggNorthernModel(where)
     local found = nil
     pcall(function()
         for _, d in ipairs(Bot.wsSnap(4)) do
-            if d:IsA("Model") and d.Name:lower() == "northern egg" and inPalace(d) == wantPalace then
+            if d.Parent and d:IsA("Model") and d.Name:lower() == "northern egg" and inPalace(d) == wantPalace then
                 found = d
                 break
             end
@@ -9109,7 +9125,7 @@ local function chestFindWorld(name)
     if inst then return inst end
     pcall(function()
         for _, x in ipairs(Bot.wsSnap(2)) do
-            if x.Name == name and (x:IsA("Model") or x:IsA("BasePart")) then
+            if x.Parent and x.Name == name and (x:IsA("Model") or x:IsA("BasePart")) then
                 inst = x
                 break
             end
@@ -9527,7 +9543,7 @@ function Bot.claimChests()
                         local x = nil
                         pcall(function()
                             for _, inst in ipairs(Bot.wsSnap(2)) do
-                                if inst:IsA("Model") and inst.Name == c.name then
+                                if inst.Parent and inst:IsA("Model") and inst.Name == c.name then
                                     x = inst
                                     break
                                 end
