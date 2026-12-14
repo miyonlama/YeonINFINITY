@@ -354,6 +354,11 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v156: Minigames tab (World 2). StartMinigame(game,
+             difficulty), FinishMinigame(), the super ticket skip
+             SkipMinigameCooldown(game), and the board game roll
+             RollDice(dice) through InvokeServer, all copied from the
+             reference Worlds > minigames + board-game pages.
              v155: world unlock. The world popup's buy button shows
              only the price ("1B"), so the old "unlock/pay/purchase"
              text match never clicked it. The button is now matched by
@@ -929,6 +934,15 @@ local CFG = {
     BuyPresent  = false,
     ShopPicks   = "",
     ShopPickBy  = {},
+    -- v156: World 2 minigames and the board game
+    AutoDarts   = false,
+    AutoClaw    = false,
+    AutoCart    = false,
+    AutoMatch   = false,
+    AutoSuperTicket = false,
+    MiniDiff    = "Insane",
+    AutoDice    = false,
+    DiceType    = "Dice",
     PrizeEvery  = 3,
     SaveSettings = true,
 
@@ -980,7 +994,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 155
+local YEON_VERSION = 156
 
 local Bot = { running = false, LightingSvc = game:GetService("Lighting"), RunSvc = game:GetService("RunService"), given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1080,6 +1094,10 @@ function Bot.saveSettings()
                           Season = CFG.KeySeason,
                           ObbyEasy = CFG.KeyObbyEasy, ObbyMedium = CFG.KeyObbyMedium,
                           ObbyHard = CFG.KeyObbyHard, Obby = CFG.KeyObby },
+            Mini = { Darts = CFG.AutoDarts, Claw = CFG.AutoClaw,
+                     Cart = CFG.AutoCart, Match = CFG.AutoMatch,
+                     SuperTicket = CFG.AutoSuperTicket, Diff = CFG.MiniDiff,
+                     Dice = CFG.AutoDice, DiceType = CFG.DiceType },
             Shops = { Master = CFG.AutoShops, Picks = CFG.ShopPicks,
                       PicksBy = CFG.ShopPickBy,
                       Gum = CFG.BuyGum, Storage = CFG.BuyStorage,
@@ -1163,6 +1181,15 @@ function Bot.loadSettings()
                                    Dreamer = "AutoDreamer", Reroll = "AutoShrineReroll" }) do
             local b = bool(sh[tag]) if b ~= nil then CFG[cfgKey] = b end
         end
+    end
+    if type(d.Mini) == "table" then
+        for k, cfgKey in pairs({ Darts = "AutoDarts", Claw = "AutoClaw", Cart = "AutoCart",
+                                 Match = "AutoMatch", SuperTicket = "AutoSuperTicket",
+                                 Dice = "AutoDice" }) do
+            local b = bool(d.Mini[k]) if b ~= nil then CFG[cfgKey] = b end
+        end
+        if type(d.Mini.Diff) == "string" then CFG.MiniDiff = d.Mini.Diff:sub(1, 30) end
+        if type(d.Mini.DiceType) == "string" then CFG.DiceType = d.Mini.DiceType:sub(1, 30) end
     end
     if type(d.Shops) == "table" then
         local sm = { Master = "AutoShops", Gum = "BuyGum", Storage = "BuyStorage",
@@ -2832,6 +2859,47 @@ end)
 spacer(shopPage, 2)
 caption(shopPage, "NOTES")
 infoLabel(shopPage, "v154: each shop uses its own slot count from the shop data, its own slot list, and the default list when its own is empty. With no picks the pass sends Buy all once, then Buy once per slot only if stock and wallet did not move. Bought slots and slots you cannot afford are skipped. One pass a minute.", 100)
+
+--------------------------------------------------------------------- minigames tab
+-- v156: World 2 only. The board game sits under the minigames in the
+-- same tab, like the reference's two channels under Minigame Paradise.
+addTab("Minigames")
+Bot.miniPage = Tab.Minigames.page
+caption(Bot.miniPage, "MINIGAMES (World 2 - Minigame Paradise)")
+field(Bot.miniPage, "Difficulty (e.g. Insane)", CFG.MiniDiff, function(s)
+    CFG.MiniDiff = tostring(s or ""):sub(1, 30)
+    Bot.saveSettings()
+end)
+row(Bot.miniPage, "Auto Hyper Darts", CFG.AutoDarts, function(v) CFG.AutoDarts = v; Bot.saveSettings() end)
+row(Bot.miniPage, "Auto Robot Claw", CFG.AutoClaw, function(v) CFG.AutoClaw = v; Bot.saveSettings() end)
+row(Bot.miniPage, "Auto Cart Escape", CFG.AutoCart, function(v) CFG.AutoCart = v; Bot.saveSettings() end)
+row(Bot.miniPage, "Auto Pet Match", CFG.AutoMatch, function(v) CFG.AutoMatch = v; Bot.saveSettings() end)
+row(Bot.miniPage, "Use Super Tickets to replay", CFG.AutoSuperTicket, function(v)
+    CFG.AutoSuperTicket = v
+    Bot.saveSettings()
+end)
+Bot.miniLbl = infoLabel(Bot.miniPage, "minigames: not tried", 34)
+Bot.miniNowBtn = button(Bot.miniPage, "RUN MINIGAMES NOW", COL.btn, function()
+    if dead() then return end
+    pcall(Bot.miniCheck)
+end)
+spacer(Bot.miniPage, 2)
+caption(Bot.miniPage, "BOARD GAME (World 2 board)")
+field(Bot.miniPage, "Dice (Dice / Giant Dice / Golden Dice)", CFG.DiceType, function(s)
+    CFG.DiceType = tostring(s or "Dice"):sub(1, 30)
+    Bot.saveSettings()
+end)
+row(Bot.miniPage, "Auto roll", CFG.AutoDice, function(v)
+    CFG.AutoDice = v
+    Bot.saveSettings()
+end)
+Bot.diceLbl = infoLabel(Bot.miniPage, "board game: not tried", 34)
+Bot.diceNowBtn = button(Bot.miniPage, "ROLL DICE NOW", COL.btn, function()
+    if dead() then return end
+    pcall(Bot.rollDice, true)
+end)
+spacer(Bot.miniPage, 2)
+infoLabel(Bot.miniPage, "v156: StartMinigame(game, difficulty) then FinishMinigame(), 1.5 s apart, one set every 5 s. The super ticket calls SkipMinigameCooldown(game). RollDice goes through InvokeServer every 2.5 s. The game's own board is the only proof.", 92)
 
 --------------------------------------------------------------------- mastery tab
 -- v83: auto mastery. The remote takes one tree name (spy proof), so
@@ -10023,6 +10091,101 @@ function Bot.worldUnlock(worldName)
     return true
 end
 
+----------------------------------------------------------------------- minigames
+-- v156: Minigames tab. Call shapes copied from the reference
+-- (Worlds > minigames, Worlds > board-game):
+--   StartMinigame(game, difficulty)   - Frames.Minigames
+--   FinishMinigame()                  - no arguments
+--   SkipMinigameCooldown(game)        - the reference's super ticket
+--   RollDice(dice)                    - InvokeServer, not the event
+-- The reference does not read a result; the game's own board and
+-- popups are the only proof, so the logs stay at "sent".
+local MINI_GAMES = {
+    { key = "AutoDarts", name = "Hyper Darts" },
+    { key = "AutoClaw",  name = "Robot Claw" },
+    { key = "AutoCart",  name = "Cart Escape" },
+    { key = "AutoMatch", name = "Pet Match" },
+}
+Bot.miniGames = MINI_GAMES
+Bot.mini = { at = 0, note = "not tried" }
+Bot.dice = { at = 0, n = 0, note = "not tried" }
+
+function Bot.rollDice(force)
+    if not Bot.botLive() then return false end
+    local now = os.clock()
+    if not force and (Bot.dice.at or 0) > now then return false end
+    Bot.dice.at = now + 2.5
+    local kind = tostring(CFG.DiceType or "Dice")
+    local via = "event"
+    local ok
+    if netModule and type(netModule.InvokeServer) == "function" then
+        via = "InvokeServer"
+        ok = pcall(function() netModule:InvokeServer("RollDice", kind) end)
+    else
+        ok = fire("RollDice", kind)
+    end
+    Bot.dice.n = (Bot.dice.n or 0) + 1
+    Bot.dice.note = ("%s: %s #%d %s"):format(kind, via, Bot.dice.n, ok and "sent" or "FAILED")
+    if Bot.diceLbl then Bot.diceLbl.Text = "board game: " .. Bot.dice.note end
+    -- one line a minute is enough for a 2.5 s roll
+    if force or not ok or Bot.dice.n % 24 == 1 then
+        log("board game: RollDice(" .. kind .. ") via " .. via .. " | " .. (ok and "sent" or "FAILED"))
+    end
+    return ok
+end
+
+function Bot.miniTick(force)
+    if not Bot.botLive() then return 0 end
+    local now = os.clock()
+    local ran = 0
+    if CFG.AutoDice then pcall(Bot.rollDice, force) end
+    if (Bot.mini.at or 0) > now and not force then return 0 end
+    Bot.mini.at = now + 5
+    local diff = tostring(CFG.MiniDiff or "")
+    if diff == "" then
+        Bot.mini.note = "no difficulty set"
+        if Bot.miniLbl then Bot.miniLbl.Text = "minigames: set a difficulty first" end
+        return 0
+    end
+    for _, g in ipairs(MINI_GAMES) do
+        if CFG[g.key] then
+            if not Bot.botLive() then break end
+            local sent = fire("StartMinigame", g.name, diff)
+            task.wait(1.5)
+            fire("FinishMinigame")
+            local skip = false
+            if CFG.AutoSuperTicket then
+                task.wait(0.5)
+                skip = fire("SkipMinigameCooldown", g.name)
+            end
+            ran += 1
+            log(("minigames: %s on %s | StartMinigame %s, FinishMinigame sent%s"):format(
+                g.name, diff, sent and "sent" or "FAILED",
+                CFG.AutoSuperTicket and (", SkipMinigameCooldown " .. (skip and "sent" or "FAILED")) or ""))
+            task.wait(0.5)
+        end
+    end
+    Bot.mini.note = ran > 0 and ("ran %d minigame(s) on %s"):format(ran, diff) or "no minigame on"
+    if Bot.miniLbl then Bot.miniLbl.Text = "minigames: " .. Bot.mini.note end
+    return ran
+end
+
+function Bot.miniCheck()
+    if dead() then return end
+    local on = {}
+    for _, g in ipairs(MINI_GAMES) do
+        if CFG[g.key] then on[#on + 1] = g.name end
+    end
+    log(("minigames check: difficulty %q | on %s | super ticket %s | dice %s %s"):format(
+        tostring(CFG.MiniDiff or ""),
+        #on > 0 and table.concat(on, ", ") or "none",
+        tostring(CFG.AutoSuperTicket),
+        tostring(CFG.DiceType or "Dice"), CFG.AutoDice and "auto roll on" or "auto roll off"))
+    local ran = Bot.miniTick(true)
+    log("minigames check: " .. tostring(ran) .. " minigame(s) run")
+    setFooter("minigames checked")
+end
+
 ----------------------------------------------------------------------- codes
 -- v90: Onboarding tab button "USE ALL CODES". Calls copied from the
 -- reference script's redeemAll (PlaceVersion 10774): one
@@ -12178,7 +12341,9 @@ function Bot.claimLoopStart(name, tokenAttr, fn, waitS)
                     state.stamp = os.clock()
                     if Bot.running and (CFG.AutoPrizes or CFG.AutoPass or CFG.AutoChests or CFG.AutoPresentRain
                         or CFG.AutoBoxes or CFG.AutoEggItems or CFG.AutoFragments or CFG.AutoPotions
-                        or CFG.AutoPickups or CFG.AutoIceShards or CFG.AutoShops) then
+                        or CFG.AutoPickups or CFG.AutoIceShards or CFG.AutoShops
+                        or CFG.AutoDice or CFG.AutoDarts or CFG.AutoClaw
+                        or CFG.AutoCart or CFG.AutoMatch) then
                         local ok, err = pcall(fn)
                         if not ok then log(name .. " loop error: " .. tostring(err)) end
                         -- Lock safety (v62): only the chest pass clears, only its own lock.
@@ -12227,6 +12392,9 @@ Bot.claimLoopStart("potions", "YeonPotionLoop", Bot.potionTick, 5)
 -- v152: shop pass, one send per slot with a 0.35 s gap, so a full
 -- pass of every shop is under a minute of sending.
 Bot.claimLoopStart("shop", "YeonShopLoop", Bot.claimShops, 4)
+-- v156: minigames and the dice roll. miniTick self-checks every
+-- toggle, and the roll has its own 2.5 s gate inside.
+Bot.claimLoopStart("mini", "YeonMiniLoop", Bot.miniTick, 2.5)
 -- v129: pickups collect on an own fast loop, like Clauded
 -- (0.25 s). The main tick cannot be trusted with this: it
 -- returns early in onboarding and during a chest walk
