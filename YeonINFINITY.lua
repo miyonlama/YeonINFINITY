@@ -354,6 +354,17 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v162: the v161 guild pass stayed silent in the
+             log. The Guild rewards switch loads OFF by
+             default and a saved OFF kept it off, so no
+             call ran at all. The switch now loads ON, a
+             saved OFF from before v162 is migrated to ON
+             once, and the pass logs why it did nothing
+             (switch off, no data, bot not live, or the
+             real error) instead of hiding it behind pcall.
+             The self-test gains a guild section: switch
+             state, season, claims count and keys, drive
+             text, window and button count. Read only.
              v161: guild rewards claim again. The pass no longer
              stops when the Guilds window is closed, the Claim
              button list is read again after every round (the game
@@ -902,7 +913,7 @@ local CFG = {
     AutoPlay    = true,
     AutoIndex   = true,
     AutoGenie   = true,
-    AutoGuild   = false,
+    AutoGuild   = true,
     AutoPass    = true,
     AutoChal    = true,
     AutoChests  = true,
@@ -1012,7 +1023,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 161
+local YEON_VERSION = 162
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -1189,13 +1200,18 @@ function Bot.loadSettings()
     end
     for _, k in ipairs({ "Onboarding", "AutoPickups", "AutoIceShards", "HatchFailBackoff", "BlockAFK", "KeepAlive", "AutoPrizes",
                          "AutoMiles", "AutoDaily", "AutoPlay", "AutoPass", "AutoChal",
-                         "AutoIndex", "AutoGuild", "AutoGenie",
+                         "AutoIndex", "AutoGenie",
                          "AutoChests", "AutoPeppermint", "AutoPresentRain",
                          "KeyNoLimit", "ChestFast",
                          "AutoBoxes", "GiftAnywhere", "AutoEggItems", "AutoFragments", "Mastery", "AntiLag",
                          "PrintLog" }) do
         local b = bool(d[k]) if b ~= nil then CFG[k] = b end
     end
+    -- v162: AutoGuild loaded OFF by default before v162 and the
+    -- saved OFF kept the pass silent for good. A saved false from
+    -- an older build migrates to ON once; the user toggle in the
+    -- Rewards tab can still turn it off from now on.
+    CFG.AutoGuild = true
     if type(d.MasteryKeep) == "table" then
         local c = num(d.MasteryKeep.Coins) if c then CFG.MasteryKeepCoins = math.max(0, c) end
         local g = num(d.MasteryKeep.Gems) if g then CFG.MasteryKeepGems = math.max(0, g) end
@@ -3355,6 +3371,36 @@ local function selfTestReport()
     line("stripped/dropped", Pickups.stripped .. "/" .. Pickups.dropped)
     line("sent ids held", stCount(Pickups.sentIds))
     line("game table", Pickups.gameTbl and "found" or "not found (searched every 30s)")
+    L[#L + 1] = "----- guild -----"
+    line("guild switch", (CFG.AutoGuild and "ON" or "OFF") .. " (Rewards tab)")
+    do
+        -- Read only: same fields the claim pass reads. If the
+        -- seasonId path is wrong, the report shows it here.
+        local gd = playerData()
+        local g = (type(gd) == "table" and type(gd.Guild) == "table") and gd.Guild or nil
+        if g then
+            local sid = type(g.Season) == "table" and g.Season.Id or nil
+            local claims = (sid ~= nil and type(g.Claims) == "table" and type(g.Claims[sid]) == "table") and g.Claims[sid] or nil
+            local n = 0
+            local keys = {}
+            if type(claims) == "table" then
+                for k in pairs(claims) do
+                    n += 1
+                    if #keys < 14 then keys[#keys + 1] = tostring(k) end
+                end
+            end
+            table.sort(keys)
+            line("guild season", sid ~= nil and tostring(sid) or "NO Season.Id")
+            line("guild claims", n .. " keys: " .. (#keys > 0 and table.concat(keys, ", ") or "none"))
+            line("guild window", Bot.guildRoot and Bot.guildRoot() and "found" or "not found (closed or other name)")
+            local btns = Bot.guildClaimButtons and Bot.guildClaimButtons() or {}
+            line("guild claim buttons", tostring(#btns))
+            line("drive text", Bot.guildProgressText and Bot.guildProgressText(Bot.guildRoot and Bot.guildRoot()) or "no helper")
+        else
+            line("guild data", "NO Guild table in player data")
+        end
+        line("guild sends", "via fire(GuildClaimReward, track, tier)")
+    end
     L[#L + 1] = "----- remotes -----"
     line("remote event", remoteEvent and "ok" or "NOT FOUND")
     line("network module", netModule and "ok" or "not found")
@@ -5674,7 +5720,7 @@ Rw.check = function()
     if CFG.AutoPlay then claimPlaytime() end
     if CFG.AutoDaily and Bot.claimFreeSpin then Bot.claimFreeSpin() end
     if CFG.AutoIndex and Bot.claimIndex then pcall(Bot.claimIndex) end
-    if CFG.AutoGuild and Bot.claimGuild then pcall(Bot.claimGuild) end
+    if CFG.AutoGuild and Bot.claimGuild then Bot.guildTry() end
     dailyLine()
     -- Full state line for the log. Fresh data, read now.
     local d = playerData()
@@ -8252,7 +8298,7 @@ local function tick(my)
     if CFG.AutoPlay then claimPlaytime() end
     if CFG.AutoDaily and Bot.claimFreeSpin then Bot.claimFreeSpin() end
     if CFG.AutoIndex and Bot.claimIndex then pcall(Bot.claimIndex) end
-    if CFG.AutoGuild and Bot.claimGuild then pcall(Bot.claimGuild) end
+    if CFG.AutoGuild and Bot.claimGuild then Bot.guildTry() end
     -- no claimPass() here: it has its own guarded loop at the bottom.
     -- A second call from this tick raced the loop's throttle.
 
@@ -8544,7 +8590,7 @@ applyAFK()
 refreshStats()
 print("[Yeon] script chunk reached end, version " .. tostring(YEON_VERSION))
 
-log(("loaded - press G | egg: %s | settings %s"):format((function() local e=findEggByName(CFG.EggName) return e and e.Name end)() or "not in this map", Bot.settingsStatus or (hasFileIO() and "saved to file" or "defaults (no file IO)")))
+log(("loaded - press G | egg: %s | settings %s | guild rewards %s"):format((function() local e=findEggByName(CFG.EggName) return e and e.Name end)() or "not in this map", Bot.settingsStatus or (hasFileIO() and "saved to file" or "defaults (no file IO)"), CFG.AutoGuild and "ON" or "OFF"))
 Bot.restoreGiftCDs()
 prizeLine()
 -- One prize loop only: the self-restarting claimLoopStart loop at the
@@ -10704,7 +10750,14 @@ function Bot.claimGuild(force)
     local now = os.clock()
     if not force and (Bot.guildAt or 0) > now then return 0 end
     local d = playerData()
-    if not d then return 0 end
+    if not d then
+        if (Bot.guildNoDataAt or 0) < now then
+            Bot.guildNoDataAt = now + 60
+            if Bot.rwGuildLbl then Bot.rwGuildLbl.Text = "guild: no player data yet" end
+            log("guild: skipped - no player data yet")
+        end
+        return 0
+    end
     Bot.guildAt = now + 60
     local root = Bot.guildRoot()
     local drive = Bot.guildProgressText(root)
@@ -10775,6 +10828,34 @@ function Bot.claimGuild(force)
         sd, drive, root and "open" or "closed", pressed, table.concat(walk, ", "),
         landed, refused, after, before))
     return pressed + landed
+end
+
+-- v162: callers used to pcall(Bot.claimGuild) and swallow every
+-- error, so a fault inside the pass left no log line at all.
+-- This wrapper logs the real error once per minute, and logs
+-- the switch-off reason too, so silence is impossible.
+Bot.guildLogAt = Bot.guildLogAt or 0
+function Bot.guildTry()
+    if not CFG.AutoGuild then
+        local now = os.clock()
+        if (Bot.guildLogAt or 0) < now then
+            Bot.guildLogAt = now + 60
+            if Bot.rwGuildLbl then Bot.rwGuildLbl.Text = "guild: Auto claim Guild rewards is OFF - turn it on in the Rewards tab" end
+            log("guild: skipped - Auto claim Guild rewards is OFF (Rewards tab)")
+        end
+        return 0
+    end
+    local ok, err = pcall(Bot.claimGuild)
+    if not ok then
+        local now = os.clock()
+        if (Bot.guildLogAt or 0) < now then
+            Bot.guildLogAt = now + 60
+            if Bot.rwGuildLbl then Bot.rwGuildLbl.Text = "guild: claim pass error - see log" end
+            log("guild: claim pass ERROR | " .. tostring(err))
+        end
+        return 0
+    end
+    return err
 end
 
 -- Slow loop: the notice popup must not stay on the screen, even when
