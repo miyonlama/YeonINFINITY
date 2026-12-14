@@ -354,6 +354,9 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v145: the picture header reason is shown in full
+             in the banner at load, and in the Main tab log. The
+             sidebar label is only 140 px wide, so it stays short.
              v144: the picture header now says why it failed.
              Each step of the atlas build names itself in the
              sidebar ("art: <reason>") and in the log. Both
@@ -768,8 +771,8 @@ function YBanner.show(title, msg, hold, okFlag)
     end)
 end
 function YBanner.ok()
-    YBanner.show("YeonINFINITY v144 loaded. Tap Y or press G.",
-        "Picture header now reports why it did not draw. Read the sidebar line or the log.", 5, true)
+    YBanner.show("YeonINFINITY v145 loaded. Tap Y or press G.",
+        "Picture header drawn behind the title. Tap X to close.", 5, true)
 end
 local _yeonOk, _yeonErr = pcall(function()
 
@@ -904,7 +907,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 144
+local YEON_VERSION = 145
 
 local Bot = { running = false, LightingSvc = game:GetService("Lighting"), RunSvc = game:GetService("RunService"), given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -7878,7 +7881,11 @@ select("Onboarding")
 applyAFK()
 refreshStats()
 print("[Yeon] script chunk reached end, version " .. tostring(YEON_VERSION))
-if not Bot.heroArt then pcall(function() log("hero picture: " .. tostring(Bot.heroArtWhy or "not loaded")) end) end
+if not Bot.heroArt then
+    local artWhy = tostring(Bot.heroArtWhy or "not loaded")
+    pcall(function() log("hero picture FAILED: " .. artWhy) end)
+    pcall(function() warn("[Yeon] hero picture FAILED: " .. artWhy) end)
+end
 log(("loaded - press G | egg: %s | settings %s"):format((function() local e=findEggByName(CFG.EggName) return e and e.Name end)() or "not in this map", Bot.settingsStatus or (hasFileIO() and "saved to file" or "defaults (no file IO)")))
 Bot.restoreGiftCDs()
 prizeLine()
@@ -11187,6 +11194,14 @@ task.spawn(function()
         if not dead() and Bot.passPageSeen and Bot.passPageSeen() then pcall(passLine) end
     end
 end)
-pcall(YBanner.ok)
+    -- v145: the sidebar line is narrow, so the full reason
+    -- goes to the banner and to the Main tab log.
+    if Bot.heroArt then
+        pcall(YBanner.ok)
+    else
+        local artWhy = tostring(Bot.heroArtWhy or "not loaded")
+        pcall(YBanner.show, "YeonINFINITY v" .. tostring(YEON_VERSION) .. " loaded. Picture header did not draw.",
+            "Full reason: " .. artWhy .. "\nThe text header stays. Tap X to close.", 0, false)
+    end
 end)
 if not _yeonOk then YBanner.show("YEON LOAD ERROR v" .. tostring(YEON_VERSION), tostring(_yeonErr)) end
