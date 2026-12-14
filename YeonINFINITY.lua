@@ -354,6 +354,18 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v167: rift auto-jump switch no longer loads OFF.
+             The v119 save line forced RiftAuto off on every
+             load, so the 30 s scan and the hatch interrupt
+             stayed dead after a restart and the row showed
+             OFF with no warning. A saved ON now loads ON;
+             the row can still turn it off. The quiet auto
+             scan no longer resets the manual pick (it set
+             the best-luck rift on every 30 s scan), the
+             scan logs why it found nothing (no Rendered
+             folder / no Rifts folder / folder has no rift
+             models), and the jump log names the fail reason
+             (move locked, exhausted, no character).
              v166: lag pass 2, the scans v165 missed. PlayerGui
              lookups now share one snapshot index by name and by
              class (Bot.pgByName / pgByType / pgFindName), like the
@@ -1074,7 +1086,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 166
+local YEON_VERSION = 167
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -1352,6 +1364,7 @@ function Bot.loadSettings()
     end
     if type(d.Eggs) == "table" then
         local ra = bool(d.Eggs.RiftAuto) if ra ~= nil then CFG.RiftAuto = ra end
+        if ra ~= nil then Bot._riftAutoSaved = ra end
         local rc = bool(d.Eggs.RiftClockOn) if rc ~= nil then CFG.RiftClockOn = rc end
         if type(d.Eggs.RiftPrios) == "table" then
             local rp = {}
@@ -1381,7 +1394,16 @@ function Bot.loadSettings()
     -- Fresh consent each load (v113/v117): auto boxes, eggs,
     -- fragments and potions spend items, so a saved ON from an old
     -- session loads as OFF. The user turns them ON again by hand.
-    CFG.AutoBoxes, CFG.AutoEggItems, CFG.AutoFragments, CFG.AutoPotions, CFG.RiftAuto = false, false, false, false, false
+    CFG.AutoBoxes, CFG.AutoEggItems, CFG.AutoFragments, CFG.AutoPotions = false, false, false, false
+    -- v167: RiftAuto is NOT forced off. v119 put it in the
+    -- list above, so a saved ON loaded as OFF on every
+    -- restart and the whole rift auto-jump stayed dead
+    -- (scan thread + hatch interrupt gate on RiftAuto).
+    -- One-time migration: a saved OFF also loads ON once,
+    -- so long-time users who set it ON before v167 (it
+    -- saved OFF on exit) get it back. The row can still
+    -- turn it off; that off then saves and loads off.
+    if Bot._riftAutoSaved == nil then CFG.RiftAuto = true end
     -- v133: MAX ANTI-LAG also loads OFF each session. The
     -- saved value is read above only so the row can show
     -- it; a fresh load must never darken the screen by
@@ -3498,6 +3520,7 @@ local function selfTestReport()
         .. " prios=" .. table.concat(CFG.RiftPrios or {}, ","))
     line("rift active", (#(Bot._riftActive or {}) .. " live: " .. table.concat(
         (function() local t = {} for _, r in ipairs(Bot._riftActive or {}) do t[#t + 1] = r.name .. (r.luck and (" x" .. r.luck) or "") end return t end)(), ", ")))
+    line("rift folder", (function() local rd = WS:FindFirstChild("Rendered") local fd = rd and rd:FindFirstChild("Rifts") if not rd then return "no Rendered" end if not fd then return "no Rifts folder" end local n = 0 for _, ch in ipairs(fd:GetChildren()) do n += 1 end return "Rifts folder, " .. n .. " children" end)())
     line("rift wanted", (function() local w, wp = Bot.riftWanted and Bot.riftWanted(Bot._riftActive) if w then return tostring(wp) .. " " .. w.name end return "none" end)())
     L[#L + 1] = "----- pickups -----"
     line("remote", Pickups.remote() and "ok" or "NOT FOUND")
@@ -3850,6 +3873,9 @@ function Bot.riftScan(quiet)
     local out = {}
     local rendered = WS:FindFirstChild("Rendered")
     local folder = rendered and rendered:FindFirstChild("Rifts")
+    Bot._riftScanWhy = nil
+    if not rendered then Bot._riftScanWhy = "no Rendered folder in workspace"
+    elseif not folder then Bot._riftScanWhy = "no Rifts folder under Rendered" end
     if folder then
         for _, d in ipairs(folder:GetChildren()) do
             if d:IsA("Model") then
@@ -3890,11 +3916,23 @@ function Bot.riftScan(quiet)
         Bot._riftLbl.Text = #out == 0 and "No rifts loaded near you." or table.concat(lines, "\n")
         Bot._riftLbl.Size = UDim2.new(1, -8, 0, math.clamp(math.max(#lines, 1) * 15, 18, 165))
     end
-    Bot._riftPicked = out[1] or nil
+    -- v167: a quiet (auto) scan must not reset a manual pick.
+    -- Before v167 every scan set the best-luck rift as the
+    -- pick, so a pick made in the dropdown was replaced on
+    -- the next 30 s auto scan and TELEPORT TO RIFT went to
+    -- the wrong rift (or said none picked when out was empty).
+    if not quiet then Bot._riftPicked = out[1] or nil end
     if Bot._riftDropBtn then
-        Bot._riftDropBtn.Text = Bot._riftPicked
-            and ("Rift: %s  %s"):format(names[1], "^")
-            or "Rift: scan first   v"
+        if quiet then
+            -- v167: keep the manual pick text on a quiet scan.
+            Bot._riftDropBtn.Text = Bot._riftPicked
+                and ("Rift: " .. tostring(Bot._riftPicked.name) .. "  v")
+                or "Rift: scan first   v"
+        else
+            Bot._riftDropBtn.Text = Bot._riftPicked
+                and ("Rift: %s  %s"):format(names[1], "^")
+                or "Rift: scan first   v"
+        end
     end
     if not quiet and Bot._riftDropList then
         for _, c in ipairs(Bot._riftDropList:GetChildren()) do c:Destroy() end
@@ -3925,8 +3963,19 @@ function Bot.riftScan(quiet)
             end)
         end
     end
-    log(("rift scan: %d rifts | best: %s"):format(#out,
-        out[1] and (names[1] .. (out[1].timer and (" " .. out[1].timer .. " left") or "")) or "none loaded"))
+    if #out == 0 then
+        local kids = "?"
+        if folder then
+            local n = 0
+            for _, ch in ipairs(folder:GetChildren()) do n += 1 end
+            kids = tostring(n)
+        end
+        log(("rift scan: 0 rifts | %s | Rifts folder children=%s"):format(
+            Bot._riftScanWhy or "folder has no rift models", kids))
+    else
+        log(("rift scan: %d rifts | best: %s"):format(#out,
+            names[1] .. (out[1].timer and (" " .. out[1].timer .. " left") or "")))
+    end
     return out
 end
 
@@ -3943,9 +3992,14 @@ function Bot.riftGo(pick)
     end
     local wasBypass = Bot.moveBypass
     Bot.moveBypass = true
+    Bot.parkWhy = nil
     local okGo, res = pcall(goTo, pos, 8)
     Bot.moveBypass = wasBypass
     local sent = okGo and res ~= nil
+    -- v167: park() refuses silently (move lock, no character) and
+    -- sets Bot.parkWhy; name it here so a dead jump is readable
+    -- in the log instead of a bare sent=false.
+    local whyT = (not sent) and tostring(Bot.parkWhy or (okGo and "goTo returned nil" or tostring(res):sub(1, 60))) or nil
     local distTxt = "?"
     if sent then
         local okH, hp = pcall(here)
@@ -3954,8 +4008,9 @@ function Bot.riftGo(pick)
             if okD and dv then distTxt = tostring(math.floor(dv + 0.5)) end
         end
     end
-    log(("rift teleport: %s%s | sent=%s | now %s studs away"):format(
-        tostring(pick.name), pick.luck and (" x" .. pick.luck) or "", tostring(sent), distTxt))
+    log(("rift teleport: %s%s | sent=%s | now %s studs away%s"):format(
+        tostring(pick.name), pick.luck and (" x" .. pick.luck) or "", tostring(sent), distTxt,
+        whyT and (" | " .. whyT) or ""))
     return sent
 end
 
