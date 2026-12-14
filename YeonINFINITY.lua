@@ -354,6 +354,17 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v168: the v167 one-time RiftAuto migration fixed.
+             v167 only forced ON when no saved value existed,
+             so a saved OFF (old versions wrote OFF on every
+             exit) still loaded OFF. Now the first v168 load
+             forces ON once regardless of the saved value and
+             writes a done mark (RiftAutoMig = true) into the
+             settings file, so later loads keep the saved
+             value. The row can still turn it off; that off
+             then saves and stays off. A quiet scan now also
+             clears a picked rift whose model is gone, so
+             TELEPORT TO RIFT stops aiming at a dead rift.
              v167: rift auto-jump switch no longer loads OFF.
              The v119 save line forced RiftAuto off on every
              load, so the 30 s scan and the hatch interrupt
@@ -1086,7 +1097,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 167
+local YEON_VERSION = 168
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -1164,7 +1175,8 @@ function Bot.saveSettings()
                      HatchDelay = CFG.HatchDelay, FastHatch = CFG.FastHatch,
                      HatchGoTo = CFG.HatchGoTo,
                      RiftAuto = CFG.RiftAuto, RiftPrios = CFG.RiftPrios,
-                     RiftClockOn = CFG.RiftClockOn },
+                     RiftClockOn = CFG.RiftClockOn,
+                     RiftAutoMig = Bot._riftAutoMig == true },
             Gifts = { Enabled = CFG.Gifts, DefaultCD = CFG.DefaultCD, StandOffset = CFG.StandOffset, IdleCycles = CFG.IdleCycles },
             Onboarding = CFG.Onboarding, AutoPickups = CFG.AutoPickups,
             AutoIceShards = CFG.AutoIceShards, HatchFailBackoff = CFG.HatchFailBackoff,
@@ -1365,6 +1377,10 @@ function Bot.loadSettings()
     if type(d.Eggs) == "table" then
         local ra = bool(d.Eggs.RiftAuto) if ra ~= nil then CFG.RiftAuto = ra end
         if ra ~= nil then Bot._riftAutoSaved = ra end
+        -- v168: the one-time migration is done once the
+        -- saved file carries the mark. The mark itself is
+        -- written by the first v168 load (see below).
+        if bool(d.Eggs.RiftAutoMig) == true then Bot._riftAutoMig = true end
         local rc = bool(d.Eggs.RiftClockOn) if rc ~= nil then CFG.RiftClockOn = rc end
         if type(d.Eggs.RiftPrios) == "table" then
             local rp = {}
@@ -1395,15 +1411,22 @@ function Bot.loadSettings()
     -- fragments and potions spend items, so a saved ON from an old
     -- session loads as OFF. The user turns them ON again by hand.
     CFG.AutoBoxes, CFG.AutoEggItems, CFG.AutoFragments, CFG.AutoPotions = false, false, false, false
-    -- v167: RiftAuto is NOT forced off. v119 put it in the
-    -- list above, so a saved ON loaded as OFF on every
-    -- restart and the whole rift auto-jump stayed dead
-    -- (scan thread + hatch interrupt gate on RiftAuto).
-    -- One-time migration: a saved OFF also loads ON once,
-    -- so long-time users who set it ON before v167 (it
-    -- saved OFF on exit) get it back. The row can still
-    -- turn it off; that off then saves and loads off.
-    if Bot._riftAutoSaved == nil then CFG.RiftAuto = true end
+    -- v167/v168: RiftAuto is NOT forced off. v119 put it in
+    -- the fresh-consent list above, so a saved ON loaded as
+    -- OFF on every restart and the whole rift auto-jump
+    -- stayed dead (scan thread + hatch interrupt gate on
+    -- RiftAuto). Old versions also wrote OFF on every exit.
+    -- v167 only forced ON when no saved value existed, so a
+    -- saved OFF still loaded OFF. v168 fix: the first v168
+    -- load forces ON once, whatever the saved value, and
+    -- sets the done flag so the next save carries the mark.
+    -- Later loads keep the saved value; the row can still
+    -- turn it off and that off then stays off.
+    if Bot._riftAutoMig ~= true then
+        CFG.RiftAuto = true
+        Bot._riftAutoMig = true
+        pcall(Bot.saveSettings)
+    end
     -- v133: MAX ANTI-LAG also loads OFF each session. The
     -- saved value is read above only so the row can show
     -- it; a fresh load must never darken the screen by
@@ -3921,7 +3944,14 @@ function Bot.riftScan(quiet)
     -- pick, so a pick made in the dropdown was replaced on
     -- the next 30 s auto scan and TELEPORT TO RIFT went to
     -- the wrong rift (or said none picked when out was empty).
-    if not quiet then Bot._riftPicked = out[1] or nil end
+    if not quiet then
+        Bot._riftPicked = out[1] or nil
+    elseif Bot._riftPicked and not (Bot._riftPicked.model and Bot._riftPicked.model.Parent) then
+        -- v168: a quiet scan clears a pick whose model is
+        -- gone, so TELEPORT TO RIFT stops aiming at a
+        -- dead rift (v167 kept any pick, even a dead one).
+        Bot._riftPicked = nil
+    end
     if Bot._riftDropBtn then
         if quiet then
             -- v167: keep the manual pick text on a quiet scan.
