@@ -354,6 +354,10 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v150: the Gem Genie quest runner has a switch on
+             the Rewards tab ("Auto Gem Genie quests") and a line
+             under it that names the quest being worked. Saved
+             with the other rewards switches.
              v149: guild rewards are checked before anything is
              sent. The bot presses only the Claim buttons the guild
              window already shows as unlocked, so no blind
@@ -850,6 +854,7 @@ local CFG = {
     AutoDaily   = true,
     AutoPlay    = true,
     AutoIndex   = true,
+    AutoGenie   = true,
     AutoGuild   = false,
     AutoPass    = true,
     AutoChal    = true,
@@ -924,7 +929,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 149
+local YEON_VERSION = 150
 
 local Bot = { running = false, LightingSvc = game:GetService("Lighting"), RunSvc = game:GetService("RunService"), given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1001,6 +1006,7 @@ function Bot.saveSettings()
             AutoMiles = CFG.AutoMiles, AutoDaily = CFG.AutoDaily,
             AutoPlay = CFG.AutoPlay, AutoPass = CFG.AutoPass,
             AutoIndex = CFG.AutoIndex, AutoGuild = CFG.AutoGuild,
+            AutoGenie = CFG.AutoGenie,
             AutoChal = CFG.AutoChal, WebhookURL = CFG.WebhookURL,
             AutoChests = CFG.AutoChests,
             AutoPresentRain = CFG.AutoPresentRain,
@@ -1072,7 +1078,7 @@ function Bot.loadSettings()
     end
     for _, k in ipairs({ "Onboarding", "AutoPickups", "AutoIceShards", "HatchFailBackoff", "BlockAFK", "KeepAlive", "AutoPrizes",
                          "AutoMiles", "AutoDaily", "AutoPlay", "AutoPass", "AutoChal",
-                         "AutoIndex", "AutoGuild",
+                         "AutoIndex", "AutoGuild", "AutoGenie",
                          "AutoChests", "AutoPeppermint", "AutoPresentRain",
                          "KeyNoLimit", "ChestFast",
                          "AutoBoxes", "GiftAnywhere", "AutoEggItems", "AutoFragments", "Mastery", "AntiLag" }) do
@@ -2606,6 +2612,7 @@ dailyToggle = row(rewPage, "Auto claim Daily gift + free wheel spin", CFG.AutoDa
 playToggle = row(rewPage, "Auto claim Playtime gifts", CFG.AutoPlay, function(v) CFG.AutoPlay = v; Bot.saveSettings() end)
 Bot.rwIndexToggle = row(rewPage, "Auto claim Egg index rewards", CFG.AutoIndex, function(v) CFG.AutoIndex = v; Bot.saveSettings() end)
 Bot.rwGuildToggle = row(rewPage, "Auto claim Guild rewards (Guild + Global)", CFG.AutoGuild, function(v) CFG.AutoGuild = v; Bot.saveSettings() end)
+Bot.rwGenieToggle = row(rewPage, "Auto Gem Genie quests (runs before egg hatching)", CFG.AutoGenie, function(v) CFG.AutoGenie = v; Bot.saveSettings() end)
 spacer(rewPage, 2)
 caption(rewPage, "PRIZES")
 local prizeLbl = infoLabel(rewPage, "prizes: reading data", 32)
@@ -2613,6 +2620,8 @@ caption(rewPage, "MILESTONES")
 local milesLbl = infoLabel(rewPage, "milestones: reading data", 46)
 caption(rewPage, "DAILY + PLAYTIME")
 local dailyLbl = infoLabel(rewPage, "daily: reading data", 48)
+caption(rewPage, "GEM GENIE")
+Bot.rwGenieLbl = infoLabel(rewPage, "genie: reading quest", 34)
 caption(rewPage, "EGG INDEX + GUILD")
 Bot.rwIndexLbl = infoLabel(rewPage, "egg index: reading data", 34)
 Bot.rwGuildLbl = infoLabel(rewPage, "guild: reading data", 34)
@@ -7258,8 +7267,13 @@ local function hatchLoopStep()
     end
     -- v148 gem genie: second priority after rifts. The quest action
     -- runs here, in the hatch loop, so egg hatching never stalls it.
-    do
+    if CFG.AutoGenie then
         local okQ, q = pcall(Bot.genieRead)
+        if Bot.rwGenieLbl then
+            Bot.rwGenieLbl.Text = q
+                and (("genie: [%s] %s"):format(tostring(q.kind), tostring(q.text):sub(1, 60)))
+                or ("genie: " .. tostring(Bot.genie.why or "reading"))
+        end
         if okQ then
             local rarityQuest = q ~= nil and q.kind == "rarity" and not q.done
             if not rarityQuest and Bot.genie.eggBack then
