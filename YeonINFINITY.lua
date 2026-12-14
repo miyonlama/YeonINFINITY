@@ -354,6 +354,24 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v166: lag pass 2, the scans v165 missed. PlayerGui
+             lookups now share one snapshot index by name and by
+             class (Bot.pgByName / pgByType / pgFindName), like the
+             workspace index: the season task reader, the genie
+             window hunt, the guild window hunt, the world price
+             button, mastery unlock button, shrine reroll and the
+             chest prompt/button hunts no longer walk all of
+             PlayerGui (or Rendered) on every call. Subtree reads
+             use GetDescendantsOfType where only one class matters.
+             The season GUI task list is cached for 60 s, not 5 s.
+             The shrine reroll scans at most every 15 s (was a full
+             PlayerGui walk every 2 s while on) and sets its labels
+             only when the text changes. The anti-lag rescan runs
+             every 30 s, not 10 s. Minigames no longer spam: the
+             loop wakes every 5 s but sends one game every 15 s,
+             round-robin over the games switched on (was all four
+             games every 5 s), logs only failures and every fourth
+             run, and the dice roll gate is 15 s (was 2.5 s).
              v165: lag pass (Astra report). The getgc pickup-table
              search now runs at most every 2 min and gives up after
              6 tries a session, instead of a full memory scan every
@@ -1056,7 +1074,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 165
+local YEON_VERSION = 166
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -1609,15 +1627,71 @@ function Bot.pgSnap(ttl)
     if Bot.pg.list and now - Bot.pg.at < (ttl or 2) then return Bot.pg.list end
     local ok, list = pcall(function() return playerGui and playerGui:GetDescendants() or {} end)
     local keep = {}
+    local byName = {}
+    local byClass = {}
     if ok and type(list) == "table" then
         for i = 1, #list do
             local d = list[i]
-            if d and d.Parent ~= nil then keep[#keep + 1] = d end
+            if d and d.Parent ~= nil then
+                keep[#keep + 1] = d
+                local key = tostring(d.Name or ""):lower()
+                local arr = byName[key]
+                if not arr then arr = {} byName[key] = arr end
+                arr[#arr + 1] = d
+                local carr = byClass[d.ClassName]
+                if not carr then carr = {} byClass[d.ClassName] = carr end
+                carr[#carr + 1] = d
+            end
         end
     end
+    Bot.pg.byName = byName
+    Bot.pg.byClass = byClass
     Bot.pg.list = keep
     Bot.pg.at = now
     return Bot.pg.list
+end
+-- v166: PlayerGui lookups by exact name, by class, or by a name
+-- fragment, from the one shared snapshot above. A fragment search
+-- walks the index keys (a few hundred names), not every instance.
+function Bot.pgByName(name, ttl)
+    Bot.pgSnap(ttl or 2)
+    local byName = Bot.pg.byName or {}
+    return byName[tostring(name or ""):lower()] or {}
+end
+function Bot.pgByType(className, ttl)
+    Bot.pgSnap(ttl or 2)
+    local byClass = Bot.pg.byClass or {}
+    return byClass[className] or {}
+end
+function Bot.pgFindName(frag, ttl)
+    Bot.pgSnap(ttl or 2)
+    local byName = Bot.pg.byName or {}
+    local out = {}
+    local needle = tostring(frag or ""):lower()
+    if needle == "" then return out end
+    for key, arr in pairs(byName) do
+        if key:find(needle, 1, true) then
+            for i = 1, #arr do out[#out + 1] = arr[i] end
+        end
+    end
+    return out
+end
+-- Descendants of one class under one instance. Falls back to a
+-- filtered full walk where the class-scoped call is missing.
+function Bot.descOfType(inst, className)
+    if not inst then return {} end
+    local ok, list = pcall(function() return inst:GetDescendantsOfType(className) end)
+    if ok and type(list) == "table" then return list end
+    local out = {}
+    local ok2, all = pcall(function() return inst:GetDescendants() end)
+    if ok2 and type(all) == "table" then
+        for _, d in ipairs(all) do
+            local isa = false
+            pcall(function() isa = d:IsA(className) end)
+            if isa then out[#out + 1] = d end
+        end
+    end
+    return out
 end
 -- v165: instances in the shared snapshot that carry one name
 -- (lowercase key). A name search walks only the matches, not all
@@ -2669,7 +2743,7 @@ end)
 Bot.antiLagLbl = infoLabel(mainPage, "anti-lag: off", 16)
 task.spawn(function()
     while not dead() do
-        task.wait(10)
+        task.wait(30)
         if not dead() and CFG.AntiLag then pcall(Bot.antiLagApply) end
     end
 end)
@@ -3070,7 +3144,7 @@ Bot.diceNowBtn = button(Bot.miniPage, "ROLL DICE NOW", COL.btn, function()
     pcall(Bot.rollDice, true)
 end)
 spacer(Bot.miniPage, 2)
-infoLabel(Bot.miniPage, "v156: StartMinigame(game, difficulty) then FinishMinigame(), 1.5 s apart, one set every 5 s. The super ticket calls SkipMinigameCooldown(game). RollDice goes through InvokeServer every 2.5 s. The game's own board is the only proof.", 92)
+infoLabel(Bot.miniPage, "v166: StartMinigame(game, difficulty) then FinishMinigame(), 1.5 s apart, one minigame every 15 s (round-robin over the games on). The super ticket calls SkipMinigameCooldown(game). RollDice goes through InvokeServer every 15 s. The game's own board is the only proof.", 92)
 
 --------------------------------------------------------------------- mastery tab
 -- v83: auto mastery. The remote takes one tree name (spy proof), so
@@ -3452,10 +3526,10 @@ local function selfTestReport()
             table.sort(keys)
             line("guild season", sid ~= nil and tostring(sid) or "NO Season.Id")
             line("guild claims", n .. " keys: " .. (#keys > 0 and table.concat(keys, ", ") or "none"))
-            line("guild window", Bot.guildRoot and Bot.guildRoot() and "found" or "not found (closed or other name)")
+            line("guild window", Bot.guildRoot and Bot.guildRoot(true) and "found" or "not found (closed or other name)")
             local btns = Bot.guildClaimButtons and Bot.guildClaimButtons() or {}
             line("guild claim buttons", tostring(#btns))
-            line("drive text", Bot.guildProgressText and Bot.guildProgressText(Bot.guildRoot and Bot.guildRoot()) or "no helper")
+            line("drive text", Bot.guildProgressText and Bot.guildProgressText(Bot.guildRoot and Bot.guildRoot(true)) or "no helper")
             local gs = Bot.guildClaimSet and Bot.guildClaimSet(claims)
             if gs and Bot.guildTierClaimed then
                 for _, tr in ipairs({ "Guild", "Global" }) do
@@ -4548,8 +4622,8 @@ areaInput = function(area)
     if not island then return nil end
     local direct = island:FindFirstChild("Input")
     if direct and direct:IsA("BasePart") then return direct end
-    for _, d in ipairs(island:GetDescendants()) do
-        if d:IsA("BasePart") and d.Name == "Input" then return d end
+    for _, d in ipairs(Bot.descOfType(island, "BasePart")) do
+        if d.Name == "Input" then return d end
     end
     return nil
 end
@@ -5048,8 +5122,8 @@ local function onbClimb(area)
         local inp = island and island:FindFirstChild("Input")
         if inp and inp:IsA("BasePart") then return inp end
         if island then
-            for _, x in ipairs(island:GetDescendants()) do
-                if x:IsA("BasePart") and x.Name == "Input" then return x end
+            for _, x in ipairs(Bot.descOfType(island, "BasePart")) do
+                if x.Name == "Input" then return x end
             end
         end
         return nil
@@ -5161,8 +5235,8 @@ local function onbClimb(area)
         local stages = WS:FindFirstChild("Stages")
         if not stages then return nil end
         local best, bestBounce, bestTramp = nil, nil, nil
-        for _, d in ipairs(stages:GetDescendants()) do
-            if d:IsA("Model") and d.Name == "Trampoline" then
+        for _, d in ipairs(Bot.descOfType(stages, "Model")) do
+            if d.Name == "Trampoline" then
                 local b = bounceOf(d)
                 if b and b.Position.Y > me.Y + 2 then
                     local dy = b.Position.Y - me.Y
@@ -6180,7 +6254,7 @@ function Bot.openSeasonWindow()
         log("challenges: " .. ChalGui.note)
         return false
     end
-    for _, l in ipairs(playerGui:GetDescendants()) do
+    for _, l in ipairs(Bot.pgByType("TextLabel", 10)) do
         if l:IsA("TextLabel") and chalPlain(l):find("Season!", 1, true) then
             local b = l:FindFirstAncestorWhichIsA("GuiButton")
             if b then
@@ -6206,10 +6280,10 @@ function Bot.openSeasonWindow()
 end
 
 function Bot.seasonGuiTasks(force)
-    if not force and os.clock() - ChalGui.at < 5 then return ChalGui.list end
+    if not force and os.clock() - ChalGui.at < 60 then return ChalGui.list end
     ChalGui.at = os.clock()
     local list, seen = {}, {}
-    for _, d in ipairs(Bot.pgSnap(5)) do
+    for _, d in ipairs(Bot.pgByType("TextLabel", 60)) do
         if d.Parent and d:IsA("TextLabel") then
             local txt = chalPlain(d)
             local pct = txt:find("%%") and tonumber(txt:match("^%s*(%d+)%s*%%%s*$")) or nil
@@ -6218,7 +6292,7 @@ function Bot.seasonGuiTasks(force)
                 for _ = 1, 3 do
                     if not box or seen[box] then break end
                     local task, done
-                    for _, o in ipairs(box:GetDescendants()) do
+                    for _, o in ipairs(Bot.descOfType(box, "TextLabel")) do
                         if o:IsA("TextLabel") then
                             local tx = chalPlain(o)
                             if tx:match("^%s*Completed") then done = true end
@@ -6269,9 +6343,9 @@ function Bot.chalDump()
     local pcts, tasks = 0, 0
     local seasonGui = playerGui:FindFirstChild("Season")
     log("challenge dump: PlayerGui.Season = " .. (seasonGui
-        and ((seasonGui.ClassName .. ", " .. #seasonGui:GetDescendants() .. " descendant(s)"))
+        and ((seasonGui.ClassName .. ", " .. #Bot.descOfType(seasonGui, "GuiObject") .. " gui descendant(s)"))
         or "missing"))
-    for _, d in ipairs(playerGui:GetDescendants()) do
+    for _, d in ipairs(Bot.pgByType("TextLabel", 0)) do
         if d:IsA("TextLabel") then
             local tx = chalPlain(d)
             local path = d:GetFullName():sub(-100)
@@ -7538,8 +7612,8 @@ do
         Bot.genie.root = nil
         if os.clock() - (Bot.genie.rootAt or -100) < 5 then return nil end
         Bot.genie.rootAt = os.clock()
-        for _, d in ipairs(Bot.pgSnap(5)) do
-            if d:IsA("GuiObject") and d.Name:lower():find("genie", 1, true) then
+        for _, d in ipairs(Bot.pgFindName("genie", 5)) do
+            if d:IsA("GuiObject") then
                 Bot.genie.root = d
                 return d
             end
@@ -7551,7 +7625,7 @@ do
         local root = genieRoot()
         local list
         if root then
-            local okD, dl = pcall(function() return root:GetDescendants() end)
+            local okD, dl = pcall(function() return root:GetDescendantsOfType("TextLabel") end)
             list = (okD and type(dl) == "table") and dl or {}
         else
             -- no window found: share the PlayerGui cache, at most
@@ -7577,7 +7651,7 @@ do
         Bot.genie.openTried = os.clock()
         if type(getconnections) ~= "function" then return false end
         local rootG = genieRoot()
-        local listG = rootG and rootG:GetDescendants() or Bot.pgSnap(5)
+        local listG = rootG and Bot.descOfType(rootG, "GuiButton") or Bot.pgByType("GuiButton", 5)
         for _, d in ipairs(listG) do
             if d:IsA("GuiButton") then
                 if rootG or genieUnderGenie(d) then
@@ -7623,7 +7697,7 @@ do
 
     function Bot.genieRead()
         local now = os.clock()
-        if now - (Bot.genie.at or 0) < 2 then return Bot.genie.quest end
+        if now - (Bot.genie.at or 0) < 5 then return Bot.genie.quest end
         Bot.genie.at = now
         local lines = genieLines()
         local q = parseGenie(lines)
@@ -9092,7 +9166,7 @@ local function chestFindPrompt(inst)
     local found = nil
     if inst then
         pcall(function()
-            for _, d in ipairs(inst:GetDescendants()) do
+            for _, d in ipairs(Bot.descOfType(inst, "ProximityPrompt")) do
                 if d:IsA("ProximityPrompt") and d.Enabled then found = d return end
             end
         end)
@@ -9101,7 +9175,7 @@ local function chestFindPrompt(inst)
     pcall(function()
         local rend = WS:FindFirstChild("Rendered")
         if not rend then return end
-        for _, d in ipairs(rend:GetDescendants()) do
+        for _, d in ipairs(Bot.descOfType(rend, "ProximityPrompt")) do
             if d:IsA("ProximityPrompt") and d.Enabled then found = d return end
         end
     end)
@@ -9115,7 +9189,7 @@ local function chestGuiButton(chestName)
     if not gui then return nil end
     local hit = nil
     pcall(function()
-        for _, d in ipairs(gui:GetDescendants()) do
+        for _, d in ipairs(Bot.pgByType("GuiButton", 2)) do
             if d:IsA("GuiButton") and d.Visible and d.AbsoluteSize.X > 0 then
                 local label = ""
                 if type(d.Text) == "string" then label = d.Text end
@@ -9137,13 +9211,13 @@ local function chestPressDiag(chestName)
     pcall(function()
         local rend = WS:FindFirstChild("Rendered")
         if rend then
-            for _, d in ipairs(rend:GetDescendants()) do
+            for _, d in ipairs(Bot.descOfType(rend, "ProximityPrompt")) do
                 if d:IsA("ProximityPrompt") then pps = pps + 1 end
             end
         end
         local gui = LP:FindFirstChild("PlayerGui")
         if gui then
-            for _, d in ipairs(gui:GetDescendants()) do
+            for _, d in ipairs(Bot.pgByType("GuiButton", 0)) do
                 if d:IsA("GuiButton") and d.Visible and type(d.Text) == "string"
                     and d.Text ~= "" and #btns < 6 then
                     btns[#btns + 1] = d.Text
@@ -9652,7 +9726,7 @@ function Bot.claimChests()
         local found = {}
         pcall(function()
             local rend = WS:FindFirstChild("Rendered")
-            if rend then for _, inst in ipairs(rend:GetDescendants()) do
+            if rend then for _, inst in ipairs(Bot.descOfType(rend, "Model")) do
                 local nm = inst.Name
                 if inst:IsA("Model") and nm:lower():find("chest") then
                     local p = nil
@@ -10219,7 +10293,7 @@ local function worldPayButton(worldName, cost)
     local wantShort = digitsOnly(shortNum(amt))
     local wantPlain = digitsOnly(amt)
     local label = WORLD_LABEL[worldName]
-    for _, d in ipairs(playerGui:GetDescendants()) do
+    for _, d in ipairs(Bot.pgByType("GuiButton", 1)) do
         if d:IsA("GuiButton") and d.Visible and d.AbsoluteSize.X > 8 then
             local tx = digitsOnly(type(d.Text) == "string" and d.Text or "")
             local wordy = type(d.Text) == "string" and d.Text:lower() or ""
@@ -10234,7 +10308,7 @@ local function worldPayButton(worldName, cost)
                     local node = d.Parent
                     for _ = 1, 5 do
                         if not node then break end
-                        for _, t in ipairs(node:GetDescendants()) do
+                        for _, t in ipairs(Bot.descOfType(node, "TextLabel")) do
                             if t:IsA("TextLabel") and type(t.Text) == "string"
                                 and t.Text:lower():find(label, 1, true) then
                                 named = true
@@ -10357,13 +10431,20 @@ function Bot.worldUnlock(worldName)
     local key = WORLD_PORTAL[worldName]
     local portal, portalPart = nil, nil
     pcall(function()
-        for _, n in ipairs(zen:GetDescendants()) do
+        for _, n in ipairs(Bot.descOfType(zen, "BasePart")) do
             if type(n.Name) == "string" and n.Name:lower():find(key, 1, true) then
-                if n:IsA("BasePart") then
-                    portalPart, portal = n, n
-                    break
-                elseif not portal and (n:IsA("Model") or n:IsA("Folder")) then
-                    portal = n
+                portalPart, portal = n, n
+                break
+            end
+        end
+        if not portalPart then
+            for _, cls in ipairs({ "Model", "Folder" }) do
+                if portal then break end
+                for _, n in ipairs(Bot.descOfType(zen, cls)) do
+                    if type(n.Name) == "string" and n.Name:lower():find(key, 1, true) then
+                        portal = n
+                        break
+                    end
                 end
             end
         end
@@ -10442,7 +10523,7 @@ function Bot.rollDice(force)
     if not Bot.botLive() then return false end
     local now = os.clock()
     if not force and (Bot.dice.at or 0) > now then return false end
-    Bot.dice.at = now + 2.5
+    Bot.dice.at = now + 15
     local kind = tostring(CFG.DiceType or "Dice")
     local via = "event"
     local ok
@@ -10455,8 +10536,8 @@ function Bot.rollDice(force)
     Bot.dice.n = (Bot.dice.n or 0) + 1
     Bot.dice.note = ("%s: %s #%d %s"):format(kind, via, Bot.dice.n, ok and "sent" or "FAILED")
     if Bot.diceLbl then Bot.diceLbl.Text = "board game: " .. Bot.dice.note end
-    -- one line a minute is enough for a 2.5 s roll
-    if force or not ok or Bot.dice.n % 24 == 1 then
+    -- one line a minute is enough for a 15 s roll
+    if force or not ok or Bot.dice.n % 4 == 1 then
         log("board game: RollDice(" .. kind .. ") via " .. via .. " | " .. (ok and "sent" or "FAILED"))
     end
     return ok
@@ -10465,37 +10546,51 @@ end
 function Bot.miniTick(force)
     if not Bot.botLive() then return 0 end
     local now = os.clock()
-    local ran = 0
     if CFG.AutoDice then pcall(Bot.rollDice, force) end
     if (Bot.mini.at or 0) > now and not force then return 0 end
-    Bot.mini.at = now + 5
+    Bot.mini.at = now + 15
     local diff = tostring(CFG.MiniDiff or "")
     if diff == "" then
         Bot.mini.note = "no difficulty set"
         if Bot.miniLbl then Bot.miniLbl.Text = "minigames: set a difficulty first" end
         return 0
     end
+    -- v166: one game per pass, round-robin over the games switched
+    -- on. Was every enabled game back to back every 5 s, which
+    -- spammed Start/Finish sends and one log line per game.
+    local on = {}
     for _, g in ipairs(MINI_GAMES) do
-        if CFG[g.key] then
-            if not Bot.botLive() then break end
-            local sent = fire("StartMinigame", g.name, diff)
-            task.wait(1.5)
-            fire("FinishMinigame")
-            local skip = false
-            if CFG.AutoSuperTicket then
-                task.wait(0.5)
-                skip = fire("SkipMinigameCooldown", g.name)
-            end
-            ran += 1
-            log(("minigames: %s on %s | StartMinigame %s, FinishMinigame sent%s"):format(
-                g.name, diff, sent and "sent" or "FAILED",
-                CFG.AutoSuperTicket and (", SkipMinigameCooldown " .. (skip and "sent" or "FAILED")) or ""))
-            task.wait(0.5)
-        end
+        if CFG[g.key] then on[#on + 1] = g end
     end
-    Bot.mini.note = ran > 0 and ("ran %d minigame(s) on %s"):format(ran, diff) or "no minigame on"
+    if #on == 0 then
+        Bot.mini.note = "no minigame on"
+        if Bot.miniLbl then Bot.miniLbl.Text = "minigames: " .. Bot.mini.note end
+        return 0
+    end
+    local pickIdx = ((Bot.mini.idx or 1) - 1) % #on + 1
+    Bot.mini.idx = pickIdx + 1
+    local g = on[pickIdx]
+    if not Bot.botLive() then return 0 end
+    local sent = fire("StartMinigame", g.name, diff)
+    task.wait(1.5)
+    if dead() then return 0 end
+    fire("FinishMinigame")
+    local skip = false
+    if CFG.AutoSuperTicket then
+        task.wait(0.5)
+        if dead() then return 0 end
+        skip = fire("SkipMinigameCooldown", g.name)
+    end
+    Bot.mini.n = (Bot.mini.n or 0) + 1
+    if not sent or Bot.mini.n % 4 == 1 then
+        log(("minigames: %s on %s | StartMinigame %s, FinishMinigame sent%s"):format(
+            g.name, diff, sent and "sent" or "FAILED",
+            CFG.AutoSuperTicket and (", SkipMinigameCooldown " .. (skip and "sent" or "FAILED")) or ""))
+    end
+    task.wait(0.5)
+    Bot.mini.note = ("ran %s on %s"):format(g.name, diff)
     if Bot.miniLbl then Bot.miniLbl.Text = "minigames: " .. Bot.mini.note end
-    return ran
+    return 1
 end
 
 function Bot.miniCheck()
@@ -10729,7 +10824,7 @@ end
 function Bot.guildProgressText(root)
     if not root then return "window closed" end
     local out = {}
-    for _, d in ipairs(root:GetDescendants()) do
+    for _, d in ipairs(Bot.descOfType(root, "TextLabel")) do
         if d:IsA("TextLabel") then
             local okT, t = pcall(function() return tostring(d.Text or "") end)
             if okT and #t > 0 and #t < 48 and t:find("%d") and t:find("/") then
@@ -10761,20 +10856,38 @@ end
 
 -- The guild window: a PlayerGui child named like "guild", else the
 -- first GuiObject with that name inside one.
-function Bot.guildRoot()
+function Bot.guildRoot(force)
+    -- v166: a found window is kept while it lives; a miss is
+    -- retried at most every 10 s (20 s in the self-test path is
+    -- forced). The deep hunt walks only snapshot entries whose
+    -- name holds "guild", not all of PlayerGui.
+    local hit = Bot._guildRootHit
+    if hit and hit.Parent then return hit end
+    Bot._guildRootHit = nil
+    if not force and os.clock() - (Bot._guildRootAt or -100) < 10 then return nil end
+    Bot._guildRootAt = os.clock()
     for _, d in ipairs(playerGui:GetChildren()) do
-        if tostring(d.Name or ""):lower():find("guild", 1, true) then return d end
+        if tostring(d.Name or ""):lower():find("guild", 1, true) then
+            Bot._guildRootHit = d
+            return d
+        end
     end
-    for _, d in ipairs(playerGui:GetDescendants()) do
+    for _, d in ipairs(Bot.pgFindName("guild", 5)) do
         local name = tostring(d.Name or ""):lower()
         if name == "guild" or name == "guilds" or name == "guildrewards" then
             local p = d
             for _ = 1, 4 do
                 if not p or p == playerGui then break end
-                if p:IsA("ScreenGui") then return p end
+                if p:IsA("ScreenGui") then
+                    Bot._guildRootHit = p
+                    return p
+                end
                 p = p.Parent
             end
-            if p and p ~= playerGui then return p end
+            if p and p ~= playerGui then
+                Bot._guildRootHit = p
+                return p
+            end
         end
     end
     return nil
@@ -10786,8 +10899,9 @@ function Bot.guildClaimButtons()
     local out = {}
     local root = Bot.guildRoot()
     if not root then return out end
-    local list = { root }
-    for _, d in ipairs(root:GetDescendants()) do list[#list + 1] = d end
+    local list = {}
+    if root:IsA("GuiButton") then list[#list + 1] = root end
+    for _, d in ipairs(Bot.descOfType(root, "GuiButton")) do list[#list + 1] = d end
     for _, d in ipairs(list) do
         if d:IsA("GuiButton") then
             local txt = tostring(d.Name or "")
@@ -11523,10 +11637,30 @@ end
 function Bot.shrineReroll(manual)
     local S = Bot.shrine
     local want = tostring(CFG.ShrineTarget or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+    -- v166: scan only the Shrine screens (snapshot name index,
+    -- climbed to their top frame), at most every 10 s unless the
+    -- button was pressed by hand. Was a full PlayerGui walk with
+    -- a GetFullName string build per instance every 2 s.
+    if not manual and os.clock() - (S.scanAt or -100) < 10 then return false end
+    S.scanAt = os.clock()
     local btn = nil
-    for _, d in ipairs(playerGui:GetDescendants()) do
-        if d:IsA("GuiObject") and d.Visible and d:GetFullName():find("Shrine", 1, true) then
-            if d:IsA("TextLabel") and type(d.Text) == "string" and d.Text ~= "" then
+    local roots, seenRoots = {}, {}
+    for _, d in ipairs(Bot.pgFindName("shrine", 5)) do
+        local p, top, guard = d, nil, 0
+        while p and p ~= playerGui and guard < 32 do
+            guard += 1
+            top = p
+            p = p.Parent
+        end
+        if top and not seenRoots[top] then
+            seenRoots[top] = true
+            roots[#roots + 1] = top
+        end
+    end
+    for _, root in ipairs(roots) do
+        if dead() then break end
+        for _, d in ipairs(Bot.descOfType(root, "TextLabel")) do
+            if d.Visible and type(d.Text) == "string" and d.Text ~= "" then
                 local tx = d.Text:gsub("<[^>]->", "")
                 if want ~= "" and tx:lower():find(want, 1, true) then
                     S.note.reroll = "wanted buff shows: " .. tx:sub(1, 40)
@@ -11534,9 +11668,14 @@ function Bot.shrineReroll(manual)
                     return false
                 end
             end
-            if not btn and d:IsA("TextButton") and type(d.Text) == "string"
-                and d.Text:lower():find("reroll", 1, true) and d.AbsoluteSize.X > 8 then
-                btn = d
+        end
+        if not btn then
+            for _, d in ipairs(Bot.descOfType(root, "TextButton")) do
+                if d.Visible and type(d.Text) == "string"
+                    and d.Text:lower():find("reroll", 1, true) and d.AbsoluteSize.X > 8 then
+                    btn = d
+                    break
+                end
             end
         end
     end
@@ -11574,15 +11713,27 @@ function Bot.shrineTick()
         pcall(Bot.shrineDreamer)
     end
     if CFG.AutoShrineReroll and now >= (S.at.reroll or 0) then
-        S.at.reroll = now + 2
+        S.at.reroll = now + 15
         pcall(Bot.shrineReroll)
     end
     local L = Bot.shrineLbls
     if L then
-        L.bubble.Text = "bubble shrine: " .. tostring(S.note.bubble or "not tried")
-        L.ice.Text = "ice shrine: " .. tostring(S.note.ice or "not tried")
-        L.dreamer.Text = "dreamer shrine: " .. tostring(S.note.dreamer or "not tried")
-        L.reroll.Text = "reroll: " .. tostring(S.note.reroll or "not tried")
+        -- v166: write the labels only when the text changes; this
+        -- tick runs on every main-loop pass.
+        local cache = S._lblCache
+        if not cache then cache = {} S._lblCache = cache end
+        local texts = {
+            bubble = "bubble shrine: " .. tostring(S.note.bubble or "not tried"),
+            ice = "ice shrine: " .. tostring(S.note.ice or "not tried"),
+            dreamer = "dreamer shrine: " .. tostring(S.note.dreamer or "not tried"),
+            reroll = "reroll: " .. tostring(S.note.reroll or "not tried"),
+        }
+        for k, t in pairs(texts) do
+            if cache[k] ~= t then
+                cache[k] = t
+                if L[k] then L[k].Text = t end
+            end
+        end
     end
 end
 
@@ -11712,17 +11863,20 @@ local function masteryClickUnlock()
         local ok = pcall(function() VU:ClickButton1(pos) end)
         return ok
     end
-    local icon = nil
-    for _, g in ipairs(playerGui:GetDescendants()) do
-        if g:IsA("TextButton") and g.Visible and g.Name == "Mastery" and g.AbsoluteSize.X > 8 then icon = g break end
-    end
-    for _, g in ipairs(playerGui:GetDescendants()) do
-        if g:IsA("TextButton") and g.Visible and type(g.Text) == "string"
-            and g.Text:find("Unlock for", 1, true) and g.AbsoluteSize.X > 8 then
-            local txt = g.Text
-            if clickBtn(g) then return txt end
+    -- v166: one pass over the snapshot's TextButtons, not two
+    -- full PlayerGui walks.
+    local icon, unlockBtn, unlockTxt = nil, nil, nil
+    for _, g in ipairs(Bot.pgByType("TextButton", 5)) do
+        if g.Visible and g.AbsoluteSize.X > 8 then
+            if not icon and g.Name == "Mastery" then icon = g end
+            if not unlockBtn and type(g.Text) == "string"
+                and g.Text:find("Unlock for", 1, true) then
+                unlockBtn, unlockTxt = g, g.Text
+            end
+            if icon and unlockBtn then break end
         end
     end
+    if unlockBtn and clickBtn(unlockBtn) then return unlockTxt end
     if icon and clickBtn(icon) then return "opened frame" end
     return nil
 end
@@ -12842,7 +12996,7 @@ Bot.claimLoopStart("potions", "YeonPotionLoop", Bot.potionTick, 5)
 Bot.claimLoopStart("shop", "YeonShopLoop", Bot.claimShops, 4)
 -- v156: minigames and the dice roll. miniTick self-checks every
 -- toggle, and the roll has its own 2.5 s gate inside.
-Bot.claimLoopStart("mini", "YeonMiniLoop", Bot.miniTick, 2.5)
+Bot.claimLoopStart("mini", "YeonMiniLoop", Bot.miniTick, 5)
 -- v129: pickups collect on an own fast loop, like Clauded
 -- (0.25 s). The main tick cannot be trusted with this: it
 -- returns early in onboarding and during a chest walk
