@@ -354,6 +354,13 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v164: the key-store gate is now stock-then-drain.
+             The old reserve kept the count at the number, so
+             every key past it spent at once - the chest was
+             visited again and again. Now the chest holds until
+             the bag reaches the trigger number, then drains to
+             0 in one run, then holds again. The same fields and
+             saved values are the trigger; 0 = off, old behaviour.
              v163: guild walk no longer stops at the first
              refused tier. The self-test showed gaps in the
              claimed keys (Guild:4 and Global:5 missing while
@@ -944,8 +951,8 @@ local CFG = {
     KeyObbyEasy   = 0,
     KeyObbyMedium = 0,
     KeyObbyHard   = 0,
-    -- v151: keys to keep in the bag. A chest opens only while the
-    -- count is above this number. 0 = no store.
+    -- v151/v164: stock-up amount. A chest holds while the
+    -- count reaches this number, then drains to 0. 0 = no store.
     StoreGolden   = 0,
     StoreRoyal    = 0,
     StoreSuper    = 0,
@@ -1031,7 +1038,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 163
+local YEON_VERSION = 164
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -2902,15 +2909,15 @@ field(chestPage, "Easy obby keys", CFG.KeyObbyEasy, function(s) local n = tonumb
 field(chestPage, "Medium obby keys", CFG.KeyObbyMedium, function(s) local n = tonumber(s); if n then CFG.KeyObbyMedium = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
 field(chestPage, "Hard obby keys", CFG.KeyObbyHard, function(s) local n = tonumber(s); if n then CFG.KeyObbyHard = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
 spacer(chestPage, 2)
-caption(chestPage, "KEYS TO KEEP (open only above this; 0 = off)")
-field(chestPage, "Golden keys to keep", CFG.StoreGolden, function(s) local n = tonumber(s); if n then CFG.StoreGolden = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
-field(chestPage, "Royal keys to keep", CFG.StoreRoyal, function(s) local n = tonumber(s); if n then CFG.StoreRoyal = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
-field(chestPage, "Super keys to keep", CFG.StoreSuper, function(s) local n = tonumber(s); if n then CFG.StoreSuper = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
-field(chestPage, "Dice keys to keep", CFG.StoreDice, function(s) local n = tonumber(s); if n then CFG.StoreDice = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
-field(chestPage, "Season keys to keep", CFG.StoreSeason, function(s) local n = tonumber(s); if n then CFG.StoreSeason = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
-field(chestPage, "Easy obby keys to keep", CFG.StoreObbyEasy, function(s) local n = tonumber(s); if n then CFG.StoreObbyEasy = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
-field(chestPage, "Medium obby keys to keep", CFG.StoreObbyMedium, function(s) local n = tonumber(s); if n then CFG.StoreObbyMedium = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
-field(chestPage, "Hard obby keys to keep", CFG.StoreObbyHard, function(s) local n = tonumber(s); if n then CFG.StoreObbyHard = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+caption(chestPage, "STOCK UP THEN DRAIN (hold to this many, then drain to 0; 0 = off)")
+field(chestPage, "Golden stock trigger", CFG.StoreGolden, function(s) local n = tonumber(s); if n then CFG.StoreGolden = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Royal stock trigger", CFG.StoreRoyal, function(s) local n = tonumber(s); if n then CFG.StoreRoyal = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Super stock trigger", CFG.StoreSuper, function(s) local n = tonumber(s); if n then CFG.StoreSuper = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Dice stock trigger", CFG.StoreDice, function(s) local n = tonumber(s); if n then CFG.StoreDice = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Season stock trigger", CFG.StoreSeason, function(s) local n = tonumber(s); if n then CFG.StoreSeason = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Easy obby stock trigger", CFG.StoreObbyEasy, function(s) local n = tonumber(s); if n then CFG.StoreObbyEasy = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Medium obby stock trigger", CFG.StoreObbyMedium, function(s) local n = tonumber(s); if n then CFG.StoreObbyMedium = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Hard obby stock trigger", CFG.StoreObbyHard, function(s) local n = tonumber(s); if n then CFG.StoreObbyHard = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
 chestNowBtn = button(chestPage, "CHECK CHESTS NOW", COL.btn, function()
     if dead() then return end
     Bot.chestCheck()
@@ -8643,6 +8650,7 @@ Bot.chests.tries = Bot.chests.tries or {}
 Bot.chests.keySeen = Bot.chests.keySeen or {}
 Bot.chests.confirming = Bot.chests.confirming or {}
 Bot.chests.multiTried = Bot.chests.multiTried or {}
+Bot.chests.draining = Bot.chests.draining or {}
 Bot.chests.rate = Bot.chests.rate or {}
 -- v134: Infinity Chest is paid VIP access (game pass
 -- 1110079647, "50% OFF VIP"). The pass is checked once at
@@ -9617,9 +9625,12 @@ function Bot.claimChests()
         local ktag = CHEST_TAG[c.cfg]
         local store = (ktag and CFG["Store" .. ktag]) or 0
         local limit = CFG.KeyNoLimit and 9999 or (CFG[c.cfg] or 0)
-        -- v151: the store count is the gate. The chest waits while
-        -- the bag holds that many keys or fewer, then opens and keeps
-        -- them. A store set makes a 0 spend cap mean "no cap".
+        -- v164: stock-then-drain. While holding, the chest
+        -- waits until the bag reaches the trigger, then the
+        -- drain flag latches and the pass spends to 0 (still
+        -- under the spend cap once keys pass the trigger).
+        -- A store set makes a 0 spend cap mean "no cap" once
+        -- the drain starts.
         if store > 0 and limit <= 0 then limit = 9999 end
         -- Rift chests (Golden/Royal/Super/Dice) send only when that
         -- rift is actually spawned in this world. Season/Obby
@@ -9630,16 +9641,29 @@ function Bot.claimChests()
             and (not riftGated or (riftHere and riftHere[c.name])) then
             if not Bot.botLive() then return end
             local have, fname = chestKeyCount(c)
+            local draining = false
+            if type(have) == "number" then
+                draining = Bot.chests.draining[c.name] == true
+                if store <= 0 then
+                    draining = false Bot.chests.draining[c.name] = nil
+                elseif draining and have <= 0 then
+                    draining = false Bot.chests.draining[c.name] = nil
+                elseif not draining and have >= store then
+                    draining = true
+                    Bot.chests.draining[c.name] = true
+                    log(("chest %s: stocked %d keys (>= %d trigger) - draining to 0"):format(c.name, have, store))
+                end
+            end
             if have == nil then
                 if not Bot.chests.keySeen[c.cfg] then
                     Bot.chests.keySeen[c.cfg] = true
                     log(("chest key field unknown for %s - check the diag line above"):format(c.name))
                 end
-            elseif have <= store then
+            elseif not draining and have <= store then
                 if not Bot.chests.keySeen[c.cfg] then
                     Bot.chests.keySeen[c.cfg] = true
                     if store > 0 then
-                        log(("chest %s: storing keys %d/%d in %s - opens above %d"):format(
+                        log(("chest %s: holding keys %d/%d in %s - drains at %d"):format(
                             c.name, have, store, fname or "?", store))
                     else
                         log(("chest %s: 0 keys in %s - skipping"):format(c.name, fname or "?"))
@@ -9647,7 +9671,7 @@ function Bot.claimChests()
                 end
             else
                 Bot.chests.keySeen[c.cfg] = nil
-                local spendCap = math.min(limit, have - store, c.burst)
+                local spendCap = math.min(limit, draining and have or (have - store), c.burst)
                 local isObby = (c.cfg == "KeyObbyEasy" or c.cfg == "KeyObbyMedium"
                     or c.cfg == "KeyObbyHard")
                 -- Rift chests have their own remote (v72). Studio
@@ -9714,12 +9738,12 @@ function Bot.claimChests()
                     fastSkip = true
                     -- Multi probe: one multi=true send, only when the
                     -- hard cap is 2 keys, once per chest per session.
-                    local capNow = math.min(limit, have)
+                    local capNow = math.min(limit, draining and have or (have - store))
                     if capNow == 2 and not Bot.chests.multiTried[c.name] then
                         Bot.chests.multiTried[c.name] = true
                         opened = Bot.chestRiftBurst(c, 2, true)
                     else
-                        local fastCap = math.min(limit, have, 20)
+                        local fastCap = math.min(limit, draining and have or (have - store), 20)
                         if fastCap < 1 then fastCap = 1 end
                         opened = Bot.chestRiftBurst(c, fastCap)
                     end
@@ -9926,6 +9950,10 @@ function Bot.claimChests()
                     -- No spend at all: park it, so the walks stop.
                     waitNext = (opened > 0 and keysBefore > 0) and 3 or 60
                 end
+                if draining and type(keysBefore) == "number" and keysBefore <= 0 then
+                    Bot.chests.draining[c.name] = nil
+                    log(("chest %s: drained to 0 keys - holding again until %d"):format(c.name, store))
+                end
                 Bot.chests.nextAt[c.name] = os.clock() + waitNext
                 if opened > 0 then
                     local rateTxt = isRiftChest and (" | " .. chestRateText(c)) or ""
@@ -9953,7 +9981,8 @@ function Bot.chestLine()
     for _, c in ipairs(CHEST_KEY) do
         local have, fname = chestKeyCount(c)
         local st = (CHEST_TAG[c.cfg] and CFG["Store" .. CHEST_TAG[c.cfg]]) or 0
-        krows[#krows + 1] = ("%s: keys %s | spend cap %s | store %s"):format(
+        local drn = (st > 0 and Bot.chests.draining and Bot.chests.draining[c.name]) and " | DRAINING to 0" or ""
+        krows[#krows + 1] = ("%s: keys %s | spend cap %s | stock trigger %s%s"):format(
             c.name, have == nil and "?" or tostring(have),
             CFG.KeyNoLimit and "no limit" or tostring(CFG[c.cfg] or 0), tostring(st))
     end
