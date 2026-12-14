@@ -354,6 +354,14 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v148: Gem Genie quests run on the hatch loop, in this
+             order: rift jump first, then the genie quest, then the
+             chosen egg. The quest text is read from the game's own
+             Genie window, so no quest list is typed. A "hatch a
+             <rarity> pet" quest keeps the chosen egg only when its
+             pool lists that rarity; otherwise it hatches the
+             Infinity egg and restores the pick when the quest ends.
+             The load banner is gone; only a real load error shows.
              v147: the picture header stays off in this game.
              EditableImage is a game setting the owner must turn
              on, so the art code is quiet now: no picture banner,
@@ -777,10 +785,6 @@ function YBanner.show(title, msg, hold, okFlag)
         end
     end)
 end
-function YBanner.ok()
-    YBanner.show("YeonINFINITY v147 loaded. Tap Y or press G.",
-        "Picture header drawn behind the title. Tap X to close.", 5, true)
-end
 local _yeonOk, _yeonErr = pcall(function()
 
 local Players = game:GetService("Players")
@@ -914,7 +918,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 147
+local YEON_VERSION = 148
 
 local Bot = { running = false, LightingSvc = game:GetService("Lighting"), RunSvc = game:GetService("RunService"), given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1392,7 +1396,7 @@ end
 if playerGui then
     gui.Parent = playerGui
 else
-    YBanner.show("YEON LOAD ERROR v141", "PlayerGui not found, panel has no parent.")
+    YBanner.show("YEON LOAD ERROR v" .. tostring(YEON_VERSION), "PlayerGui not found, panel has no parent.")
     return
 end
 -- Kill the previous load's UI. Without this every update click leaves one
@@ -7010,6 +7014,181 @@ local function hatch(egg, eggName)
     return false, "no hatch"
 end
 
+--------------------------------------------------------------------- gem genie
+-- v148: Gem Genie quests. Order on the hatch loop:
+-- 1. rifts (above), 2. the genie quest, 3. the chosen egg.
+-- The quest is read from the game's own Genie window, so no quest
+-- list is typed here. The text picks the action: blow, collect,
+-- hatch, or hatch a pet of one rarity. A rarity quest keeps the
+-- chosen egg only when that egg's pool lists the rarity;
+-- otherwise it hatches the Infinity egg, and the pick comes back
+-- when the quest is done.
+do
+    local RARITIES = { "common", "uncommon", "rare", "epic", "legendary",
+        "mythical", "exotic", "divine", "ancient", "secret", "godly", "celestial" }
+    Bot.genie = { at = 0, quest = nil, why = "not read yet", sig = "",
+        eggBack = nil, openTried = 0 }
+
+    local function genieLines()
+        local out = {}
+        for _, d in ipairs(playerGui:GetDescendants()) do
+            if d:IsA("TextLabel") and d.Visible then
+                local okF, fn = pcall(function() return d:GetFullName() end)
+                if okF and type(fn) == "string" and fn:lower():find("genie", 1, true) then
+                    local t = tostring(d.Text or "")
+                    if t ~= "" then out[#out + 1] = t end
+                end
+            end
+        end
+        return out
+    end
+
+    -- One press of a Genie button so the window builds its quest
+    -- text. Only when nothing at all was readable.
+    local function genieTryOpen()
+        if os.clock() - (Bot.genie.openTried or 0) < 25 then return false end
+        Bot.genie.openTried = os.clock()
+        if type(getconnections) ~= "function" then return false end
+        for _, d in ipairs(playerGui:GetDescendants()) do
+            if d:IsA("GuiButton") then
+                local okF, fn = pcall(function() return d:GetFullName() end)
+                if okF and type(fn) == "string" and fn:lower():find("genie", 1, true) then
+                    for _, sig in ipairs({ d.Activated, d.MouseButton1Click, d.MouseButton1Down }) do
+                        local okC, conns = pcall(getconnections, sig)
+                        for _, c in ipairs(okC and conns or {}) do pcall(function() c:Fire() end) end
+                    end
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    local function parseGenie(lines)
+        local best
+        for _, t in ipairs(lines) do
+            local low = t:lower()
+            local hit = low:find("blow", 1, true) or low:find("bubble", 1, true)
+                or low:find("collect", 1, true) or low:find("hatch", 1, true)
+            if hit then
+                local have, need = t:match("([%d,]+)%s*/%s*([%d,]+)")
+                local q = { text = t, kind = nil, rarity = nil }
+                if have then q.have = tonumber((have:gsub(",", ""))) end
+                if need then q.need = tonumber((need:gsub(",", ""))) end
+                q.done = low:find("completed", 1, true) ~= nil
+                    or (q.have ~= nil and q.need ~= nil and q.have >= q.need) or false
+                if low:find("blow", 1, true) or low:find("bubble", 1, true) then
+                    q.kind = "bubbles"
+                elseif low:find("coin", 1, true) then
+                    q.kind = "coins"
+                elseif low:find("hatch", 1, true) then
+                    q.kind = "hatch"
+                    for _, r in ipairs(RARITIES) do
+                        if low:find(r, 1, true) then q.kind, q.rarity = "rarity", r break end
+                    end
+                end
+                if q.kind and (not best or (best.done and not q.done)) then best = q end
+            end
+        end
+        return best
+    end
+
+    function Bot.genieRead()
+        local now = os.clock()
+        if now - (Bot.genie.at or 0) < 2 then return Bot.genie.quest end
+        Bot.genie.at = now
+        local lines = genieLines()
+        local q = parseGenie(lines)
+        if not q then
+            if #lines == 0 then genieTryOpen() end
+            Bot.genie.why = "no Genie quest text yet"
+        else
+            Bot.genie.why = q.text
+        end
+        local sig = q and (tostring(q.kind) .. "|" .. tostring(q.rarity) .. "|" .. tostring(q.text)) or "none"
+        if sig ~= Bot.genie.sig then
+            Bot.genie.sig = sig
+            if q then
+                log(("gem genie quest: [%s] %s"):format(tostring(q.kind), tostring(q.text)))
+            else
+                log("gem genie: no quest text found (open the Genie window once)")
+            end
+        end
+        Bot.genie.quest = q
+        return q
+    end
+
+    function Bot.genieAct(q)
+        if not q then return false end
+        if q.kind == "bubbles" or q.kind == "coins" then
+            local d = playerData()
+            local bubbles = d and tonumber(d.Bubble and d.Bubble.Amount) or 0
+            local cap = bubbleCap() or 100
+            if bubbles >= math.max(1, cap * 0.85) then
+                pcall(sellAtBest)
+            else
+                pcall(fire, "BlowBubble")
+            end
+            return true
+        end
+        return false
+    end
+
+    function Bot.genieInfinityEgg()
+        local ok, defs = pcall(function() return require(RS.Shared.Data.Eggs) end)
+        if ok and type(defs) == "table" then
+            for name in pairs(defs) do
+                if type(name) == "string" and name:lower():find("infinity", 1, true) then
+                    return name
+                end
+            end
+        end
+        return "Infinity Egg"
+    end
+
+    -- true: the egg pool lists that rarity. false: it does not.
+    -- nil: the pool shape was not readable.
+    function Bot.genieEggHas(eggName, rarity)
+        if type(eggName) ~= "string" or type(rarity) ~= "string" then return nil end
+        local ok, defs = pcall(function() return require(RS.Shared.Data.Eggs) end)
+        if not ok or type(defs) ~= "table" or type(defs[eggName]) ~= "table" then return nil end
+        local okP, pets = pcall(function() return require(RS.Shared.Data.Pets) end)
+        if not okP or type(pets) ~= "table" then return nil end
+        local def = defs[eggName]
+        local read = 0
+        for _, field in ipairs({ "Pets", "Pool", "Drops", "Chances", "Rarities", "PetsPool" }) do
+            local list = def[field]
+            if type(list) == "table" then
+                read += 1
+                for k, e in pairs(list) do
+                    local petName = type(k) == "string" and k or nil
+                    if not petName then
+                        if type(e) == "string" then
+                            petName = e
+                        elseif type(e) == "table" then
+                            petName = e.Pet or e.Name or (type(e[1]) == "string" and e[1]) or nil
+                        end
+                    end
+                    if type(petName) == "string" and type(pets[petName]) == "table" then
+                        local r = pets[petName].Rarity
+                        if type(r) == "string" and r:lower() == rarity then return true end
+                    end
+                end
+            end
+        end
+        if read > 0 then return false end
+        return nil
+    end
+
+    -- The egg a rarity quest hatches: the chosen one when its pool
+    -- lists the rarity, otherwise the Infinity egg.
+    function Bot.genieTargetEgg(rarity)
+        if type(rarity) ~= "string" then return nil end
+        if Bot.genieEggHas(CFG.EggName, rarity) == true then return CFG.EggName end
+        return Bot.genieInfinityEgg()
+    end
+end
+
 local function hatchLoopStep()
     Bot.jobGen = Bot.gen
     if not CFG.Hatch then
@@ -7069,6 +7248,58 @@ local function hatchLoopStep()
             end
         else
             if eggLbl then eggLbl.Text = "egg: scanning rifts... none picked active" end
+        end
+    end
+    -- v148 gem genie: second priority after rifts. The quest action
+    -- runs here, in the hatch loop, so egg hatching never stalls it.
+    do
+        local okQ, q = pcall(Bot.genieRead)
+        if okQ then
+            local rarityQuest = q ~= nil and q.kind == "rarity" and not q.done
+            if not rarityQuest and Bot.genie.eggBack then
+                local back = Bot.genie.eggBack
+                Bot.genie.eggBack = nil
+                CFG.EggName = back
+                EggLive.at = 0
+                if Bot.hatchState then
+                    Bot.hatchState.travelParkEgg, Bot.hatchState.travelFailN, Bot.hatchState.travelAt = back, 0, 0
+                end
+                log("gem genie: quest done, egg back to " .. tostring(back))
+                if Bot.eggPickRefresh then pcall(Bot.eggPickRefresh) end
+            end
+            if q and not q.done and (q.kind == "bubbles" or q.kind == "coins") then
+                -- Guard: a quest whose text never changes and that
+                -- shows no numbers could sit here forever. After
+                -- 180 s on one quest, the egg work gets the loop
+                -- back until the quest text changes.
+                local sig = tostring(Bot.genie.sig)
+                if Bot.genie.actSig ~= sig then
+                    Bot.genie.actSig, Bot.genie.actAt = sig, os.clock()
+                end
+                if os.clock() - (Bot.genie.actAt or 0) > 180 then
+                    if eggLbl then eggLbl.Text = "egg: gem genie " .. tostring(q.kind) .. " (stuck, egg work resumes)" end
+                else
+                    hatchHoldTap("genie quest", 8)
+                    pcall(Bot.genieAct, q)
+                    hatchHoldRelease("genie quest")
+                    if eggLbl then eggLbl.Text = "egg: gem genie " .. tostring(q.kind) end
+                    return 0.35
+                end
+            elseif rarityQuest then
+                local target = nil
+                pcall(function() target = Bot.genieTargetEgg(q.rarity) end)
+                if target and target ~= CFG.EggName then
+                    if not Bot.genie.eggBack then Bot.genie.eggBack = CFG.EggName end
+                    CFG.EggName = target
+                    EggLive.at = 0
+                    if Bot.hatchState then
+                        Bot.hatchState.travelParkEgg, Bot.hatchState.travelFailN, Bot.hatchState.travelAt = target, 0, 0
+                    end
+                    if eggLbl then eggLbl.Text = "egg: gem genie " .. tostring(q.rarity) .. " on " .. target end
+                    log(("gem genie: %s quest - hatching %s until it is done"):format(tostring(q.rarity), target))
+                    if Bot.eggPickRefresh then pcall(Bot.eggPickRefresh) end
+                end
+            end
         end
     end
     -- v94: main-loop hold. While gifts, chests, challenges,
@@ -11212,6 +11443,5 @@ task.spawn(function()
         if not dead() and Bot.passPageSeen and Bot.passPageSeen() then pcall(passLine) end
     end
 end)
-pcall(YBanner.ok)
 end)
 if not _yeonOk then YBanner.show("YEON LOAD ERROR v" .. tostring(YEON_VERSION), tostring(_yeonErr)) end
