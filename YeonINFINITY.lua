@@ -354,6 +354,12 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v153: the shop pass checks before it sends. Slots the
+             data marks as bought and slots the wallet cannot cover
+             are skipped. With no slot picks it sends Buy all once
+             (BuyShopItem(id, nil, true)), compares stock and wallet,
+             and only on a refusal sends Buy once per slot
+             (BuyShopItem(id, slot, false)).
              v152: Shops tab. Copies the reference shop logic:
              BuyShopItem(shopId, slot, false) for the world shops,
              GumShopPurchase(item) for gum flavors and storage. The
@@ -963,7 +969,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 152
+local YEON_VERSION = 153
 
 local Bot = { running = false, LightingSvc = game:GetService("Lighting"), RunSvc = game:GetService("RunService"), given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -2797,7 +2803,7 @@ shopNowBtn = button(shopPage, "CHECK SHOPS NOW", COL.btn, function()
 end)
 spacer(shopPage, 2)
 caption(shopPage, "NOTES")
-infoLabel(shopPage, "World shops send BuyShopItem(shopId, slot, false). Gum sends GumShopPurchase(item). A shop buys once a minute and the server refuses a slot already sold out.", 88)
+infoLabel(shopPage, "v153: with no slot picks the pass sends Buy all once, then Buy once per slot only if the stock and wallet did not move. Slots the data marks as bought, and slots your wallet cannot cover, are skipped. Gum sends GumShopPurchase(item). One pass a minute.", 88)
 
 --------------------------------------------------------------------- mastery tab
 -- v83: auto mastery. The remote takes one tree name (spy proof), so
@@ -10294,6 +10300,169 @@ function Bot.shopPicks()
     return set
 end
 
+
+-- Item list with price and currency when Shared.Data.Shops names them.
+function Bot.shopItems(id, n)
+    local t = Bot.shopModule()
+    local shop = type(t) == "table" and t[id] or nil
+    local items = type(shop) == "table" and (shop.Items or shop.Stock or shop) or nil
+    if type(items) ~= "table" then return nil end
+    local out = {}
+    for i = 1, n do
+        local it = items[i]
+        if type(it) == "string" then it = { Name = it } end
+        out[i] = type(it) == "table" and it or nil
+    end
+    return out
+end
+
+-- Price of one shop item: amount plus currency name, or nil, nil.
+-- Shapes seen in game data: Price=n, Cost=n, Cost={Coins=n}.
+function Bot.shopPrice(it)
+    if type(it) ~= "table" then return nil, nil end
+    local cur = it.Currency or it.CurrencyName or nil
+    local amt = tonumber(it.Price) or tonumber(it.Cost) or tonumber(it.PriceAmount)
+    local tbl = type(it.Cost) == "table" and it.Cost or (type(it.Price) == "table" and it.Price or nil)
+    if not amt and tbl then
+        for k, v in pairs(tbl) do
+            if type(k) == "string" and type(v) == "number" then
+                cur = cur or k
+                amt = amt or v
+            end
+        end
+    end
+    return amt, (type(cur) == "string" and cur or nil)
+end
+
+-- Currency amount from player data. Plain fields first (Coins, Gems,
+-- Tickets), then a Currencies table, then Powerups (Shards, elixirs).
+function Bot.shopWallet(cur)
+    local d = playerData()
+    if type(d) ~= "table" then return nil end
+    cur = tostring(cur or "Coins")
+    if type(d[cur]) == "number" then return d[cur] end
+    for _, tbl in ipairs({ d.Currencies, d.Balances, d.Powerups }) do
+        if type(tbl) == "table" then
+            if type(tbl[cur]) == "number" then return tbl[cur] end
+            for k, v in pairs(tbl) do
+                if type(k) == "string" and k:lower() == cur:lower() and type(v) == "number" then
+                    return v
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- true / false / nil (nil = price or wallet unknown, so do not skip)
+function Bot.shopCanAfford(amt, cur)
+    if type(amt) ~= "number" or amt <= 0 then return nil end
+    local w = Bot.shopWallet(cur)
+    if type(w) ~= "number" then return nil end
+    return w >= amt
+end
+
+local SHOP_CURRENCIES = { "Coins", "Gems", "Tickets", "Pearls", "CandyCanes", "Candycanes" }
+
+-- Slots the data says are bought. Reads a per-slot table under
+-- Shops.<id> (or Shops.<id>.<state>): a truthy value or a number > 0
+-- means bought. nil means the shape is not there, so no slot is cut.
+local function slotSet(t)
+    if type(t) ~= "table" then return nil end
+    local set, any = {}, false
+    for k, v in pairs(t) do
+        local i = nil
+        if type(k) == "number" then i = math.floor(k)
+        elseif type(k) == "string" and k:match("^%d+$") then i = tonumber(k) end
+        if i and i >= 1 and i <= 60 then
+            any = true
+            if v == true or (type(v) == "number" and v > 0) or type(v) == "table" then set[i] = v end
+        end
+    end
+    return any and set or nil
+end
+
+function Bot.shopBoughtSet(id)
+    local d = playerData()
+    if type(d) ~= "table" then return nil end
+    local src = nil
+    for _, name in ipairs({ "Shops", "ShopData", "ShopStock", "ShopBought" }) do
+        if type(d[name]) == "table" then src = d[name] break end
+    end
+    if not src then return nil end
+    local out, found = {}, false
+    local function take(t)
+        local s = slotSet(t)
+        if s then
+            for i, v in pairs(s) do out[i] = v found = true end
+            return true
+        end
+        return false
+    end
+    local node = src[id]
+    if type(node) == "table" then
+        if not take(node) then
+            for _, key in ipairs({ "Bought", "Sold", "Claimed", "Stock", "Slots" }) do
+                if type(node[key]) == "table" then take(node[key]) end
+            end
+        end
+    elseif type(src) == "table" then
+        for _, v in pairs(src) do
+            if type(v) == "table" and v.Id == id then take(v) end
+        end
+    end
+    return found and out or nil
+end
+
+-- Stock and wallet state for one shop, for the before/after compare.
+function Bot.shopSnap(id)
+    local snap = { w = {}, bought = nil }
+    for _, cur in ipairs(SHOP_CURRENCIES) do
+        snap.w[cur] = Bot.shopWallet(cur)
+    end
+    local b = Bot.shopBoughtSet(id)
+    if b then
+        local n = 0
+        for _ in pairs(b) do n += 1 end
+        snap.bought = n
+    end
+    return snap
+end
+
+function Bot.shopSnapDiff(a, b)
+    if a.bought ~= nil and b.bought ~= nil and a.bought ~= b.bought then
+        return ("stock %d -> %d"):format(a.bought, b.bought)
+    end
+    for cur, v in pairs(a.w) do
+        local w2 = b.w[cur]
+        if type(v) == "number" and type(w2) == "number" and v ~= w2 then
+            return ("%s %s -> %s"):format(cur, fmtNum(v), fmtNum(w2))
+        end
+    end
+    return nil
+end
+
+-- Buy all. BuyShopItem's 4th argument is the window's second button
+-- (reference note: true = other button). Two shapes are tried once,
+-- then the one that fired is used from then on.
+function Bot.shopBuyAll(id)
+    if Bot.shop.allShape == false then return nil end
+    local shapes = {
+        function() return fire("BuyShopItem", id, nil, true) end,
+        function() return fire("BuyShopItem", id, 0, true) end,
+    }
+    if Bot.shop.allShape then
+        if shapes[Bot.shop.allShape]() then return Bot.shop.allShape end
+        Bot.shop.allShape = false
+        return nil
+    end
+    for i, fn in ipairs(shapes) do
+        if fn() then Bot.shop.allShape = i return i end
+    end
+    Bot.shop.allShape = false
+    return nil
+end
+
 -- Item names for the gum shop: Shared.Data.Flavors / Shared.Data.Gum.
 -- The reference fires every name and lets the server refuse owned or
 -- unaffordable ones, so the list only needs to be complete.
@@ -10328,23 +10497,67 @@ function Bot.claimShops(force)
     if dead() then return 0 end
     local picks = Bot.shopPicks()
     local anyPick = next(picks) ~= nil
-    local sent, parts, missing = 0, {}, {}
+    local sent, parts, via = 0, {}, {}
     for _, def in ipairs(SHOP_DEFS) do
         if CFG[def.key] then
-            local known = Bot.shopModule() ~= nil and (Bot.shopModule()[def.id] ~= nil)
-            if Bot.shopModule() ~= nil and not known then
-                missing[#missing + 1] = def.id
-            end
-            local n = 0
+            local bought = Bot.shopBoughtSet(def.id)
+            local items = Bot.shopItems(def.id, def.stock)
+            local targets, skipBought, skipDear = {}, 0, 0
             for i = 1, def.stock do
-                if not Bot.botLive() then break end
-                if not anyPick or picks[i] then
-                    local okS = fire("BuyShopItem", def.id, i, false)
-                    if okS then sent += 1 n += 1 end
-                    task.wait(0.35)
+                if (not anyPick) or picks[i] then
+                    if bought and bought[i] then
+                        skipBought += 1
+                    else
+                        local it = items and items[i] or nil
+                        local amt, cur = Bot.shopPrice(it)
+                        if Bot.shopCanAfford(amt, cur) == false then
+                            skipDear += 1
+                        else
+                            targets[#targets + 1] = { slot = i, amt = amt, cur = cur }
+                        end
+                    end
                 end
             end
-            parts[#parts + 1] = ("%s %d/%d"):format(def.label, n, def.stock)
+            if #targets > 0 then
+                local how, boughtAll = nil, false
+                -- Buy all only when every slot is fair game: with slot
+                -- picks it would buy what was not picked.
+                if not anyPick then
+                    local before = Bot.shopSnap(def.id)
+                    if Bot.shopBuyAll(def.id) then
+                        task.wait(1.0)
+                        local change = Bot.shopSnapDiff(before, Bot.shopSnap(def.id))
+                        if change then
+                            boughtAll = true
+                            sent += 1
+                            how = "buy all ok (" .. change .. ")"
+                        else
+                            how = "buy all refused"
+                        end
+                    else
+                        how = "buy all not available"
+                    end
+                end
+                if not boughtAll then
+                    local n = 0
+                    for _, t in ipairs(targets) do
+                        if not Bot.botLive() then break end
+                        if Bot.shopCanAfford(t.amt, t.cur) == false then
+                            skipDear += 1
+                        else
+                            if fire("BuyShopItem", def.id, t.slot, false) then n += 1 end
+                            task.wait(0.35)
+                        end
+                    end
+                    sent += n
+                    how = (how and (how .. ", ") or "") .. ("buy once x" .. n)
+                end
+                via[#via + 1] = def.label .. ": " .. tostring(how)
+            end
+            parts[#parts + 1] = ("%s %d target(s)%s%s"):format(
+                def.label, #targets,
+                skipBought > 0 and (" | " .. skipBought .. " bought") or "",
+                skipDear > 0 and (" | " .. skipDear .. " too dear") or "")
         end
     end
     -- Gum shop: flavors and storage, one send per item name.
@@ -10371,11 +10584,9 @@ function Bot.claimShops(force)
     if Bot.shopLbl then
         Bot.shopLbl.Text = ("shops: %d send(s) this pass | %s"):format(sent, txt)
     end
-    if #missing > 0 then
-        log("shop: ids not in Shared.Data.Shops: " .. table.concat(missing, ", ") .. " (sent anyway)")
-    end
     log(("shops: %d send(s) | slots %s | %s"):format(
         sent, anyPick and tostring(CFG.ShopPicks) or "all", txt))
+    if #via > 0 then log("shops: " .. table.concat(via, " ; ")) end
     return sent
 end
 
@@ -10390,9 +10601,29 @@ function Bot.shopCheck()
     else
         log("shop: Shared.Data.Shops not readable - ids used from the reference spies")
     end
+    for cur in pairs({ Coins = true, Gems = true, Tickets = true, Pearls = true }) do
+        local w = Bot.shopWallet(cur)
+        log(("shop wallet %s: %s"):format(cur, w == nil and "not found in data" or fmtNum(w)))
+    end
     for _, def in ipairs(SHOP_DEFS) do
-        log(("shop %s (%s): %s"):format(def.label, def.id,
-            table.concat(Bot.shopSlots(def.id, def.stock), ", ")))
+        local bought = Bot.shopBoughtSet(def.id)
+        local nBought = 0
+        if bought then for _ in pairs(bought) do nBought += 1 end end
+        local items = Bot.shopItems(def.id, def.stock)
+        local lines = {}
+        for i = 1, def.stock do
+            local it = items and items[i] or nil
+            local amt, cur = Bot.shopPrice(it)
+            local afford = Bot.shopCanAfford(amt, cur)
+            lines[#lines + 1] = ("%d%s %s%s"):format(
+                i,
+                type(it) == "table" and type(it.Name) == "string" and (": " .. tostring(it.Name)) or "",
+                amt and (fmtNum(amt) .. " " .. tostring(cur or "?")) or "price ?",
+                bought and bought[i] and " BOUGHT" or (afford == false and " TOO DEAR" or ""))
+        end
+        log(("shop %s (%s): %s | %s"):format(def.label, def.id,
+            bought and (nBought .. " bought in data") or "no bought data",
+            table.concat(lines, ", ")))
     end
     local sent = Bot.claimShops(true)
     log("shop check: " .. tostring(sent) .. " send(s)")
