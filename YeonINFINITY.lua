@@ -354,6 +354,23 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v170: guild claim sends check first. The remote
+             walk sent every unclaimed tier 1..50 on both
+             tracks each pass, so refused sends raised the
+             "not unlocked yet" popup (long-standing gaps like
+             Guild:4 / Global:5 come before ready tiers, so a
+             stop-at-first-refusal walk broke claims in v162).
+             Now a refused tier is remembered for this season
+             and skipped, and a track whose refused set passes
+             the highest unclaimed tier sends nothing until
+             its refused set is touched (claims grow, drive
+             text changes, or a window Claim button lands).
+             A ready tier above a refused one still sends once
+             per pass. The window-button pass is unchanged.
+             No in-game ready formula exists in our files (the
+             saved place has no readable guild code), so the
+             check is this proven-refusal memory, not a guess
+             at the drive numbers.
              v169: dead Bot._riftAutoSaved removed (the v168
              RiftAutoMig mark does the work alone; migration
              logic unchanged). The fresh-consent force-off
@@ -1108,7 +1125,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 169
+local YEON_VERSION = 170
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -3605,6 +3622,36 @@ local function selfTestReport()
             line("guild data", "NO Guild table in player data")
         end
         line("guild sends", "via fire(GuildClaimReward, track, tier)")
+        line("guild data keys", (function()
+            local ks = {}
+            if type(g) == "table" then
+                for k, v in pairs(g) do
+                    local vt = type(v)
+                    if vt == "table" then
+                        local n = 0
+                        for _ in pairs(v) do n += 1 end
+                        ks[#ks + 1] = tostring(k) .. "={" .. n .. "}"
+                    else
+                        ks[#ks + 1] = tostring(k) .. "=" .. tostring(v)
+                    end
+                end
+            end
+            table.sort(ks)
+            return #ks > 0 and table.concat(ks, " | ") or "none"
+        end)())
+        line("guild refused memory", (function()
+                local rm = Bot._guildRefused
+                if type(rm) ~= "table" then return "none" end
+                local parts = {}
+                for tr, s in pairs(rm) do
+                    local list = {}
+                    for t in pairs(s) do list[#list + 1] = t end
+                    table.sort(list)
+                    parts[#parts + 1] = tr .. ":[" .. table.concat(list, ",") .. "]"
+                end
+                table.sort(parts)
+                return #parts > 0 and table.concat(parts, " ") or "none"
+            end)())
     end
     L[#L + 1] = "----- remotes -----"
     line("remote event", remoteEvent and "ok" or "NOT FOUND")
@@ -11081,7 +11128,7 @@ function Bot.claimGuild(force)
         end
         return 0
     end
-    Bot.guildAt = now + 60
+    Bot.guildAt = now + 30
     local root = Bot.guildRoot()
     local drive = Bot.guildProgressText(root)
     local _, season, claims = guildClaimsOf(d)
@@ -11109,34 +11156,67 @@ function Bot.claimGuild(force)
             claims = c1
         end
     end
+    -- v170: check before sending. A tier refused by the server
+    -- is remembered for this season (Bot._guildRefused) and not
+    -- sent again, so the "not unlocked yet" popup stops. The
+    -- walk still does not stop at a refusal (v163 gaps: ready
+    -- tiers sit above refused ones), but every tier in the
+    -- refused set is skipped silently. Once the refused set of
+    -- a track covers every unclaimed tier up to its highest
+    -- refused tier, that track sends nothing this pass; the
+    -- set is touched again when claims grow, when the window
+    -- drive text changes, or when a window button lands, so a
+    -- tier that unlocks mid-session is still reached.
     local set = Bot.guildClaimSet(claims)
-    local landed, refused = 0, 0
+    local seasonKey = tostring(season or "?")
+    if Bot._guildRefusedSeason ~= seasonKey then
+        Bot._guildRefusedSeason = seasonKey
+        Bot._guildRefused = { Guild = {}, Global = {} }
+        Bot._guildRefusedClaims = before
+        Bot._guildRefusedDrive = drive
+    end
+    if type(Bot._guildRefused) ~= "table" then Bot._guildRefused = { Guild = {}, Global = {} } end
+    if type(Bot._guildRefused.Guild) ~= "table" then Bot._guildRefused.Guild = {} end
+    if type(Bot._guildRefused.Global) ~= "table" then Bot._guildRefused.Global = {} end
+    if before ~= (Bot._guildRefusedClaims or -1) or drive ~= (Bot._guildRefusedDrive or "") or pressed > 0 then
+        Bot._guildRefused = { Guild = {}, Global = {} }
+        Bot._guildRefusedClaims = before
+        Bot._guildRefusedDrive = drive
+    end
+    local landed, refused, skipped = 0, 0, 0
     local walk = {}
     for _, track in ipairs({ "Guild", "Global" }) do
-        local landT, sentT, firstRef = 0, 0, 0
+        local landT, sentT, skipT, firstRef = 0, 0, 0, 0
+        local seen = Bot._guildRefused[track]
         for tier = 1, Bot.guildTierCount() do
             if not Bot.botLive() then break end
             if not Bot.guildTierClaimed(set, track, tier) then
-                fire("GuildClaimReward", track, tier)
-                sentT += 1
-                task.wait(0.3)
-                local d2 = playerData() or d
-                local _, _, c2 = guildClaimsOf(d2)
-                local s2 = Bot.guildClaimSet(c2)
-                if Bot.guildTierClaimed(s2, track, tier) then
-                    set = s2
-                    claims = c2
-                    landT += 1
+                if seen[tier] then
+                    skipT += 1
                 else
-                    refused += 1
-                    if firstRef == 0 then firstRef = tier end
-                    -- v163: no stop here. Claimed keys have gaps,
-                    -- so higher tiers sit above a refused one.
+                    fire("GuildClaimReward", track, tier)
+                    sentT += 1
+                    task.wait(0.3)
+                    local d2 = playerData() or d
+                    local _, _, c2 = guildClaimsOf(d2)
+                    local s2 = Bot.guildClaimSet(c2)
+                    if Bot.guildTierClaimed(s2, track, tier) then
+                        set = s2
+                        claims = c2
+                        landT += 1
+                    else
+                        seen[tier] = true
+                        refused += 1
+                        if firstRef == 0 then firstRef = tier end
+                        -- v163: no stop here. Claimed keys have gaps,
+                        -- so higher tiers sit above a refused one.
+                    end
                 end
             end
         end
+        skipped += skipT
         landed += landT
-        walk[#walk + 1] = ("%s %d landed / %d sent, first refused %s"):format(track, landT, sentT, firstRef > 0 and tostring(firstRef) or "none")
+        walk[#walk + 1] = ("%s %d landed / %d sent, %d skipped (known refused), first refused %s"):format(track, landT, sentT, skipT, firstRef > 0 and tostring(firstRef) or "none")
     end
     pcall(Bot.guildNoticeClose)
     local _, season2, claims2 = guildClaimsOf(playerData() or d)
@@ -11148,9 +11228,9 @@ function Bot.claimGuild(force)
         Bot.rwGuildLbl.Text = ("guild: season %s | drive %s | %d button(s) | +%d tier(s), %d in data"):format(
             sd, drive, pressed, got, after)
     end
-    log(("guild: season %s | drive %s | window %s | %d claim button(s) pressed | walk [%s] | %d tier(s) landed, %d refused | data after: %d (was %d)"):format(
+    log(("guild: season %s | drive %s | window %s | %d claim button(s) pressed | walk [%s] | %d tier(s) landed, %d refused, %d skipped-known-refused | data after: %d (was %d)"):format(
         sd, drive, root and "open" or "closed", pressed, table.concat(walk, ", "),
-        landed, refused, after, before))
+        landed, refused, skipped, after, before))
     return pressed + landed
 end
 
