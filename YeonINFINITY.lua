@@ -354,6 +354,14 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v152: Shops tab. Copies the reference shop logic:
+             BuyShopItem(shopId, slot, false) for the world shops,
+             GumShopPurchase(item) for gum flavors and storage. The
+             shop ids are the keys of Shared.Data.Shops
+             (darkmarket-shop, alien-shop, dice-shop,
+             traveling-merchant, shadow-shop, icepalace-shop,
+             xmas26-shop, xmasgift-shop). Slots can be picked; empty
+             means every slot. One pass per minute.
              v151: key chests have a store count. A chest holds
              its keys until the bag is above that count, then opens
              and keeps the stored keys. 0 = old behaviour.
@@ -891,6 +899,19 @@ local CFG = {
     StoreObbyEasy   = 0,
     StoreObbyMedium = 0,
     StoreObbyHard   = 0,
+    -- v152: shops
+    AutoShops   = false,
+    BuyGum      = false,
+    BuyStorage  = false,
+    BuyBlack    = false,
+    BuyAlien    = false,
+    BuyDice     = false,
+    BuyMerchant = false,
+    BuyShadow   = false,
+    BuyIce      = false,
+    BuyCandy    = false,
+    BuyPresent  = false,
+    ShopPicks   = "",
     PrizeEvery  = 3,
     SaveSettings = true,
 
@@ -942,7 +963,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 151
+local YEON_VERSION = 152
 
 local Bot = { running = false, LightingSvc = game:GetService("Lighting"), RunSvc = game:GetService("RunService"), given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1042,6 +1063,12 @@ function Bot.saveSettings()
                           Season = CFG.KeySeason,
                           ObbyEasy = CFG.KeyObbyEasy, ObbyMedium = CFG.KeyObbyMedium,
                           ObbyHard = CFG.KeyObbyHard, Obby = CFG.KeyObby },
+            Shops = { Master = CFG.AutoShops, Picks = CFG.ShopPicks,
+                      Gum = CFG.BuyGum, Storage = CFG.BuyStorage,
+                      Black = CFG.BuyBlack, Alien = CFG.BuyAlien,
+                      Dice = CFG.BuyDice, Merchant = CFG.BuyMerchant,
+                      Shadow = CFG.BuyShadow, Ice = CFG.BuyIce,
+                      Candy = CFG.BuyCandy, Present = CFG.BuyPresent },
             KeyStore = { Golden = CFG.StoreGolden, Royal = CFG.StoreRoyal,
                          Super = CFG.StoreSuper, Dice = CFG.StoreDice,
                          Season = CFG.StoreSeason,
@@ -1117,6 +1144,18 @@ function Bot.loadSettings()
         for tag, cfgKey in pairs({ Bubble = "AutoShrineBubble", Ice = "AutoShrineIce",
                                    Dreamer = "AutoDreamer", Reroll = "AutoShrineReroll" }) do
             local b = bool(sh[tag]) if b ~= nil then CFG[cfgKey] = b end
+        end
+    end
+    if type(d.Shops) == "table" then
+        local sm = { Master = "AutoShops", Gum = "BuyGum", Storage = "BuyStorage",
+                     Black = "BuyBlack", Alien = "BuyAlien", Dice = "BuyDice",
+                     Merchant = "BuyMerchant", Shadow = "BuyShadow", Ice = "BuyIce",
+                     Candy = "BuyCandy", Present = "BuyPresent" }
+        for k, cfgKey in pairs(sm) do
+            local b = bool(d.Shops[k]) if b ~= nil then CFG[cfgKey] = b end
+        end
+        if type(d.Shops.Picks) == "string" then
+            CFG.ShopPicks = d.Shops.Picks:sub(1, 80)
         end
     end
     if type(d.KeyStore) == "table" then
@@ -2724,6 +2763,41 @@ chestSpyBtn = button(chestPage, "SPY CHEST CLICKS (25 s)", COL.btn, function()
     Bot.chestSpy(25)
 end)
 local _chestSeed = pcall(function() if Bot.chestLine then Bot.chestLine() end end)
+
+--------------------------------------------------------------------- shops tab
+-- v152: world shops and the gum shop. One pass a minute, the same
+-- interval the reference uses, so a restock is bought on the next tick.
+addTab("Shops")
+Bot.shopPage = Tab.Shops.page
+local shopPage = Bot.shopPage
+Bot.shopToggle = row(shopPage, "Auto buy in shops", CFG.AutoShops, function(v) CFG.AutoShops = v; Bot.saveSettings() end)
+caption(shopPage, "GUM SHOP")
+Bot.gumToggle = row(shopPage, "Auto buy gum flavors", CFG.BuyGum, function(v) CFG.BuyGum = v; Bot.saveSettings() end)
+Bot.storageToggle = row(shopPage, "Auto buy gum storage", CFG.BuyStorage, function(v) CFG.BuyStorage = v; Bot.saveSettings() end)
+caption(shopPage, "WORLD SHOPS")
+Bot.shopRowDefs = {
+    { "BuyBlack", "Blackmarket" }, { "BuyAlien", "Alien Shop" },
+    { "BuyDice", "Dice Merchant" }, { "BuyMerchant", "Traveling Merchant" },
+    { "BuyShadow", "Shadow Shop" }, { "BuyIce", "Ice Palace Shop" },
+    { "BuyCandy", "Candy Cane Shop" }, { "BuyPresent", "Present Shop" },
+}
+for _, d in ipairs(Bot.shopRowDefs) do
+    local key = d[1]
+    row(shopPage, d[2], CFG[key], function(v) CFG[key] = v; Bot.saveSettings() end)
+end
+field(shopPage, "Slots to buy (empty = all, e.g. 1,3,5)", CFG.ShopPicks, function(s)
+    CFG.ShopPicks = tostring(s or ""):sub(1, 80)
+    Bot.saveSettings()
+end)
+caption(shopPage, "STATE")
+Bot.shopLbl = infoLabel(shopPage, "shops: reading", 60)
+shopNowBtn = button(shopPage, "CHECK SHOPS NOW", COL.btn, function()
+    if dead() then return end
+    pcall(Bot.shopCheck)
+end)
+spacer(shopPage, 2)
+caption(shopPage, "NOTES")
+infoLabel(shopPage, "World shops send BuyShopItem(shopId, slot, false). Gum sends GumShopPurchase(item). A shop buys once a minute and the server refuses a slot already sold out.", 88)
 
 --------------------------------------------------------------------- mastery tab
 -- v83: auto mastery. The remote takes one tree name (spy proof), so
@@ -10157,6 +10231,174 @@ task.spawn(function()
 end)
 
 
+----------------------------------------------------------------------- shops
+-- v152: Shops tab. Call shapes copied from the reference spies:
+--   BuyShopItem(shopId, slot, false)   - Frames.ItemShop, plural=false
+--   GumShopPurchase(item)              - Frames.GumShop, e.g. "Donut"
+-- Shop ids are the keys of Shared.Data.Shops, not display names, so
+-- "blackmarket-shop" never matches: the real id is darkmarket-shop
+-- (the reference hit this too). Stock sizes come from the wiki table
+-- in the reference; a slot that does not exist is refused server side.
+Bot.shop = { at = 0, why = "", ids = nil }
+Bot.shopDefs = {
+    { key = "BuyBlack",    id = "darkmarket-shop",    label = "Blackmarket",        stock = 10 },
+    { key = "BuyAlien",    id = "alien-shop",         label = "Alien Shop",         stock = 8 },
+    { key = "BuyDice",     id = "dice-shop",          label = "Dice Merchant",      stock = 8 },
+    { key = "BuyMerchant", id = "traveling-merchant", label = "Traveling Merchant", stock = 12 },
+    { key = "BuyShadow",   id = "shadow-shop",        label = "Shadow Shop",        stock = 17 },
+    { key = "BuyIce",      id = "icepalace-shop",     label = "Ice Palace Shop",    stock = 15 },
+    { key = "BuyCandy",    id = "xmas26-shop",        label = "Candy Cane Shop",    stock = 12 },
+    { key = "BuyPresent",  id = "xmasgift-shop",      label = "Present Shop",       stock = 14 },
+}
+local SHOP_DEFS = Bot.shopDefs
+
+-- Shared.Data.Shops, read once. nil means the module is not readable.
+function Bot.shopModule()
+    if Bot.shop.mods ~= nil then return Bot.shop.mods or nil end
+    Bot.shop.mods = false
+    local ok, t = pcall(function() return require(RS.Shared.Data.Shops) end)
+    if ok and type(t) == "table" then
+        Bot.shop.mods = t
+        return t
+    end
+    return nil
+end
+
+-- Slot labels: "3: Lucky Infinity" when the module names the item.
+function Bot.shopSlots(id, n)
+    local out = {}
+    local t = Bot.shopModule()
+    local shop = type(t) == "table" and t[id] or nil
+    local items = type(shop) == "table" and (shop.Items or shop.Stock or shop) or nil
+    for i = 1, n do
+        local nm = nil
+        if type(items) == "table" then
+            local it = items[i]
+            if type(it) == "string" then nm = it
+            elseif type(it) == "table" then
+                nm = it.Name or (type(it.Item) == "table" and it.Item.Name) or nil
+            end
+        end
+        out[i] = tostring(i) .. (type(nm) == "string" and (": " .. nm) or "")
+    end
+    return out
+end
+
+-- "1,3,5" -> {[1]=true,[3]=true,[5]=true}. Empty means every slot.
+function Bot.shopPicks()
+    local set = {}
+    for n in tostring(CFG.ShopPicks or ""):gmatch("%d+") do
+        local i = tonumber(n)
+        if i and i > 0 and i < 100 then set[i] = true end
+    end
+    return set
+end
+
+-- Item names for the gum shop: Shared.Data.Flavors / Shared.Data.Gum.
+-- The reference fires every name and lets the server refuse owned or
+-- unaffordable ones, so the list only needs to be complete.
+function Bot.gumNames(mod)
+    Bot.shop.gum = Bot.shop.gum or {}
+    local cached = Bot.shop.gum[mod]
+    if cached ~= nil then return cached or nil end
+    Bot.shop.gum[mod] = false
+    local ok, t = pcall(function() return require(RS.Shared.Data[mod]) end)
+    if ok and type(t) == "table" then
+        local out = {}
+        for k, v in pairs(t) do
+            if type(k) == "string" then out[#out + 1] = k
+            elseif type(v) == "table" and type(v.Name) == "string" then out[#out + 1] = v.Name end
+        end
+        if #out > 0 then
+            table.sort(out)
+            Bot.shop.gum[mod] = out
+            return out
+        end
+    end
+    return nil
+end
+
+function Bot.claimShops(force)
+    Bot.jobGen = Bot.gen
+    if not Bot.botLive() then return 0 end
+    local now = os.clock()
+    if not force and (Bot.shop.at or 0) > now then return 0 end
+    Bot.shop.at = now + 60
+    if not CFG.AutoShops then return 0 end
+    if dead() then return 0 end
+    local picks = Bot.shopPicks()
+    local anyPick = next(picks) ~= nil
+    local sent, parts, missing = 0, {}, {}
+    for _, def in ipairs(SHOP_DEFS) do
+        if CFG[def.key] then
+            local known = Bot.shopModule() ~= nil and (Bot.shopModule()[def.id] ~= nil)
+            if Bot.shopModule() ~= nil and not known then
+                missing[#missing + 1] = def.id
+            end
+            local n = 0
+            for i = 1, def.stock do
+                if not Bot.botLive() then break end
+                if not anyPick or picks[i] then
+                    local okS = fire("BuyShopItem", def.id, i, false)
+                    if okS then sent += 1 n += 1 end
+                    task.wait(0.35)
+                end
+            end
+            parts[#parts + 1] = ("%s %d/%d"):format(def.label, n, def.stock)
+        end
+    end
+    -- Gum shop: flavors and storage, one send per item name.
+    local gumParts = {}
+    for _, pair in ipairs({ { "BuyGum", "Flavors", "flavors" }, { "BuyStorage", "Gum", "storage" } }) do
+        if CFG[pair[1]] then
+            local names = Bot.gumNames(pair[2])
+            if names then
+                local n = 0
+                for _, name in ipairs(names) do
+                    if not Bot.botLive() then break end
+                    if fire("GumShopPurchase", name) then sent += 1 n += 1 end
+                    task.wait(0.3)
+                end
+                gumParts[#gumParts + 1] = ("%s %d/%d"):format(pair[3], n, #names)
+            else
+                gumParts[#gumParts + 1] = pair[3] .. " no item list (Shared.Data." .. pair[2] .. " unreadable)"
+            end
+        end
+    end
+    local txt = (#parts > 0 and table.concat(parts, " | ") or "no world shop on")
+        .. (#gumParts > 0 and (" | gum " .. table.concat(gumParts, " | ")) or "")
+    Bot.shop.last = txt
+    if Bot.shopLbl then
+        Bot.shopLbl.Text = ("shops: %d send(s) this pass | %s"):format(sent, txt)
+    end
+    if #missing > 0 then
+        log("shop: ids not in Shared.Data.Shops: " .. table.concat(missing, ", ") .. " (sent anyway)")
+    end
+    log(("shops: %d send(s) | slots %s | %s"):format(
+        sent, anyPick and tostring(CFG.ShopPicks) or "all", txt))
+    return sent
+end
+
+function Bot.shopCheck()
+    if dead() then return end
+    local t = Bot.shopModule()
+    if t then
+        local ids = {}
+        for k in pairs(t) do if type(k) == "string" then ids[#ids + 1] = k end end
+        table.sort(ids)
+        log("shop ids in Shared.Data.Shops: " .. (#ids > 0 and table.concat(ids, ", ") or "none"))
+    else
+        log("shop: Shared.Data.Shops not readable - ids used from the reference spies")
+    end
+    for _, def in ipairs(SHOP_DEFS) do
+        log(("shop %s (%s): %s"):format(def.label, def.id,
+            table.concat(Bot.shopSlots(def.id, def.stock), ", ")))
+    end
+    local sent = Bot.claimShops(true)
+    log("shop check: " .. tostring(sent) .. " send(s)")
+    setFooter("shops checked")
+end
+
 ----------------------------------------------------------------------- shrines
 -- v88: Shrine tab. Calls copied from the reference script (Clauded-BGSI
 -- V1.1) and its spy notes (PlaceVersion 10774):
@@ -11543,7 +11785,7 @@ function Bot.claimLoopStart(name, tokenAttr, fn, waitS)
                     state.stamp = os.clock()
                     if Bot.running and (CFG.AutoPrizes or CFG.AutoPass or CFG.AutoChests or CFG.AutoPresentRain
                         or CFG.AutoBoxes or CFG.AutoEggItems or CFG.AutoFragments or CFG.AutoPotions
-                        or CFG.AutoPickups or CFG.AutoIceShards) then
+                        or CFG.AutoPickups or CFG.AutoIceShards or CFG.AutoShops) then
                         local ok, err = pcall(fn)
                         if not ok then log(name .. " loop error: " .. tostring(err)) end
                         -- Lock safety (v62): only the chest pass clears, only its own lock.
@@ -11589,6 +11831,9 @@ Bot.claimLoopStart("chest", "YeonChestLoop", Bot.claimChests, 5)
 Bot.claimLoopStart("rain", "YeonRainLoop", Bot.claimPresentRain, 2)
 Bot.claimLoopStart("inventory", "YeonInvLoop", Bot.openInventory, 2)
 Bot.claimLoopStart("potions", "YeonPotionLoop", Bot.potionTick, 5)
+-- v152: shop pass, one send per slot with a 0.35 s gap, so a full
+-- pass of every shop is under a minute of sending.
+Bot.claimLoopStart("shop", "YeonShopLoop", Bot.claimShops, 4)
 -- v129: pickups collect on an own fast loop, like Clauded
 -- (0.25 s). The main tick cannot be trusted with this: it
 -- returns early in onboarding and during a chest walk
