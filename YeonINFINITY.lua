@@ -354,6 +354,10 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v154: every shop has its own slot count and its own
+             slot picks. The count comes from the shop data when it
+             can be read, else the wiki number. A shop with its own
+             pick list uses it; an empty one uses the default list.
              v153: the shop pass checks before it sends. Slots the
              data marks as bought and slots the wallet cannot cover
              are skipped. With no slot picks it sends Buy all once
@@ -918,6 +922,7 @@ local CFG = {
     BuyCandy    = false,
     BuyPresent  = false,
     ShopPicks   = "",
+    ShopPickBy  = {},
     PrizeEvery  = 3,
     SaveSettings = true,
 
@@ -969,7 +974,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 153
+local YEON_VERSION = 154
 
 local Bot = { running = false, LightingSvc = game:GetService("Lighting"), RunSvc = game:GetService("RunService"), given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1070,6 +1075,7 @@ function Bot.saveSettings()
                           ObbyEasy = CFG.KeyObbyEasy, ObbyMedium = CFG.KeyObbyMedium,
                           ObbyHard = CFG.KeyObbyHard, Obby = CFG.KeyObby },
             Shops = { Master = CFG.AutoShops, Picks = CFG.ShopPicks,
+                      PicksBy = CFG.ShopPickBy,
                       Gum = CFG.BuyGum, Storage = CFG.BuyStorage,
                       Black = CFG.BuyBlack, Alien = CFG.BuyAlien,
                       Dice = CFG.BuyDice, Merchant = CFG.BuyMerchant,
@@ -1162,6 +1168,14 @@ function Bot.loadSettings()
         end
         if type(d.Shops.Picks) == "string" then
             CFG.ShopPicks = d.Shops.Picks:sub(1, 80)
+        end
+        CFG.ShopPickBy = {}
+        if type(d.Shops.PicksBy) == "table" then
+            for id, v in pairs(d.Shops.PicksBy) do
+                if type(id) == "string" and type(v) == "string" then
+                    CFG.ShopPickBy[id] = v:sub(1, 80)
+                end
+            end
         end
     end
     if type(d.KeyStore) == "table" then
@@ -2791,10 +2805,18 @@ for _, d in ipairs(Bot.shopRowDefs) do
     local key = d[1]
     row(shopPage, d[2], CFG[key], function(v) CFG[key] = v; Bot.saveSettings() end)
 end
-field(shopPage, "Slots to buy (empty = all, e.g. 1,3,5)", CFG.ShopPicks, function(s)
+caption(shopPage, "SLOTS PER SHOP (empty = default, then all)")
+field(shopPage, "Default slots (all shops)", CFG.ShopPicks, function(s)
     CFG.ShopPicks = tostring(s or ""):sub(1, 80)
     Bot.saveSettings()
 end)
+for _, def in ipairs(Bot.shopDefs) do
+    field(shopPage, def.label .. " slots", (type(CFG.ShopPickBy) == "table" and CFG.ShopPickBy[def.id]) or "", function(s)
+        CFG.ShopPickBy = type(CFG.ShopPickBy) == "table" and CFG.ShopPickBy or {}
+        CFG.ShopPickBy[def.id] = tostring(s or ""):sub(1, 80)
+        Bot.saveSettings()
+    end)
+end
 caption(shopPage, "STATE")
 Bot.shopLbl = infoLabel(shopPage, "shops: reading", 60)
 shopNowBtn = button(shopPage, "CHECK SHOPS NOW", COL.btn, function()
@@ -2803,7 +2825,7 @@ shopNowBtn = button(shopPage, "CHECK SHOPS NOW", COL.btn, function()
 end)
 spacer(shopPage, 2)
 caption(shopPage, "NOTES")
-infoLabel(shopPage, "v153: with no slot picks the pass sends Buy all once, then Buy once per slot only if the stock and wallet did not move. Slots the data marks as bought, and slots your wallet cannot cover, are skipped. Gum sends GumShopPurchase(item). One pass a minute.", 88)
+infoLabel(shopPage, "v154: each shop uses its own slot count from the shop data, its own slot list, and the default list when its own is empty. With no picks the pass sends Buy all once, then Buy once per slot only if stock and wallet did not move. Bought slots and slots you cannot afford are skipped. One pass a minute.", 100)
 
 --------------------------------------------------------------------- mastery tab
 -- v83: auto mastery. The remote takes one tree name (spy proof), so
@@ -10291,13 +10313,46 @@ function Bot.shopSlots(id, n)
 end
 
 -- "1,3,5" -> {[1]=true,[3]=true,[5]=true}. Empty means every slot.
-function Bot.shopPicks()
+local function pickSet(text)
     local set = {}
-    for n in tostring(CFG.ShopPicks or ""):gmatch("%d+") do
+    for n in tostring(text or ""):gmatch("%d+") do
         local i = tonumber(n)
-        if i and i > 0 and i < 100 then set[i] = true end
+        if i and i > 0 and i < 200 then set[i] = true end
     end
     return set
+end
+
+function Bot.shopPicks()
+    return pickSet(CFG.ShopPicks)
+end
+
+-- v154: a shop's own list wins; an empty one falls back to the
+-- default list, and an empty default means every slot.
+function Bot.shopPickFor(id)
+    local own = type(CFG.ShopPickBy) == "table" and CFG.ShopPickBy[id] or nil
+    if type(own) == "string" and own:match("%d") then return pickSet(own), true end
+    return pickSet(CFG.ShopPicks), false
+end
+
+-- v154: slot count per shop. The shop data wins (number of items the
+-- module lists, or the highest slot the bought table names), the wiki
+-- number is the fallback. Shops do not share a stock size, so every
+-- count is kept apart.
+function Bot.shopStockCount(def)
+    local id = type(def) == "table" and def.id or tostring(def)
+    local n = 0
+    local items = Bot.shopItems(id, 200)
+    if type(items) == "table" then
+        for i = 1, 200 do
+            if items[i] ~= nil then n = i end
+        end
+    end
+    local bought = Bot.shopBoughtSet(id)
+    if bought then
+        for i in pairs(bought) do if i > n then n = i end end
+    end
+    if n <= 0 and type(def) == "table" then n = def.stock or 0 end
+    return n
 end
 
 
@@ -10495,15 +10550,16 @@ function Bot.claimShops(force)
     Bot.shop.at = now + 60
     if not CFG.AutoShops then return 0 end
     if dead() then return 0 end
-    local picks = Bot.shopPicks()
-    local anyPick = next(picks) ~= nil
     local sent, parts, via = 0, {}, {}
     for _, def in ipairs(SHOP_DEFS) do
         if CFG[def.key] then
+            local picks, ownPick = Bot.shopPickFor(def.id)
+            local anyPick = next(picks) ~= nil
+            local slots = Bot.shopStockCount(def)
             local bought = Bot.shopBoughtSet(def.id)
-            local items = Bot.shopItems(def.id, def.stock)
+            local items = Bot.shopItems(def.id, slots)
             local targets, skipBought, skipDear = {}, 0, 0
-            for i = 1, def.stock do
+            for i = 1, slots do
                 if (not anyPick) or picks[i] then
                     if bought and bought[i] then
                         skipBought += 1
@@ -10554,8 +10610,9 @@ function Bot.claimShops(force)
                 end
                 via[#via + 1] = def.label .. ": " .. tostring(how)
             end
-            parts[#parts + 1] = ("%s %d target(s)%s%s"):format(
-                def.label, #targets,
+            parts[#parts + 1] = ("%s %d slot(s), %d target(s)%s%s%s"):format(
+                def.label, slots, #targets,
+                ownPick and " | own picks" or "",
                 skipBought > 0 and (" | " .. skipBought .. " bought") or "",
                 skipDear > 0 and (" | " .. skipDear .. " too dear") or "")
         end
@@ -10584,8 +10641,7 @@ function Bot.claimShops(force)
     if Bot.shopLbl then
         Bot.shopLbl.Text = ("shops: %d send(s) this pass | %s"):format(sent, txt)
     end
-    log(("shops: %d send(s) | slots %s | %s"):format(
-        sent, anyPick and tostring(CFG.ShopPicks) or "all", txt))
+    log(("shops: %d send(s) | %s"):format(sent, txt))
     if #via > 0 then log("shops: " .. table.concat(via, " ; ")) end
     return sent
 end
@@ -10609,9 +10665,10 @@ function Bot.shopCheck()
         local bought = Bot.shopBoughtSet(def.id)
         local nBought = 0
         if bought then for _ in pairs(bought) do nBought += 1 end end
-        local items = Bot.shopItems(def.id, def.stock)
+        local slots = Bot.shopStockCount(def)
+        local items = Bot.shopItems(def.id, slots)
         local lines = {}
-        for i = 1, def.stock do
+        for i = 1, slots do
             local it = items and items[i] or nil
             local amt, cur = Bot.shopPrice(it)
             local afford = Bot.shopCanAfford(amt, cur)
@@ -10621,8 +10678,8 @@ function Bot.shopCheck()
                 amt and (fmtNum(amt) .. " " .. tostring(cur or "?")) or "price ?",
                 bought and bought[i] and " BOUGHT" or (afford == false and " TOO DEAR" or ""))
         end
-        log(("shop %s (%s): %s | %s"):format(def.label, def.id,
-            bought and (nBought .. " bought in data") or "no bought data",
+        log(("shop %s (%s): %d slot(s) | %s | %s"):format(def.label, def.id,
+            slots, bought and (nBought .. " bought in data") or "no bought data",
             table.concat(lines, ", ")))
     end
     local sent = Bot.claimShops(true)
