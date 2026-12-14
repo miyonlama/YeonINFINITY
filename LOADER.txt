@@ -67,7 +67,9 @@ do
 			task.delay(hold, function() pcall(function() gui:Destroy() end) end)
 		end
 	end
-	local okBody, body = pcall(function() return game:HttpGet(URL) end)
+	-- A changing query stops the client from serving a cached old copy.
+	local fetchUrl = URL .. "?t=" .. tostring(os.time()) .. tostring(math.floor(os.clock() * 1000))
+	local okBody, body = pcall(function() return game:HttpGet(fetchUrl) end)
 	if not okBody or type(body) ~= "string" or body == "" then
 		show("YEON LOAD ERROR: could not get the file", "HttpGet failed: " .. tostring(body):sub(1, 500) .. "\nURL: " .. URL)
 		return
