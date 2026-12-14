@@ -354,6 +354,12 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v149: guild rewards are checked before anything is
+             sent. The bot presses only the Claim buttons the guild
+             window already shows as unlocked, so no blind
+             GuildClaimReward call goes out and the "not unlocked
+             yet" popup stops appearing. A small loop also closes
+             that popup if the game shows it for another reason.
              v148: Gem Genie quests run on the hatch loop, in this
              order: rift jump first, then the genie quest, then the
              chosen egg. The quest text is read from the game's own
@@ -918,7 +924,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 148
+local YEON_VERSION = 149
 
 local Bot = { running = false, LightingSvc = game:GetService("Lighting"), RunSvc = game:GetService("RunService"), given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -9933,6 +9939,107 @@ end
 
 function Bot.guildTierCount() return 50 end
 
+-- v149: check first, never a blind send. The guild window shows a
+-- Claim button only for a tier the server already unlocked, so the
+-- bot presses those buttons and sends no claim call itself. The
+-- old pass sent up to 100 GuildClaimReward calls a minute and the
+-- refused ones raised "That reward is not unlocked yet.", which
+-- stayed on screen.
+function Bot.pressGuiButton(b)
+    if not b or type(getconnections) ~= "function" then return false end
+    local fired = false
+    for _, sig in ipairs({ b.Activated, b.MouseButton1Click, b.MouseButton1Down }) do
+        local okC, conns = pcall(getconnections, sig)
+        for _, c in ipairs(okC and conns or {}) do
+            if pcall(function() c:Fire() end) then fired = true end
+        end
+    end
+    return fired
+end
+
+-- The guild window: a PlayerGui child named like "guild", else the
+-- first GuiObject with that name inside one.
+function Bot.guildRoot()
+    for _, d in ipairs(playerGui:GetChildren()) do
+        if tostring(d.Name or ""):lower():find("guild", 1, true) then return d end
+    end
+    for _, d in ipairs(playerGui:GetDescendants()) do
+        local name = tostring(d.Name or ""):lower()
+        if name == "guild" or name == "guilds" or name == "guildrewards" then
+            local p = d
+            for _ = 1, 4 do
+                if not p or p == playerGui then break end
+                if p:IsA("ScreenGui") then return p end
+                p = p.Parent
+            end
+            if p and p ~= playerGui then return p end
+        end
+    end
+    return nil
+end
+
+-- Claim buttons the window shows now. A locked tier has no button,
+-- so this list is the check the old code was missing.
+function Bot.guildClaimButtons()
+    local out = {}
+    local root = Bot.guildRoot()
+    if not root then return out end
+    local list = { root }
+    for _, d in ipairs(root:GetDescendants()) do list[#list + 1] = d end
+    for _, d in ipairs(list) do
+        if d:IsA("GuiButton") then
+            local txt = tostring(d.Name or "")
+            local okT = pcall(function() txt = txt .. " " .. tostring(d.Text or "") end)
+            local label = txt:lower()
+            local vis = true
+            pcall(function() vis = d.Visible and d.Active ~= false end)
+            if vis and label:find("claim", 1, true) then out[#out + 1] = d end
+        end
+    end
+    return out
+end
+
+-- Closes the game's "That reward is not unlocked yet." notice, and
+-- the same shape for a guild notice. Runs after a claim pass and on
+-- a slow loop, so a popup never sits on the screen.
+function Bot.guildNoticeClose()
+    local closed = 0
+    for _, d in ipairs(playerGui:GetDescendants()) do
+        if d:IsA("TextLabel") then
+            local t = tostring(d.Text or ""):lower()
+            if t:find("not unlocked yet", 1, true) or t:find("guild notice", 1, true) then
+                local root = d:FindFirstAncestorWhichIsA("GuiObject")
+                for _ = 1, 6 do
+                    if not root then break end
+                    for _, b in ipairs(root:GetDescendants()) do
+                        if b:IsA("GuiButton") then
+                            local txt = (tostring(b.Name or "") .. " " .. tostring(b.Text or "")):lower()
+                            if txt:find("okay", 1, true) or txt:find("ok", 1, true)
+                                or txt:find("close", 1, true) or txt:match("^%s*x%s*$") then
+                                if Bot.pressGuiButton(b) then closed += 1 end
+                            end
+                        end
+                    end
+                    if closed > 0 then break end
+                    local up = root.Parent
+                    root = (up and up:IsA("GuiObject")) and up or nil
+                end
+                if closed > 0 then break end
+            end
+        end
+    end
+    if closed > 0 then log(("guild: closed %d notice popup(s)"):format(closed)) end
+    return closed
+end
+
+local function guildClaimsOf(d)
+    local g = (type(d) == "table" and type(d.Guild) == "table") and d.Guild or {}
+    local season = type(g.Season) == "table" and g.Season.Id or nil
+    local claims = (season ~= nil and type(g.Claims) == "table"
+        and type(g.Claims[season]) == "table") and g.Claims[season] or {}
+    return g, season, claims
+end
+
 function Bot.claimGuild(force)
     Bot.jobGen = Bot.gen
     if not Bot.botLive() then return 0 end
@@ -9940,58 +10047,50 @@ function Bot.claimGuild(force)
     if not force and (Bot.guildAt or 0) > now then return 0 end
     local d = playerData()
     if not d then return 0 end
-    local g = type(d.Guild) == "table" and d.Guild or {}
-    local season = type(g.Season) == "table" and g.Season.Id or nil
-    local claims = (season ~= nil and type(g.Claims) == "table" and type(g.Claims[season]) == "table")
-        and g.Claims[season] or {}
     Bot.guildAt = now + 60
-    local sent, skipped = 0, 0
-    local cap = Bot.guildTierCount()
-    -- Send tiers in order. After each send, read the data field again:
-    -- a tier that does not land in Guild.Claims was refused, so that
-    -- track stops here. The other track still runs. This stops the
-    -- old pass from sending up to 100 refused calls every minute.
-    local newly, stops = {}, {}
-    for _, track in ipairs({ "Guild", "Global" }) do
-        local stopTier = nil
-        for tier = 1, cap do
-            if not Bot.botLive() then break end
-            if claims[track .. ":" .. tier] ~= nil then
-                skipped = skipped + 1
-            else
-                local ok = fire("GuildClaimReward", track, tier)
-                if ok then sent = sent + 1 end
-                task.wait(0.5)
-                local d2 = playerData()
-                local g2 = (type(d2) == "table" and type(d2.Guild) == "table") and d2.Guild or {}
-                local season2 = type(g2.Season) == "table" and g2.Season.Id or season
-                local claims2 = (season2 ~= nil and type(g2.Claims) == "table"
-                    and type(g2.Claims[season2]) == "table") and g2.Claims[season2] or claims
-                if claims2[track .. ":" .. tier] ~= nil then
-                    newly[#newly + 1] = track .. " " .. tier
-                    claims = claims2
-                    season = season2
-                else
-                    stopTier = tier
-                    claims = claims2
-                    season = season2
-                    break
-                end
-            end
+    local root = Bot.guildRoot()
+    if not root then
+        if Bot.rwGuildLbl then Bot.rwGuildLbl.Text = "guild: window closed - open Guilds once" end
+        log("guild: window closed, nothing sent (open Guilds once and it runs alone)")
+        return 0
+    end
+    local _, season, claims = guildClaimsOf(d)
+    local before = 0
+    for _ in pairs(claims) do before += 1 end
+    local btns = Bot.guildClaimButtons()
+    local pressed, worked = 0, 0
+    for _, b in ipairs(btns) do
+        if not Bot.botLive() then break end
+        if Bot.pressGuiButton(b) then
+            pressed += 1
+            task.wait(0.4)
+            worked += 1
         end
-        stops[#stops + 1] = track .. " " .. (stopTier and ("stops at " .. stopTier) or ("all " .. cap .. " in data"))
     end
-    local totalInData = 0
-    for _ in pairs(claims) do totalInData += 1 end
+    pcall(Bot.guildNoticeClose)
+    local d2 = playerData() or d
+    local _, season2, claims2 = guildClaimsOf(d2)
+    local after = 0
+    for _ in pairs(claims2) do after += 1 end
+    local got = math.max(0, after - before)
     if Bot.rwGuildLbl then
-        Bot.rwGuildLbl.Text = ("guild: season %s | %d claimed in data | %d sent"):format(
-            tostring(season or "?"), totalInData, sent)
+        Bot.rwGuildLbl.Text = ("guild: season %s | %d claimable button(s) pressed | %d tier(s) now in data"):format(
+            tostring(season2 or season or "?"), pressed, after)
     end
-    log(("guild: season %s, %d tiers in data after, %d claim sends | newly claimed [%s] | %s"):format(
-        tostring(season or "?"), totalInData, sent, table.concat(newly, ", "),
-        table.concat(stops, " | ")))
-    return sent
+    log(("guild: %d claim button(s) on screen, %d pressed, %d tier(s) landed in data (total %d) | window %s"):format(
+        #btns, pressed, got, after, tostring(season2 or season or "?")))
+    return pressed
 end
+
+-- Slow loop: the notice popup must not stay on the screen, even when
+-- a claim did not come from this script.
+task.spawn(function()
+    while not dead() do
+        task.wait(3)
+        pcall(Bot.guildNoticeClose)
+    end
+end)
+
 
 ----------------------------------------------------------------------- shrines
 -- v88: Shrine tab. Calls copied from the reference script (Clauded-BGSI
