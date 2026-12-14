@@ -827,7 +827,7 @@ function YBanner.show(title, msg, hold, okFlag)
         end
     end)
 end
-local _yeonOk, _yeonErr = pcall(function()
+local _yeonVer, _yeonOk, _yeonErr = nil, pcall(function()
 
 local Players = game:GetService("Players")
 local UIS     = game:GetService("UserInputService")
@@ -994,7 +994,11 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 156
+local YEON_VERSION = 157
+-- v157: the error banner at the end of the file is outside the pcall,
+-- so the version must leave the pcall too. A local made inside reads
+-- as nil out there ("YEON LOAD ERROR vnil").
+_yeonVer = YEON_VERSION
 
 local Bot = { running = false, LightingSvc = game:GetService("Lighting"), RunSvc = game:GetService("RunService"), given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -2838,6 +2842,18 @@ for _, d in ipairs(Bot.shopRowDefs) do
     local key = d[1]
     row(shopPage, d[2], CFG[key], function(v) CFG[key] = v; Bot.saveSettings() end)
 end
+-- v157: the defs table is built here now, before the UI reads it.
+-- The shop logic further down uses local SHOP_DEFS = Bot.shopDefs.
+Bot.shopDefs = {
+    { key = "BuyBlack",    id = "darkmarket-shop",    label = "Blackmarket",        stock = 10 },
+    { key = "BuyAlien",    id = "alien-shop",         label = "Alien Shop",         stock = 8 },
+    { key = "BuyDice",     id = "dice-shop",          label = "Dice Merchant",      stock = 8 },
+    { key = "BuyMerchant", id = "traveling-merchant", label = "Traveling Merchant", stock = 12 },
+    { key = "BuyShadow",   id = "shadow-shop",        label = "Shadow Shop",        stock = 17 },
+    { key = "BuyIce",      id = "icepalace-shop",     label = "Ice Palace Shop",    stock = 15 },
+    { key = "BuyCandy",    id = "xmas26-shop",        label = "Candy Cane Shop",    stock = 12 },
+    { key = "BuyPresent",  id = "xmasgift-shop",      label = "Present Shop",       stock = 14 },
+}
 caption(shopPage, "SLOTS PER SHOP (empty = default, then all)")
 field(shopPage, "Default slots (all shops)", CFG.ShopPicks, function(s)
     CFG.ShopPicks = tostring(s or ""):sub(1, 80)
@@ -10536,16 +10552,7 @@ end)
 -- (the reference hit this too). Stock sizes come from the wiki table
 -- in the reference; a slot that does not exist is refused server side.
 Bot.shop = { at = 0, why = "", ids = nil }
-Bot.shopDefs = {
-    { key = "BuyBlack",    id = "darkmarket-shop",    label = "Blackmarket",        stock = 10 },
-    { key = "BuyAlien",    id = "alien-shop",         label = "Alien Shop",         stock = 8 },
-    { key = "BuyDice",     id = "dice-shop",          label = "Dice Merchant",      stock = 8 },
-    { key = "BuyMerchant", id = "traveling-merchant", label = "Traveling Merchant", stock = 12 },
-    { key = "BuyShadow",   id = "shadow-shop",        label = "Shadow Shop",        stock = 17 },
-    { key = "BuyIce",      id = "icepalace-shop",     label = "Ice Palace Shop",    stock = 15 },
-    { key = "BuyCandy",    id = "xmas26-shop",        label = "Candy Cane Shop",    stock = 12 },
-    { key = "BuyPresent",  id = "xmasgift-shop",      label = "Present Shop",       stock = 14 },
-}
+-- v157: Bot.shopDefs is built in the Shops tab block above.
 local SHOP_DEFS = Bot.shopDefs
 
 -- Shared.Data.Shops, read once. nil means the module is not readable.
@@ -12414,4 +12421,4 @@ task.spawn(function()
     end
 end)
 end)
-if not _yeonOk then YBanner.show("YEON LOAD ERROR v" .. tostring(YEON_VERSION), tostring(_yeonErr)) end
+if not _yeonOk then YBanner.show("YEON LOAD ERROR v" .. tostring(_yeonVer), tostring(_yeonErr)) end
