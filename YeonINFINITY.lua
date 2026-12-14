@@ -354,6 +354,17 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v161: guild rewards claim again. The pass no longer
+             stops when the Guilds window is closed, the Claim
+             button list is read again after every round (the game
+             rebuilds the page after a claim, so a list read once
+             went dead), and a hidden tab (Global) is no longer
+             skipped. After the window pass it walks the tiers on
+             the remote for Guild and Global, skips the tiers in
+             Guild.Claims, and stops a track at its first refused
+             tier, so at most one refused call goes out per track.
+             The label and the log show the game's drive text,
+             e.g. "Egg Drive 173B/11B".
              v156: Minigames tab (World 2). StartMinigame(game,
              difficulty), FinishMinigame(), the super ticket skip
              SkipMinigameCooldown(game), and the board game roll
@@ -1001,7 +1012,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 160
+local YEON_VERSION = 161
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -10538,6 +10549,45 @@ end
 
 function Bot.guildTierCount() return 50 end
 
+-- v161: the claimed tiers as a lowercase key set, and one test for a
+-- track + tier. The game keys are like "Guild:7"; the test also takes
+-- a bare "7" or a key that ends with a separator and the number, so a
+-- key style change does not make the bot resend a claimed tier.
+function Bot.guildClaimSet(claims)
+    local set = {}
+    if type(claims) ~= "table" then return set end
+    for k in pairs(claims) do set[tostring(k):lower()] = true end
+    return set
+end
+
+function Bot.guildTierClaimed(set, track, tier)
+    local n = tostring(tier)
+    local t = tostring(track):lower()
+    for k in pairs(set) do
+        if k == n then return true end
+        if k:find(t, 1, true) and k:find("[:_ ]" .. n .. "$") then return true end
+    end
+    return false
+end
+
+-- The game's own drive text, e.g. "Egg Drive 173B/11B", from the open
+-- window. It goes into the label and the log so the numbers can be
+-- checked against the tier that claims.
+function Bot.guildProgressText(root)
+    if not root then return "window closed" end
+    local out = {}
+    for _, d in ipairs(root:GetDescendants()) do
+        if d:IsA("TextLabel") then
+            local okT, t = pcall(function() return tostring(d.Text or "") end)
+            if okT and #t > 0 and #t < 48 and t:find("%d") and t:find("/") then
+                out[#out + 1] = t
+                if #out >= 2 then break end
+            end
+        end
+    end
+    return #out > 0 and table.concat(out, " | ") or "no drive text"
+end
+
 -- v149: check first, never a blind send. The guild window shows a
 -- Claim button only for a tier the server already unlocked, so the
 -- bot presses those buttons and sends no claim call itself. The
@@ -10590,9 +10640,9 @@ function Bot.guildClaimButtons()
             local txt = tostring(d.Name or "")
             local okT = pcall(function() txt = txt .. " " .. tostring(d.Text or "") end)
             local label = txt:lower()
-            local vis = true
-            pcall(function() vis = d.Visible and d.Active ~= false end)
-            if vis and label:find("claim", 1, true) then out[#out + 1] = d end
+            -- v161: a hidden tab (Global) still holds live buttons,
+            -- so Visible is not a filter here; only the text is.
+            if label:find("claim", 1, true) then out[#out + 1] = d end
         end
     end
     return out
@@ -10639,6 +10689,15 @@ local function guildClaimsOf(d)
     return g, season, claims
 end
 
+-- v161: two ways to claim, in this order.
+--   1. Press every Claim button the open window shows, and read the
+--      button list again after each round: the game rebuilds the
+--      reward page after a claim, so a list read once goes dead.
+--   2. Walk the tiers on the remote for tracks Guild and Global. A
+--      tier that is not unlocked is refused, and tiers go up, so the
+--      first refusal ends that track (one refused call per track at
+--      most). This needs no window, so rewards land with Guilds shut.
+-- Proof for both is Guild.Claims[season]["track:n"].
 function Bot.claimGuild(force)
     Bot.jobGen = Bot.gen
     if not Bot.botLive() then return 0 end
@@ -10648,37 +10707,74 @@ function Bot.claimGuild(force)
     if not d then return 0 end
     Bot.guildAt = now + 60
     local root = Bot.guildRoot()
-    if not root then
-        if Bot.rwGuildLbl then Bot.rwGuildLbl.Text = "guild: window closed - open Guilds once" end
-        log("guild: window closed, nothing sent (open Guilds once and it runs alone)")
-        return 0
-    end
+    local drive = Bot.guildProgressText(root)
     local _, season, claims = guildClaimsOf(d)
     local before = 0
     for _ in pairs(claims) do before += 1 end
-    local btns = Bot.guildClaimButtons()
-    local pressed, worked = 0, 0
-    for _, b in ipairs(btns) do
-        if not Bot.botLive() then break end
-        if Bot.pressGuiButton(b) then
-            pressed += 1
-            task.wait(0.4)
-            worked += 1
+    local pressed = 0
+    if root then
+        for _ = 1, 6 do
+            if not Bot.botLive() then break end
+            local btns = Bot.guildClaimButtons()
+            local hit = 0
+            for _, b in ipairs(btns) do
+                if not b.Parent then break end
+                if Bot.pressGuiButton(b) then
+                    hit += 1
+                    pressed += 1
+                    task.wait(0.35)
+                end
+            end
+            if hit == 0 then break end
+            task.wait(0.5)
+            d = playerData() or d
+            local _, s1, c1 = guildClaimsOf(d)
+            season = s1 or season
+            claims = c1
         end
     end
+    local set = Bot.guildClaimSet(claims)
+    local landed, refused = 0, 0
+    local walk = {}
+    for _, track in ipairs({ "Guild", "Global" }) do
+        local landT, sentT = 0, 0
+        for tier = 1, Bot.guildTierCount() do
+            if not Bot.botLive() then break end
+            if not Bot.guildTierClaimed(set, track, tier) then
+                fire("GuildClaimReward", track, tier)
+                sentT += 1
+                task.wait(0.3)
+                local d2 = playerData() or d
+                local _, _, c2 = guildClaimsOf(d2)
+                local s2 = Bot.guildClaimSet(c2)
+                if Bot.guildTierClaimed(s2, track, tier) then
+                    set = s2
+                    claims = c2
+                    landT += 1
+                else
+                    refused += 1
+                    pcall(Bot.guildNoticeClose)
+                    break
+                end
+            end
+        end
+        landed += landT
+        walk[#walk + 1] = ("%s %d landed / %d sent"):format(track, landT, sentT)
+    end
     pcall(Bot.guildNoticeClose)
-    local d2 = playerData() or d
-    local _, season2, claims2 = guildClaimsOf(d2)
+    local _, season2, claims2 = guildClaimsOf(playerData() or d)
     local after = 0
     for _ in pairs(claims2) do after += 1 end
+    local sd = tostring(season2 or season or "?")
     local got = math.max(0, after - before)
     if Bot.rwGuildLbl then
-        Bot.rwGuildLbl.Text = ("guild: season %s | %d claimable button(s) pressed | %d tier(s) now in data"):format(
-            tostring(season2 or season or "?"), pressed, after)
+        Bot.rwGuildLbl.Text = ("guild: season %s | drive %s | %d button(s) | +%d tier(s), %d in data"):format(
+            sd, drive, pressed, got, after)
     end
-    log(("guild: %d claim button(s) on screen, %d pressed, %d tier(s) landed in data (total %d) | window %s"):format(
-        #btns, pressed, got, after, tostring(season2 or season or "?")))
-    return pressed
+    log(("guild: season %s | drive %s | window %s | %d claim button(s) pressed | walk [%s] | %d tier(s) landed, %d refused | data after: %d (was %d)"):format(
+        sd, drive, root and "open" or "closed", pressed, table.concat(walk, ", "),
+        landed, refused, after, before))
+    return pressed + landed
 end
 
 -- Slow loop: the notice popup must not stay on the screen, even when
