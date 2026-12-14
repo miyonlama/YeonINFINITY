@@ -354,6 +354,17 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v169: dead Bot._riftAutoSaved removed (the v168
+             RiftAutoMig mark does the work alone; migration
+             logic unchanged). The fresh-consent force-off
+             (AutoBoxes / AutoEggItems / AutoFragments /
+             AutoPotions, forced OFF on every load since
+             v113/v117) is gone: those rows save and now load
+             the saved value, like every other toggle. They
+             spend items only while switched on and while
+             Bot.running, so a saved ON is safe to keep.
+             AutoGuild and AntiLag keep their current load
+             rules (see loadSettings).
              v168: the v167 one-time RiftAuto migration fixed.
              v167 only forced ON when no saved value existed,
              so a saved OFF (old versions wrote OFF on every
@@ -1097,7 +1108,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 168
+local YEON_VERSION = 169
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -1376,7 +1387,6 @@ function Bot.loadSettings()
     end
     if type(d.Eggs) == "table" then
         local ra = bool(d.Eggs.RiftAuto) if ra ~= nil then CFG.RiftAuto = ra end
-        if ra ~= nil then Bot._riftAutoSaved = ra end
         -- v168: the one-time migration is done once the
         -- saved file carries the mark. The mark itself is
         -- written by the first v168 load (see below).
@@ -1407,10 +1417,15 @@ function Bot.loadSettings()
             end
         end
     end
-    -- Fresh consent each load (v113/v117): auto boxes, eggs,
-    -- fragments and potions spend items, so a saved ON from an old
-    -- session loads as OFF. The user turns them ON again by hand.
-    CFG.AutoBoxes, CFG.AutoEggItems, CFG.AutoFragments, CFG.AutoPotions = false, false, false, false
+    -- v169: the v113/v117 fresh-consent force-off is gone.
+    -- AutoBoxes / AutoEggItems / AutoFragments / AutoPotions
+    -- were forced OFF on every load, so a saved ON never
+    -- survived a session (user report: Auto Fragments reset
+    -- every session). They save via their rows and now load
+    -- the saved value like every other toggle. Each spends
+    -- only while its row is on and the bot runs, so keeping
+    -- a saved ON is safe. A user who wants them off uses
+    -- the row; that off saves and loads off.
     -- v167/v168: RiftAuto is NOT forced off. v119 put it in
     -- the fresh-consent list above, so a saved ON loaded as
     -- OFF on every restart and the whole rift auto-jump
