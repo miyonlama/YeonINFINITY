@@ -354,6 +354,9 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v151: key chests have a store count. A chest holds
+             its keys until the bag is above that count, then opens
+             and keeps the stored keys. 0 = old behaviour.
              v150: the Gem Genie quest runner has a switch on
              the Rewards tab ("Auto Gem Genie quests") and a line
              under it that names the quest being worked. Saved
@@ -878,6 +881,16 @@ local CFG = {
     KeyObbyEasy   = 0,
     KeyObbyMedium = 0,
     KeyObbyHard   = 0,
+    -- v151: keys to keep in the bag. A chest opens only while the
+    -- count is above this number. 0 = no store.
+    StoreGolden   = 0,
+    StoreRoyal    = 0,
+    StoreSuper    = 0,
+    StoreDice     = 0,
+    StoreSeason   = 0,
+    StoreObbyEasy   = 0,
+    StoreObbyMedium = 0,
+    StoreObbyHard   = 0,
     PrizeEvery  = 3,
     SaveSettings = true,
 
@@ -929,7 +942,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 150
+local YEON_VERSION = 151
 
 local Bot = { running = false, LightingSvc = game:GetService("Lighting"), RunSvc = game:GetService("RunService"), given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1029,6 +1042,11 @@ function Bot.saveSettings()
                           Season = CFG.KeySeason,
                           ObbyEasy = CFG.KeyObbyEasy, ObbyMedium = CFG.KeyObbyMedium,
                           ObbyHard = CFG.KeyObbyHard, Obby = CFG.KeyObby },
+            KeyStore = { Golden = CFG.StoreGolden, Royal = CFG.StoreRoyal,
+                         Super = CFG.StoreSuper, Dice = CFG.StoreDice,
+                         Season = CFG.StoreSeason,
+                         ObbyEasy = CFG.StoreObbyEasy, ObbyMedium = CFG.StoreObbyMedium,
+                         ObbyHard = CFG.StoreObbyHard },
             Potions = { Auto = CFG.AutoPotions, EveryMin = CFG.PotionEveryMin,
                         Amount = CFG.PotionAmount, Picks = CFG.Potions },
             Rarities = CFG.Rarities,
@@ -1099,6 +1117,16 @@ function Bot.loadSettings()
         for tag, cfgKey in pairs({ Bubble = "AutoShrineBubble", Ice = "AutoShrineIce",
                                    Dreamer = "AutoDreamer", Reroll = "AutoShrineReroll" }) do
             local b = bool(sh[tag]) if b ~= nil then CFG[cfgKey] = b end
+        end
+    end
+    if type(d.KeyStore) == "table" then
+        local sm = { Golden = "StoreGolden", Royal = "StoreRoyal", Super = "StoreSuper",
+                     Dice = "StoreDice", Season = "StoreSeason",
+                     ObbyEasy = "StoreObbyEasy", ObbyMedium = "StoreObbyMedium",
+                     ObbyHard = "StoreObbyHard" }
+        for tag, cfgKey in pairs(sm) do
+            local n = tonumber(d.KeyStore[tag])
+            if n then CFG[cfgKey] = math.clamp(math.floor(n), 0, 999) end
         end
     end
     if type(d.KeyCounts) == "table" then
@@ -2674,6 +2702,16 @@ field(chestPage, "Season keys", CFG.KeySeason, function(s) local n = tonumber(s)
 field(chestPage, "Easy obby keys", CFG.KeyObbyEasy, function(s) local n = tonumber(s); if n then CFG.KeyObbyEasy = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
 field(chestPage, "Medium obby keys", CFG.KeyObbyMedium, function(s) local n = tonumber(s); if n then CFG.KeyObbyMedium = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
 field(chestPage, "Hard obby keys", CFG.KeyObbyHard, function(s) local n = tonumber(s); if n then CFG.KeyObbyHard = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+spacer(chestPage, 2)
+caption(chestPage, "KEYS TO KEEP (open only above this; 0 = off)")
+field(chestPage, "Golden keys to keep", CFG.StoreGolden, function(s) local n = tonumber(s); if n then CFG.StoreGolden = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Royal keys to keep", CFG.StoreRoyal, function(s) local n = tonumber(s); if n then CFG.StoreRoyal = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Super keys to keep", CFG.StoreSuper, function(s) local n = tonumber(s); if n then CFG.StoreSuper = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Dice keys to keep", CFG.StoreDice, function(s) local n = tonumber(s); if n then CFG.StoreDice = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Season keys to keep", CFG.StoreSeason, function(s) local n = tonumber(s); if n then CFG.StoreSeason = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Easy obby keys to keep", CFG.StoreObbyEasy, function(s) local n = tonumber(s); if n then CFG.StoreObbyEasy = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Medium obby keys to keep", CFG.StoreObbyMedium, function(s) local n = tonumber(s); if n then CFG.StoreObbyMedium = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
+field(chestPage, "Hard obby keys to keep", CFG.StoreObbyHard, function(s) local n = tonumber(s); if n then CFG.StoreObbyHard = math.clamp(math.floor(n), 0, 999); Bot.saveSettings() end end)
 chestNowBtn = button(chestPage, "CHECK CHESTS NOW", COL.btn, function()
     if dead() then return end
     Bot.chestCheck()
@@ -8314,6 +8352,12 @@ end
 -- (ItemUtil GetAmount: p101.Powerups[p102.Name] or 0). Pinned in
 -- v43 from Shared.Data.Rifts (each key chest's Cost) + ItemUtil.
 -- A missing entry means 0 keys (the game nils spent-to-zero entries).
+local CHEST_TAG = {
+    KeyGolden = "Golden", KeyRoyal = "Royal", KeySuper = "Super",
+    KeyDice = "Dice", KeySeason = "Season",
+    KeyObbyEasy = "ObbyEasy", KeyObbyMedium = "ObbyMedium", KeyObbyHard = "ObbyHard",
+}
+
 local CHEST_KEYNAME = {
     Golden = "Golden Key",
     Royal = "Royal Key",
@@ -8325,26 +8369,19 @@ local CHEST_KEYNAME = {
     ObbyHard = "Hard Obby Key",
 }
 
+-- Returns the key count, the data field name, and the short tag.
 local function chestKeyCount(c)
-    local d = playerData()
-    if type(d) ~= "table" then return nil end
-    local tag = nil
-    if c.cfg == "KeyGolden" then tag = "Golden"
-    elseif c.cfg == "KeyRoyal" then tag = "Royal"
-    elseif c.cfg == "KeySuper" then tag = "Super"
-    elseif c.cfg == "KeyDice" then tag = "Dice"
-    elseif c.cfg == "KeySeason" then tag = "Season"
-    elseif c.cfg == "KeyObbyEasy" then tag = "ObbyEasy"
-    elseif c.cfg == "KeyObbyMedium" then tag = "ObbyMedium"
-    elseif c.cfg == "KeyObbyHard" then tag = "ObbyHard" end
+    local tag = CHEST_TAG[c.cfg]
     if not tag then return nil end
+    local d = playerData()
+    if type(d) ~= "table" then return nil, nil, tag end
     local kname = CHEST_KEYNAME[tag]
     if type(d.Powerups) == "table" and type(d.Powerups[kname]) == "number" then
-        return d.Powerups[kname], "Powerups[" .. kname .. "]"
+        return d.Powerups[kname], "Powerups[" .. kname .. "]", tag
     end
     -- Pinned shape: absent entry means zero. A flat junk field from
     -- the old guesses must never be read as the count.
-    return 0, "Powerups[" .. kname .. "]"
+    return 0, "Powerups[" .. kname .. "]", tag
 end
 
 local function chestKeyDiag(d)
@@ -9162,7 +9199,13 @@ function Bot.claimChests()
     end
     local riftHere = chestRiftPresent()
     for _, c in ipairs(CHEST_KEY) do
+        local ktag = CHEST_TAG[c.cfg]
+        local store = (ktag and CFG["Store" .. ktag]) or 0
         local limit = CFG.KeyNoLimit and 9999 or (CFG[c.cfg] or 0)
+        -- v151: the store count is the gate. The chest waits while
+        -- the bag holds that many keys or fewer, then opens and keeps
+        -- them. A store set makes a 0 spend cap mean "no cap".
+        if store > 0 and limit <= 0 then limit = 9999 end
         -- Rift chests (Golden/Royal/Super/Dice) send only when that
         -- rift is actually spawned in this world. Season/Obby
         -- chests are not rift spawns and are not gated by this.
@@ -9177,14 +9220,19 @@ function Bot.claimChests()
                     Bot.chests.keySeen[c.cfg] = true
                     log(("chest key field unknown for %s - check the diag line above"):format(c.name))
                 end
-            elseif have <= 0 then
+            elseif have <= store then
                 if not Bot.chests.keySeen[c.cfg] then
                     Bot.chests.keySeen[c.cfg] = true
-                    log(("chest %s: 0 keys in %s - skipping"):format(c.name, fname or "?"))
+                    if store > 0 then
+                        log(("chest %s: storing keys %d/%d in %s - opens above %d"):format(
+                            c.name, have, store, fname or "?", store))
+                    else
+                        log(("chest %s: 0 keys in %s - skipping"):format(c.name, fname or "?"))
+                    end
                 end
             else
                 Bot.chests.keySeen[c.cfg] = nil
-                local spendCap = math.min(limit, have, c.burst)
+                local spendCap = math.min(limit, have - store, c.burst)
                 local isObby = (c.cfg == "KeyObbyEasy" or c.cfg == "KeyObbyMedium"
                     or c.cfg == "KeyObbyHard")
                 -- Rift chests have their own remote (v72). Studio
@@ -9489,7 +9537,10 @@ function Bot.chestLine()
     local krows = {}
     for _, c in ipairs(CHEST_KEY) do
         local have, fname = chestKeyCount(c)
-        krows[#krows + 1] = ("%s: cap %s, keys %s"):format(c.name, CFG.KeyNoLimit and "no limit" or tostring(CFG[c.cfg] or 0), have == nil and "?" or tostring(have))
+        local st = (CHEST_TAG[c.cfg] and CFG["Store" .. CHEST_TAG[c.cfg]]) or 0
+        krows[#krows + 1] = ("%s: keys %s | spend cap %s | store %s"):format(
+            c.name, have == nil and "?" or tostring(have),
+            CFG.KeyNoLimit and "no limit" or tostring(CFG[c.cfg] or 0), tostring(st))
     end
     chestKeyLbl.Text = table.concat(krows, "\n")
     chestPepLbl.Text = CFG.AutoPeppermint
