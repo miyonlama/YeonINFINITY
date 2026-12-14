@@ -354,6 +354,24 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v165: lag pass (Astra report). The getgc pickup-table
+             search now runs at most every 2 min and gives up after
+             6 tries a session, instead of a full memory scan every
+             30 s forever. The guild notice watcher runs only while
+             the bot runs with Auto Guild on, and scans TextLabels
+             only. Workspace lookups by name use a shared name index
+             built once per snapshot, so pad/egg/chest searches no
+             longer walk all ~46k descendants each call. Chest
+             confirm snapshots skip the Pets table. The rift scan
+             rebuilds its dropdown and priority rows only on a
+             manual scan, not on the 30 s auto scan. The pickup
+             hold watcher checks every 0.25-0.5 s instead of 0.1 s,
+             and the pickup folder list is cached for 1 s. Pet
+             counts are cached for 1 s (forced fresh after a hatch
+             send). The ClaimPrize, ItemsReceived, SpawnPickups,
+             RenderGifts and ChildAdded links now sit in the shared
+             link list, so a reload disconnects them, and each
+             handler checks dead() first.
              v164: the key-store gate is now stock-then-drain.
              The old reserve kept the count at the number, so
              every key past it spent at once - the chest was
@@ -1038,7 +1056,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 164
+local YEON_VERSION = 165
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -1568,12 +1586,20 @@ function Bot.wsSnap(ttl)
     -- v159: a destroyed instance cannot be a pad, an egg or a chest.
     -- Drop it here so the stale entry never reaches a caller.
     local keep = {}
+    local byName = {}
     if ok and type(list) == "table" then
         for i = 1, #list do
             local d = list[i]
-            if d and d.Parent ~= nil then keep[#keep + 1] = d end
+            if d and d.Parent ~= nil then
+                keep[#keep + 1] = d
+                local key = tostring(d.Name or ""):lower()
+                local arr = byName[key]
+                if not arr then arr = {} byName[key] = arr end
+                arr[#arr + 1] = d
+            end
         end
     end
+    Bot.ws.byName = byName
     Bot.ws.list = keep
     Bot.ws.at = now
     return Bot.ws.list
@@ -1592,6 +1618,25 @@ function Bot.pgSnap(ttl)
     Bot.pg.list = keep
     Bot.pg.at = now
     return Bot.pg.list
+end
+-- v165: instances in the shared snapshot that carry one name
+-- (lowercase key). A name search walks only the matches, not all
+-- ~46k descendants, and the index is built once per snapshot.
+function Bot.wsByName(name, ttl)
+    local list = Bot.wsSnap(ttl or 3)
+    local byName = Bot.ws.byName
+    if not byName then
+        byName = {}
+        for i = 1, #list do
+            local d = list[i]
+            local key = tostring(d.Name or ""):lower()
+            local arr = byName[key]
+            if not arr then arr = {} byName[key] = arr end
+            arr[#arr + 1] = d
+        end
+        Bot.ws.byName = byName
+    end
+    return byName[tostring(name or ""):lower()] or {}
 end
 -- Remove the previous load's panel BEFORE building ours. UIS connections
 -- from the old load stay live until the run check inside each handler
@@ -3727,7 +3772,7 @@ end
 -- Model children of Workspace.Rendered.Rifts. Luck and time-left come
 -- from billboard TextLabels ("x25", "12:34"). Best luck first.
 Bot._riftList = Bot._riftList or {}
-function Bot.riftScan()
+function Bot.riftScan(quiet)
     local out = {}
     local rendered = WS:FindFirstChild("Rendered")
     local folder = rendered and rendered:FindFirstChild("Rifts")
@@ -3735,7 +3780,7 @@ function Bot.riftScan()
         for _, d in ipairs(folder:GetChildren()) do
             if d:IsA("Model") then
                 local luck, timer
-                for _, t in ipairs(d:GetDescendants()) do
+                for _, t in ipairs(d:GetDescendantsOfType("TextLabel")) do
                     if t:IsA("TextLabel") then
                         local txt = t.Text
                         luck = luck or tonumber(txt:match("[xX](%d+)") or txt:match("(%d+)[xX]"))
@@ -3751,7 +3796,7 @@ function Bot.riftScan()
     table.sort(out, function(a, b) return (a.luck or 0) > (b.luck or 0) end)
     Bot._riftList = out
     -- v119: keep priority rows in sync with the scan (same call).
-    if Bot._riftPrioRebuild then pcall(Bot._riftPrioRebuild, out) end
+    if not quiet and Bot._riftPrioRebuild then pcall(Bot._riftPrioRebuild, out) end
     if Bot._riftPrioStateLbl then
         local onN = 0
         for pi, pn in ipairs(CFG.RiftPrios or {}) do
@@ -3777,7 +3822,7 @@ function Bot.riftScan()
             and ("Rift: %s  %s"):format(names[1], "^")
             or "Rift: scan first   v"
     end
-    if Bot._riftDropList then
+    if not quiet and Bot._riftDropList then
         for _, c in ipairs(Bot._riftDropList:GetChildren()) do c:Destroy() end
         new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, Bot._riftDropList)
         for i, r in ipairs(out) do
@@ -3877,7 +3922,7 @@ function Bot.riftCatalog()
 end
 
 function Bot.riftActiveList()
-    local out = Bot.riftScan()
+    local out = Bot.riftScan(true)
     Bot._riftActive = out
     return out
 end
@@ -3996,8 +4041,8 @@ end
 local function findPad(modelName, partName)
     local best, bestD = nil, math.huge
     local me = here()
-    for _, d in ipairs(Bot.wsSnap(2)) do
-        if d.Parent and d.Name == modelName and (d:IsA("Model") or d:IsA("Folder")) then
+    for _, d in ipairs(Bot.wsByName(modelName, 2)) do
+        if d.Parent and (d:IsA("Model") or d:IsA("Folder")) then
             local part = d:FindFirstChild(partName or "Root", true)
             if part and part:IsA("BasePart") then
                 local dist = (part.Position - me).Magnitude
@@ -4048,8 +4093,8 @@ function Bot.bestSellPad()
         return SellBest.pad, SellBest.mult, SellBest.cur, SellBest.area
     end
     local bestPart, bestMult, bestCur, bestArea
-    for _, s in ipairs(Bot.wsSnap(5)) do
-        if s.Parent and s.Name == "Sell" and (s:IsA("Model") or s:IsA("Folder")) then
+    for _, s in ipairs(Bot.wsByName("Sell", 5)) do
+        if s.Parent and (s:IsA("Model") or s:IsA("Folder")) then
             local mult = tonumber(s:GetAttribute("Multiplier"))
             local cur = s:GetAttribute("Currency") or "Coins"
             if mult and cur == "Coins" then
@@ -4115,8 +4160,8 @@ function findEggByName(name)
     local best, bestD = nil, math.huge
     local me = here()
     pcall(function()
-        for _, d in ipairs(Bot.wsSnap(8)) do
-            if d.Parent and d:IsA("Model") and d.Name:lower() == want then
+        for _, d in ipairs(Bot.wsByName(want, 8)) do
+            if d.Parent and d:IsA("Model") then
                 local dist = 0
                 pcall(function() dist = (d:GetPivot().Position - me).Magnitude end)
                 if dist < bestD then best, bestD = d, dist end
@@ -5498,13 +5543,14 @@ function Bot.wirePrizeEcho()
     if not netModule or type(netModule.Event) ~= "function" then return end
     Bot.prizeEcho.wired = true
     pcall(function()
-        netModule.Event("ClaimPrize"):Connect(function(...)
+        link(netModule.Event("ClaimPrize"):Connect(function(...)
+            if dead() then return end
             local a = {...}
             if #a > 0 then
                 for _, v in ipairs(a) do Bot.prizeEcho.got[tostring(v)] = os.clock() end
                 log("prize server echo: " .. tostring(a[1]) .. (a[2] ~= nil and (" | " .. tostring(a[2])) or ""))
             end
-        end)
+        end))
     end)
 end
 
@@ -6426,10 +6472,11 @@ end
 Rw.itemsN, Rw.itemsAt = 0, 0
 if netModule and type(netModule.Event) == "function" then
     pcall(function()
-        netModule.Event("ItemsReceived"):Connect(function(...)
+        link(netModule.Event("ItemsReceived"):Connect(function(...)
+            if dead() then return end
             Rw.itemsN = (Rw.itemsN or 0) + 1
             Rw.itemsAt = os.clock()
-        end)
+        end))
     end)
 end
 
@@ -6763,8 +6810,8 @@ local function giveGiftsRoot()
     local xmas = WS:FindFirstChild("Christmas26")
     local folder = xmas and xmas:FindFirstChild("GiveGifts")
     if folder then Bot._giftsRoot = folder return folder end
-    for _, d in ipairs(Bot.wsSnap(10)) do
-        if d.Parent and d:IsA("Folder") and d.Name == "GiveGifts" then
+    for _, d in ipairs(Bot.wsByName("GiveGifts", 10)) do
+        if d.Parent and d:IsA("Folder") then
             Bot._giftsRoot = d
             return d
         end
@@ -6985,8 +7032,8 @@ local function eggNorthernModel(where)
     Bot._northScanAt = nowN
     local found = nil
     pcall(function()
-        for _, d in ipairs(Bot.wsSnap(4)) do
-            if d.Parent and d:IsA("Model") and d.Name:lower() == "northern egg" and inPalace(d) == wantPalace then
+        for _, d in ipairs(Bot.wsByName("northern egg", 4)) do
+            if d.Parent and d:IsA("Model") and inPalace(d) == wantPalace then
                 found = d
                 break
             end
@@ -7336,13 +7383,19 @@ local function hatch(egg, eggName)
         -- comes in 2 s, count pets in LocalData before and
         -- after. A rise proves the hatch worked and only
         -- the reply was late; no rise stays unconfirmed.
-        local function petCount()
+        local function petCount(force)
             local dPc = playerData()
             if type(dPc) ~= "table" then return nil end
             local petsPc = dPc.Pets
             if type(petsPc) ~= "table" then return nil end
+            -- v165: counting a big Pets table runs on every hatch
+            -- try; cache it for 1 s. After a send the caller
+            -- forces a fresh count, so the proof stays exact.
+            local cache = Bot._petCountCache
+            if not force and cache and cache.tbl == petsPc and os.clock() - cache.at < 1 then return cache.n end
             local nPc = 0
             for _ in pairs(petsPc) do nPc += 1 end
+            Bot._petCountCache = { tbl = petsPc, at = os.clock(), n = nPc }
             return nPc
         end
         local function trySend(nSend)
@@ -7359,7 +7412,7 @@ local function hatch(egg, eggName)
                 if (Bot.hatchLast.at or 0) > beforeAt then
                     local n = #(Bot.hatchLast.pets or {})
                     if n > 0 then return n end
-                    local petAfter1 = petCount()
+                    local petAfter1 = petCount(true)
                     if petBefore ~= nil and petAfter1 ~= nil and petAfter1 > petBefore then
                         return "PETCOUNT-" .. tostring(petAfter1 - petBefore)
                     end
@@ -7367,7 +7420,7 @@ local function hatch(egg, eggName)
                 end
                 task.wait(0.05)
             end
-            local petAfter = petCount()
+            local petAfter = petCount(true)
             if petBefore ~= nil and petAfter ~= nil and petAfter > petBefore then
                 return "PETCOUNT-" .. tostring(petAfter - petBefore)
             end
@@ -7952,6 +8005,8 @@ function Pickups.remote()
     return nil
 end
 local function pickupFolders()
+    local fc = Pickups.folderCache
+    if fc and os.clock() - fc.at < 1 then return fc.list end
     local folders, seenF = {}, {}
     local function addFolder(f)
         if f and f.Parent and not seenF[f] then seenF[f] = true folders[#folders + 1] = f end
@@ -7969,6 +8024,7 @@ local function pickupFolders()
         end
         for f in pairs(Pickups.roots) do addFolder(f) end
     end)
+    Pickups.folderCache = { at = os.clock(), list = folders }
     return folders
 end
 local function findVisual(id)
@@ -8014,8 +8070,10 @@ end
 -- is hidden, never destroyed. Every step is one protected call.
 function Pickups.findGame()
     if Pickups.gameTbl or type(getgc) ~= "function" or not debug.getupvalues then return Pickups.gameTbl end
-    if os.clock() - (Pickups.findAt or -100) < 30 then return nil end -- getgc is heavy: at most every 30 s until found
+    if (Pickups.findTries or 0) >= 6 then return nil end -- v165: gave up - each getgc scan costs a visible freeze
+    if os.clock() - (Pickups.findAt or -100) < 120 then return nil end -- getgc is heavy: at most every 2 min, 6 tries a session
     Pickups.findAt = os.clock()
+    Pickups.findTries = (Pickups.findTries or 0) + 1
     local okC, C = pcall(function() return require(RS.Shared.Utils.Chunker) end)
     local found = {}
     local okG, gcList = pcall(getgc)
@@ -8153,7 +8211,7 @@ task.spawn(function()
         end
         local sp = findSpawn()
         if sp and sp:IsA("RemoteEvent") then
-            sp.OnClientEvent:Connect(function(list)
+            link(sp.OnClientEvent:Connect(function(list)
                 if dead() then return end
                 if type(list) ~= "table" then return end
                 local on = Bot.running and (CFG.AutoPickups or CFG.AutoIceShards)
@@ -8168,7 +8226,7 @@ task.spawn(function()
                         end
                     end
                 end
-            end)
+            end))
             log("pickups: SpawnPickups tap on - collecting by id")
         else
             log("pickups: SpawnPickups not found - sweep only")
@@ -8176,13 +8234,14 @@ task.spawn(function()
     end)
     pcall(function()
         if netModule and type(netModule.Event) == "function" then
-            netModule.Event("ItemsReceived"):Connect(function(items)
+            link(netModule.Event("ItemsReceived"):Connect(function(items)
+                if dead() then return end
                 if type(items) ~= "table" then return end
                 for _, it in ipairs(items) do
                     if type(it) == "table" and it.Type == "Currency" then Pickups.got += 1 end
                 end
-            end)
-            netModule.Event("RenderGifts"):Connect(function(list)
+            end))
+            link(netModule.Event("RenderGifts"):Connect(function(list)
                 if dead() then return end
                 if type(list) ~= "table" then return end
                 -- Replace, do not grow forever: ids absent from the
@@ -8190,7 +8249,7 @@ task.spawn(function()
                 local nextSet = {}
                 for id in pairs(list) do nextSet[id] = true end
                 Pickups.gifts = nextSet
-            end)
+            end))
         end
     end)
 end)
@@ -8204,9 +8263,10 @@ task.spawn(function()
             if not hooked[f] then
                 hooked[f] = true
                 pcall(function()
-                    f.ChildAdded:Connect(function(c)
+                    link(f.ChildAdded:Connect(function(c)
+                        if dead() then return end
                         if Pickups.sentIds[c.Name] then task.defer(removeVisual, c) end
-                    end)
+                    end))
                 end)
             end
         end
@@ -8239,7 +8299,7 @@ task.spawn(function()
                 hatchHoldRelease("pickups")
             end
         end
-        task.wait(0.1)
+        task.wait(Pickups.holdWanted and 0.25 or 0.5)
     end
     Pickups.watcherOn = false
 end)
@@ -9266,8 +9326,8 @@ local function chestFindWorld(name)
     local inst = chestFindRendered(name)
     if inst then return inst end
     pcall(function()
-        for _, x in ipairs(Bot.wsSnap(2)) do
-            if x.Parent and x.Name == name and (x:IsA("Model") or x:IsA("BasePart")) then
+        for _, x in ipairs(Bot.wsByName(name, 2)) do
+            if x.Parent and (x:IsA("Model") or x:IsA("BasePart")) then
                 inst = x
                 break
             end
@@ -9700,8 +9760,8 @@ function Bot.claimChests()
                     if isObby then
                         local x = nil
                         pcall(function()
-                            for _, inst in ipairs(Bot.wsSnap(2)) do
-                                if inst.Parent and inst:IsA("Model") and inst.Name == c.name then
+                            for _, inst in ipairs(Bot.wsByName(c.name, 2)) do
+                                if inst.Parent and inst:IsA("Model") then
                                     x = inst
                                     break
                                 end
@@ -10746,14 +10806,16 @@ end
 -- a slow loop, so a popup never sits on the screen.
 function Bot.guildNoticeClose()
     local closed = 0
-    for _, d in ipairs(playerGui:GetDescendants()) do
+    local labels = {}
+    pcall(function() labels = playerGui:GetDescendantsOfType("TextLabel") end)
+    for _, d in ipairs(labels) do
         if d:IsA("TextLabel") then
             local t = tostring(d.Text or ""):lower()
             if t:find("not unlocked yet", 1, true) or t:find("guild notice", 1, true) then
                 local root = d:FindFirstAncestorWhichIsA("GuiObject")
                 for _ = 1, 6 do
                     if not root then break end
-                    for _, b in ipairs(root:GetDescendants()) do
+                    for _, b in ipairs(root:GetDescendantsOfType("GuiButton")) do
                         if b:IsA("GuiButton") then
                             local txt = (tostring(b.Name or "") .. " " .. tostring(b.Text or "")):lower()
                             if txt:find("okay", 1, true) or txt:find("ok", 1, true)
@@ -10911,7 +10973,7 @@ end
 task.spawn(function()
     while not dead() do
         task.wait(3)
-        pcall(Bot.guildNoticeClose)
+        if Bot.running and CFG.AutoGuild then pcall(Bot.guildNoticeClose) end
     end
 end)
 
