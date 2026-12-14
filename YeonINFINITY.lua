@@ -354,6 +354,9 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v146: the pixel write step names the exact error
+             and the image size, and tries both the Vector2 zero
+             and the tex.Size form of WritePixelsBuffer.
              v145: the picture header reason is shown in full
              in the banner at load, and in the Main tab log. The
              sidebar label is only 140 px wide, so it stays short.
@@ -771,7 +774,7 @@ function YBanner.show(title, msg, hold, okFlag)
     end)
 end
 function YBanner.ok()
-    YBanner.show("YeonINFINITY v145 loaded. Tap Y or press G.",
+    YBanner.show("YeonINFINITY v146 loaded. Tap Y or press G.",
         "Picture header drawn behind the title. Tap X to close.", 5, true)
 end
 local _yeonOk, _yeonErr = pcall(function()
@@ -907,7 +910,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 145
+local YEON_VERSION = 146
 
 local Bot = { running = false, LightingSvc = game:GetService("Lighting"), RunSvc = game:GetService("RunService"), given = 0, hatched = 0, busy = {}, gen = 0, parkWhy = nil, moveUntil = 0, moveOwner = nil, moveWhy = nil,
               hatchState = { lastPos = nil, pauseUntil = 0, travelAt = 0, at = 0, failN = 0, failUntil = 0 },
@@ -1594,8 +1597,23 @@ do
             if okT2 and t2 then tex = t2 end
         end
         if not tex then return why("editable image failed") end
-        local okW = pcall(function() tex:WritePixelsBuffer(Vector2.zero, tex.Size, rgba) end)
-        if not okW then return why("write pixels failed") end
+        -- v146: the write step names its own error, so a
+        -- blocked client tells us why. Two position/size forms.
+        local wN, hN = 340, 216
+        local okW, wErr = pcall(function()
+            local imgSize = tex.Size
+            if imgSize then wN, hN = imgSize.X, imgSize.Y end
+            tex:WritePixelsBuffer(Vector2.zero, Vector2.new(340, 216), rgba)
+        end)
+        if not okW then
+            local okW2, wErr2 = pcall(function()
+                tex:WritePixelsBuffer(Vector2.zero, tex.Size, rgba)
+            end)
+            if not okW2 then
+                local s = tostring(wErr2 ~= nil and wErr2 or wErr)
+                return why("write pixels failed: " .. s:sub(1, 220) .. " [img " .. tostring(wN) .. "x" .. tostring(hN) .. "]")
+            end
+        end
         local okC, content = pcall(function() return Content.fromObject(tex) end)
         if not okC or not content then return why("Content.fromObject failed") end
         return content
