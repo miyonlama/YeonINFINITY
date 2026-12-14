@@ -982,6 +982,9 @@ local CFG = {
     -- Loads OFF each session (a saved ON must not darken
     -- a fresh load until the user asks again).
     AntiLag     = false,
+    -- v158: console echo of every log line. Off by default: the
+    -- panel log already shows the text and print() costs work.
+    PrintLog    = false,
 
     -- webhook
     WebhookURL  = "",
@@ -994,7 +997,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 157
+local YEON_VERSION = 158
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -1034,12 +1037,18 @@ end
 -- repeated updates stop piling up dead callbacks. The
 -- run token still guards links whose handles were
 -- never kept (drag handlers, the network tap).
-local prevConns = LP:GetAttribute("YeonConns")
+-- v158: Roblox attributes cannot hold a Lua table, so the old
+-- YeonConns attribute write always failed and no link was cut.
+-- The list sits on the shared table now, which a reload can see.
+Bot.shared = (type(getgenv) == "function" and getgenv()) or _G
+local prevConns = Bot.shared.YeonConns
 if type(prevConns) == "table" then
-    for _, c in ipairs(prevConns) do
+    for i = #prevConns, 1, -1 do
+        local c = prevConns[i]
         if c and typeof(c) == "RBXScriptConnection" then
             pcall(function() c:Disconnect() end)
         end
+        prevConns[i] = nil
     end
 end
 local runToken = tostring(os.clock() * 1000) .. ":" .. tostring(math.random(100000, 999999))
@@ -1166,7 +1175,8 @@ function Bot.loadSettings()
                          "AutoIndex", "AutoGuild", "AutoGenie",
                          "AutoChests", "AutoPeppermint", "AutoPresentRain",
                          "KeyNoLimit", "ChestFast",
-                         "AutoBoxes", "GiftAnywhere", "AutoEggItems", "AutoFragments", "Mastery", "AntiLag" }) do
+                         "AutoBoxes", "GiftAnywhere", "AutoEggItems", "AutoFragments", "Mastery", "AntiLag",
+                         "PrintLog" }) do
         local b = bool(d[k]) if b ~= nil then CFG[k] = b end
     end
     if type(d.MasteryKeep) == "table" then
@@ -1496,6 +1506,29 @@ gui.ResetOnSpawn = false
 gui.IgnoreGuiInset = true
 gui.DisplayOrder = 9999
 local playerGui = LP:FindFirstChild("PlayerGui") or LP:WaitForChild("PlayerGui", 10)
+
+-- v158: shared scan caches. One GetDescendants over this place
+-- returns about 46k instances and allocates a new table each
+-- time, so callers that only read names share one list for a
+-- short time. ttl is the age the caller accepts.
+Bot.ws = { at = -100, list = nil }
+Bot.pg = { at = -100, list = nil }
+function Bot.wsSnap(ttl)
+    local now = os.clock()
+    if Bot.ws.list and now - Bot.ws.at < (ttl or 3) then return Bot.ws.list end
+    local ok, list = pcall(function() return WS:GetDescendants() end)
+    Bot.ws.list = (ok and type(list) == "table") and list or {}
+    Bot.ws.at = now
+    return Bot.ws.list
+end
+function Bot.pgSnap(ttl)
+    local now = os.clock()
+    if Bot.pg.list and now - Bot.pg.at < (ttl or 2) then return Bot.pg.list end
+    local ok, list = pcall(function() return playerGui and playerGui:GetDescendants() or {} end)
+    Bot.pg.list = (ok and type(list) == "table") and list or {}
+    Bot.pg.at = now
+    return Bot.pg.list
+end
 -- Remove the previous load's panel BEFORE building ours. UIS connections
 -- from the old load stay live until the run check inside each handler
 -- sees the new YeonRun token (they guard on it, see dead() below).
@@ -1516,11 +1549,9 @@ local function dead()
 end
 
 local Conns = {}
+if Bot.shared then Bot.shared.YeonConns = Conns end
 local function link(conn)
-    if conn then
-        table.insert(Conns, conn)
-        pcall(function() LP:SetAttribute("YeonConns", Conns) end)
-    end
+    if conn then table.insert(Conns, conn) end
     return conn
 end
 
@@ -1993,7 +2024,7 @@ local function log(s)
     if logLabel and panel.Visible and activeName == "Main" then
         logDraw(false)
     end
-    print("[YeonINFINITY] " .. s)
+    if CFG.PrintLog then print("[YeonINFINITY] " .. s) end
 end
 
 -- pages
@@ -3289,6 +3320,10 @@ local debugLbl
 local updateBtn
 addTab("Debug")
 debugPage = Tab.Debug.page
+row(debugPage, "Print log lines to console (off = less work)", CFG.PrintLog, function(v)
+    CFG.PrintLog = v
+    Bot.saveSettings()
+end)
 local function updateSelf(force)
     local body = fetchScript()
     if not body then return false, "could not load the hosted file" end
@@ -3842,7 +3877,7 @@ end
 local function findPad(modelName, partName)
     local best, bestD = nil, math.huge
     local me = here()
-    for _, d in ipairs(WS:GetDescendants()) do
+    for _, d in ipairs(Bot.wsSnap(2)) do
         if d.Name == modelName and (d:IsA("Model") or d:IsA("Folder")) then
             local part = d:FindFirstChild(partName or "Root", true)
             if part and part:IsA("BasePart") then
@@ -3894,7 +3929,7 @@ function Bot.bestSellPad()
         return SellBest.pad, SellBest.mult, SellBest.cur, SellBest.area
     end
     local bestPart, bestMult, bestCur, bestArea
-    for _, s in ipairs(WS:GetDescendants()) do
+    for _, s in ipairs(Bot.wsSnap(5)) do
         if s.Name == "Sell" and (s:IsA("Model") or s:IsA("Folder")) then
             local mult = tonumber(s:GetAttribute("Multiplier"))
             local cur = s:GetAttribute("Currency") or "Coins"
@@ -3961,7 +3996,7 @@ function findEggByName(name)
     local best, bestD = nil, math.huge
     local me = here()
     pcall(function()
-        for _, d in ipairs(WS:GetDescendants()) do
+        for _, d in ipairs(Bot.wsSnap(8)) do
             if d:IsA("Model") and d.Name:lower() == want then
                 local dist = 0
                 pcall(function() dist = (d:GetPivot().Position - me).Magnitude end)
@@ -6009,7 +6044,7 @@ function Bot.seasonGuiTasks(force)
     if not force and os.clock() - ChalGui.at < 5 then return ChalGui.list end
     ChalGui.at = os.clock()
     local list, seen = {}, {}
-    for _, d in ipairs(playerGui:GetDescendants()) do
+    for _, d in ipairs(Bot.pgSnap(5)) do
         if d:IsA("TextLabel") then
             local txt = chalPlain(d)
             local pct = txt:find("%%") and tonumber(txt:match("^%s*(%d+)%s*%%%s*$")) or nil
@@ -6609,7 +6644,7 @@ local function giveGiftsRoot()
     local xmas = WS:FindFirstChild("Christmas26")
     local folder = xmas and xmas:FindFirstChild("GiveGifts")
     if folder then Bot._giftsRoot = folder return folder end
-    for _, d in ipairs(WS:GetDescendants()) do
+    for _, d in ipairs(Bot.wsSnap(10)) do
         if d:IsA("Folder") and d.Name == "GiveGifts" then
             Bot._giftsRoot = d
             return d
@@ -6831,7 +6866,7 @@ local function eggNorthernModel(where)
     Bot._northScanAt = nowN
     local found = nil
     pcall(function()
-        for _, d in ipairs(WS:GetDescendants()) do
+        for _, d in ipairs(Bot.wsSnap(4)) do
             if d:IsA("Model") and d.Name:lower() == "northern egg" and inPalace(d) == wantPalace then
                 found = d
                 break
@@ -7274,17 +7309,54 @@ do
     Bot.genie = { at = 0, quest = nil, why = "not read yet", sig = "",
         eggBack = nil, openTried = 0 }
 
-    local function genieLines()
-        local out = {}
-        for _, d in ipairs(playerGui:GetDescendants()) do
-            if d:IsA("TextLabel") and d.Visible then
-                local okF, fn = pcall(function() return d:GetFullName() end)
-                if okF and type(fn) == "string" and fn:lower():find("genie", 1, true) then
-                    local t = tostring(d.Text or "")
-                    if t ~= "" then out[#out + 1] = t end
-                end
+    -- v158: this was the hottest scan in the script: every 2 s it
+    -- walked all of PlayerGui and built a full path string for every
+    -- label. The Genie window is found once, kept, and only that
+    -- window is read after that.
+    local function genieUnderGenie(d)
+        local node, guard = d.Parent, 0
+        while node and node ~= playerGui and guard < 8 do
+            guard += 1
+            if node.Name:lower():find("genie", 1, true) then return true end
+            node = node.Parent
+        end
+        return false
+    end
+    local function genieRoot()
+        local r = Bot.genie.root
+        if r and r.Parent then return r end
+        Bot.genie.root = nil
+        if os.clock() - (Bot.genie.rootAt or -100) < 5 then return nil end
+        Bot.genie.rootAt = os.clock()
+        for _, d in ipairs(Bot.pgSnap(5)) do
+            if d:IsA("GuiObject") and d.Name:lower():find("genie", 1, true) then
+                Bot.genie.root = d
+                return d
             end
         end
+        return nil
+    end
+    local function genieLines()
+        local out = {}
+        local root = genieRoot()
+        local list
+        if root then
+            local okD, dl = pcall(function() return root:GetDescendants() end)
+            list = (okD and type(dl) == "table") and dl or {}
+        else
+            -- no window found: share the PlayerGui cache, at most
+            -- every 8 s, and keep the last result in between
+            if os.clock() - (Bot.genie.fallbackAt or -100) < 8 then return Bot.genie.lineCache or {} end
+            Bot.genie.fallbackAt = os.clock()
+            list = Bot.pgSnap(2)
+        end
+        for _, d in ipairs(list) do
+            if d.ClassName == "TextLabel" and d.Visible and (root or genieUnderGenie(d)) then
+                local t = tostring(d.Text or "")
+                if t ~= "" then out[#out + 1] = t end
+            end
+        end
+        Bot.genie.lineCache = out
         return out
     end
 
@@ -7294,10 +7366,11 @@ do
         if os.clock() - (Bot.genie.openTried or 0) < 25 then return false end
         Bot.genie.openTried = os.clock()
         if type(getconnections) ~= "function" then return false end
-        for _, d in ipairs(playerGui:GetDescendants()) do
+        local rootG = genieRoot()
+        local listG = rootG and rootG:GetDescendants() or Bot.pgSnap(5)
+        for _, d in ipairs(listG) do
             if d:IsA("GuiButton") then
-                local okF, fn = pcall(function() return d:GetFullName() end)
-                if okF and type(fn) == "string" and fn:lower():find("genie", 1, true) then
+                if rootG or genieUnderGenie(d) then
                     for _, sig in ipairs({ d.Activated, d.MouseButton1Click, d.MouseButton1Down }) do
                         local okC, conns = pcall(getconnections, sig)
                         for _, c in ipairs(okC and conns or {}) do pcall(function() c:Fire() end) end
@@ -7672,7 +7745,7 @@ function Bot.hatchLoopStart(my)
     if Bot.hatchLoopOn then return end
     Bot.hatchLoopOn = true
     task.spawn(function()
-        while Bot.hatchLoopOn and Bot.running and my == Bot.gen do
+        while Bot.hatchLoopOn and Bot.running and my == Bot.gen and not dead() do
             local waitS = 0.5
             local ok, err = pcall(function() waitS = hatchLoopStep() end)
             if not ok then log("hatch loop error: " .. tostring(err):sub(1, 160)) waitS = 2 end
@@ -8199,7 +8272,7 @@ function Bot.startBot()
     task.spawn(function()
         Bot.jobGen = my
         local idle = 0
-        while Bot.running and my == Bot.gen do
+        while Bot.running and my == Bot.gen and not dead() do
             if not LP.Character or not LP.Character:FindFirstChildOfClass("Humanoid") then
                 task.wait(1)
             else
@@ -9035,7 +9108,7 @@ local function chestFindWorld(name)
     local inst = chestFindRendered(name)
     if inst then return inst end
     pcall(function()
-        for _, x in ipairs(WS:GetDescendants()) do
+        for _, x in ipairs(Bot.wsSnap(2)) do
             if x.Name == name and (x:IsA("Model") or x:IsA("BasePart")) then
                 inst = x
                 break
@@ -9453,7 +9526,7 @@ function Bot.claimChests()
                     if isObby then
                         local x = nil
                         pcall(function()
-                            for _, inst in ipairs(WS:GetDescendants()) do
+                            for _, inst in ipairs(Bot.wsSnap(2)) do
                                 if inst:IsA("Model") and inst.Name == c.name then
                                     x = inst
                                     break
@@ -12263,6 +12336,10 @@ end
 if Bot._potionRebuildRows then pcall(Bot._potionRebuildRows) end
 
 function Bot.invLine()
+    -- v158: the label asked for this on every pass and each call
+    -- built the same strings again. Keep the text for one second.
+    local nowI = os.clock()
+    if Bot._invLineTxt and nowI - (Bot._invLineAt or 0) < 1 then return Bot._invLineTxt end
     local lists = Bot.invLists()
     local d = playerData()
     local rows = {
@@ -12292,7 +12369,9 @@ function Bot.invLine()
             CFG.AutoFragments and "ON" or "OFF", fc.Blue or 0, fc.Green or 0, fc.Purple or 0, fc.Rainbow or 0,
             Bot.inv.fragsUsed or 0)
     end
-    return table.concat(rows, "\n")
+    local outI = table.concat(rows, "\n")
+    Bot._invLineTxt, Bot._invLineAt = outI, os.clock()
+    return outI
 end
 
 function Bot.openInventory()
@@ -12417,7 +12496,7 @@ task.spawn(function()
         task.wait(3)
         -- v135: visible Pass tab only. Hidden now means
         -- no work; opening the tab refreshes at once.
-        if not dead() and Bot.passPageSeen and Bot.passPageSeen() then pcall(passLine) end
+        if not dead() and Bot.running and Bot.passPageSeen and Bot.passPageSeen() then pcall(passLine) end
     end
 end)
 end)
