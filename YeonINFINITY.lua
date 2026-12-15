@@ -354,6 +354,21 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v171: the game's own Auto button at the egg is now
+             pressed while the script hatches. The egg HUD has
+             Click / Click2 / Click3 (Open 1, Open 3/Multi,
+             Auto; keys E, R, T). Click3 does not hatch by
+             itself: it sets the game's active egg, and the
+             game's HotkeyService then calls its own hatch
+             (Buy3 or Buy1) every hatch cooldown while you
+             stand near the egg. The script presses that Auto
+             button (getconnections on the HUD button whose
+             label is "Auto") and keeps its own sends, so the
+             game's own hatch loop covers a missed send. New
+             Hatch row "Turn on the game's Auto button at the
+             egg (backup hatch)" (CFG.HatchGameAuto, default
+             on; saved). If the HUD button is not on screen
+             (not near the egg), the press is skipped quietly.
              v170: guild claim sends check first. The remote
              walk sent every unclaimed tier 1..50 on both
              tracks each pass, so refused sends raised the
@@ -984,6 +999,9 @@ local CFG = {
     -- its Hatch prompt uses), so the count field cannot make the
     -- batch smaller than the game allows.
     HatchUseCap = true,
+    -- v171: press the game's own Auto button (HUD Click3) at
+    -- the egg, so the game hatches on its own cooldown too.
+    HatchGameAuto = true,
     HatchStand  = 4,
     HatchWait   = 2.0,
     HatchDelay  = 0.25,
@@ -1125,7 +1143,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 170
+local YEON_VERSION = 171
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -1199,6 +1217,7 @@ function Bot.saveSettings()
         return Http:JSONEncode({
             Eggs = { EggName = CFG.EggName, HatchCount = CFG.HatchCount,
                      HatchUseCap = CFG.HatchUseCap,
+                     HatchGameAuto = CFG.HatchGameAuto,
                      HatchStand = CFG.HatchStand, Hatch = CFG.Hatch,
                      HatchDelay = CFG.HatchDelay, FastHatch = CFG.FastHatch,
                      HatchGoTo = CFG.HatchGoTo,
@@ -1289,6 +1308,7 @@ function Bot.loadSettings()
         if type(d.Eggs.EggName) == "string" and d.Eggs.EggName ~= "" then CFG.EggName = d.Eggs.EggName end
         local hc = num(d.Eggs.HatchCount) if hc then CFG.HatchCount = math.clamp(math.floor(hc), 1, 99) end
         local hcu = bool(d.Eggs.HatchUseCap) if hcu ~= nil then CFG.HatchUseCap = hcu end
+        local hga = bool(d.Eggs.HatchGameAuto) if hga ~= nil then CFG.HatchGameAuto = hga end
         local hs = num(d.Eggs.HatchStand) if hs then CFG.HatchStand = hs end
         local hb = bool(d.Eggs.Hatch) if hb ~= nil then CFG.Hatch = hb end
         local hd = num(d.Eggs.HatchDelay) if hd then CFG.HatchDelay = math.clamp(hd, 0.05, 3) end
@@ -2937,6 +2957,12 @@ end)
 -- cap moves with buffs, so it is read live on every send.
 row(hatchPage, "Hatch the game's Multi amount (off = use the field above)", CFG.HatchUseCap, function(v)
     CFG.HatchUseCap = v; Bot.saveSettings()
+end)
+-- v171: press the game's own Auto button at the egg. The game
+-- then hatches by itself on its cooldown, so a missed script
+-- send is covered. The script keeps its own sends as well.
+row(hatchPage, "Turn on the game's Auto button at the egg (backup hatch)", CFG.HatchGameAuto, function(v)
+    CFG.HatchGameAuto = v; Bot.saveSettings()
 end)
 Bot._capLbl = infoLabel(hatchPage, "game Multi amount: press READ MULTI AMOUNT", 18)
 button(hatchPage, "READ MULTI AMOUNT", COL.btn, function()
@@ -7521,6 +7547,72 @@ function Bot.multiCap()
     if not n or n < 1 then return nil, "cap not readable" end
     return math.clamp(math.floor(n), 1, 99)
 end
+-- v171: press the game's own Auto button on the egg HUD.
+-- Source (saved place): HotkeyService creates a "Hotkey" frame
+-- under PlayerGui.ScreenGui while the player is near an egg
+-- (9 studs). Clicks.Click3 is the Auto button; its label is
+-- HotkeyInfo.Text = "Auto". Click3 calls SetActiveEgg(eggName);
+-- StepAutoEgg then calls the egg's Buy3(true) or Buy1(true)
+-- every hatch cooldown while the player stays near the egg.
+-- Pressing it gives the game its own hatch loop beside ours.
+Bot.eggAuto = { egg = nil, at = 0, logAt = 0, on = false }
+function Bot.pressEggAuto(eggName)
+    if not CFG.HatchGameAuto then return false end
+    if type(getconnections) ~= "function" or not playerGui then return false end
+    local now = os.clock()
+    local st = Bot.eggAuto
+    if st.egg == eggName and now - st.at < 3 then return st.on == true end
+    local frame = nil
+    local screen = playerGui:FindFirstChild("ScreenGui")
+    frame = screen and screen:FindFirstChild("Hotkey")
+    if not frame then
+        for _, d in ipairs(Bot.pgFindName("hotkey", 1)) do
+            if d:IsA("GuiObject") and d.Parent ~= nil then frame = d break end
+        end
+    end
+    local btn = nil
+    if frame then
+        for _, b in ipairs(Bot.descOfType(frame, "GuiButton")) do
+            if b:IsA("GuiButton") then
+                for _, l in ipairs(Bot.descOfType(b, "TextLabel")) do
+                    if l:IsA("TextLabel") then
+                        local t = tostring(l.Text or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+                        if t == "auto" then btn = b break end
+                    end
+                end
+                if btn then break end
+            end
+        end
+    end
+    st.at = now
+    if not btn then
+        st.on = false
+        return false
+    end
+    local fired = false
+    for _, sig in ipairs({ btn.Activated, btn.MouseButton1Click, btn.MouseButton1Down }) do
+        local okC, conns = pcall(getconnections, sig)
+        for _, c in ipairs(okC and conns or {}) do
+            if pcall(function() c:Fire() end) then fired = true end
+        end
+    end
+    if not fired then
+        pcall(function()
+            local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
+            VU:ClickButton1(pos)
+            fired = true
+        end)
+    end
+    st.on = fired
+    st.egg = eggName
+    if fired then
+        if st.logAt == 0 or now - st.logAt > 30 then
+            st.logAt = now
+            log("hatch " .. tostring(eggName) .. ": game Auto button on (the game hatches on its own as backup)")
+        end
+    end
+    return fired
+end
 local function hatch(egg, eggName)
     eggName = eggName or CFG.EggName
     Bot.jobGen = Bot.gen
@@ -7530,6 +7622,9 @@ local function hatch(egg, eggName)
     if not egg:IsA("Model") or egg.Name:lower() ~= eggName:lower() then return false, "not an egg model" end
     local base = eggPosition(egg)
     if not base then return false, "no pivot" end
+    -- v171: while we are at the egg, turn the game's own Auto
+    -- hatch on too. Skipped quietly when the HUD is not shown.
+    pcall(Bot.pressEggAuto, eggName)
     -- v102: travel is the step's job (hatchGoToEgg). By the time the
     -- send runs the player is at the egg or within the walk-to range
     -- the reference allows (40 studs with Go to egg off).
