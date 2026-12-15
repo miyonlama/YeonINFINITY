@@ -354,6 +354,18 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v176: chest delay raised from 1 s to 2 s (teleport ->
+             wait 2 s -> unlock send, every chest kind). Ghost
+             pickup cleanup now has a second path for when the
+             game's id -> model pickup table is missing or not
+             updating: a uuid pickup model in a pickup folder that
+             stays within 8.5 studs of the player for 2 s is a
+             leftover ghost (the game's client collects pickups
+             inside 7.5 studs at once), so it is stripped. Still
+             never sends CollectPickup; collects nothing. Checked
+             the saved place: it has no live pickup ClientScript
+             (only StarterGui ScreenGui ClientScript and a shop
+             text mention), so the table path is not guaranteed.
              v175: leftover ghost pickup models on the map are
              now stripped even when AutoPickups and AutoIceShards
              are both OFF. The game's own client collects pickups
@@ -1187,7 +1199,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 175
+local YEON_VERSION = 176
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -3651,7 +3663,7 @@ local function selfTestReport()
     line("remote", Pickups.remote() and "ok" or "NOT FOUND")
     line("sent total/got", (Pickups.sent or 0) .. "/" .. (Pickups.got or 0))
     line("stripped/dropped", Pickups.stripped .. "/" .. Pickups.dropped)
-    line("ghost sweep", (Pickups.ghostClean or 0) .. " stripped | table live gate " .. (Pickups.gtLiveOk and "ok" or "waiting for a live match"))
+    line("ghost sweep", (Pickups.ghostClean or 0) .. " stripped | table live gate " .. (Pickups.gtLiveOk and "ok" or "not matched") .. " | last mode " .. tostring(Pickups.ghostMode or "near fallback ready"))
     line("sent ids held", stCount(Pickups.sentIds))
     line("game table", Pickups.gameTbl and "found" or "not found (searched every 30s)")
     L[#L + 1] = "----- guild -----"
@@ -8366,6 +8378,7 @@ Pickups = {
     gameTbl = nil, gameChunkers = nil, findAt = -100, dropped = 0, dropLogAt = 0,
 }
 Pickups.hidden = setmetatable({}, { __mode = "k" })
+Pickups.firstSeen = setmetatable({}, { __mode = "k" })
 function Pickups.remote()
     local r = Pickups.cachedRemote
     if r and r.Parent then return r end
@@ -8541,32 +8554,58 @@ end
 -- Safe gate: it waits until the table matched at least one live
 -- model, so a bad or empty table can never hide a live pickup.
 function Pickups.cleanGhosts()
+    local now = os.clock()
     local gt = Pickups.gameTbl or Pickups.findGame()
-    if type(gt) ~= "table" then return 0 end
-    local live, ghosts = 0, {}
+    if type(gt) ~= "table" then gt = nil end
+    local pos = here()
+    local havePos = pos ~= Vector3.zero
+    local live, tableGhosts, nearGhosts = 0, {}, {}
     for _, f in ipairs(pickupFolders()) do
         for _, c in ipairs(f:GetChildren()) do
             if isUuid(c.Name) and not Pickups.hidden[c] and not Pickups.gifts[c.Name] then
-                if gt[c.Name] ~= nil then
-                    live += 1
-                else
-                    ghosts[#ghosts + 1] = c
+                local seen = Pickups.firstSeen[c]
+                if not seen then Pickups.firstSeen[c] = now seen = now end
+                if gt then
+                    if gt[c.Name] ~= nil then
+                        live += 1
+                    else
+                        tableGhosts[#tableGhosts + 1] = c
+                    end
+                end
+                if havePos and now - seen >= 2 then
+                    local p = nil
+                    pcall(function()
+                        if c:IsA("Model") then p = c:GetPivot().Position
+                        else p = c:GetBoundingBox().Position end
+                    end)
+                    if p and (p - pos).Magnitude <= 8.5 then
+                        nearGhosts[#nearGhosts + 1] = c
+                    end
                 end
             end
         end
     end
-    if live > 0 then Pickups.gtLiveOk = true end
-    if not Pickups.gtLiveOk then return 0 end
+    if gt and live > 0 then Pickups.gtLiveOk = true end
+    local ghosts, mode
+    if gt and Pickups.gtLiveOk then
+        ghosts, mode = tableGhosts, "table"
+    else
+        ghosts, mode = nearGhosts, "near"
+    end
     local n = 0
     for _, c in ipairs(ghosts) do
         if c.Parent and Pickups.strip(c) then n += 1 end
     end
     if n > 0 then
         Pickups.ghostClean += n
-        local now = os.clock()
+        Pickups.ghostMode = mode
         if now - Pickups.ghostLogAt >= 30 then
             Pickups.ghostLogAt = now
-            log(("pickups: stripped %d leftover ghost model(s) the game left on the map"):format(n))
+            if mode == "table" then
+                log(("pickups: stripped %d leftover ghost model(s) the game left on the map"):format(n))
+            else
+                log(("pickups: stripped %d leftover ghost model(s) near you (live pickup table not available)"):format(n))
+            end
         end
     end
     return n
@@ -9724,12 +9763,11 @@ local function chestGoTo(inst)
         teleAt = os.clock()
         task.wait(0.35)
     end
-    -- v172: settle wait. The server needs about 1 s after the
-    -- teleport before it accepts a chest open; the old 0.35 s
-    -- alone made opens fail now and then. Wait until 1.0 s after
-    -- the last teleport before any prompt press or remote send.
+    -- v176: settle wait raised to 2 s (v172 was 1.0 s). Server
+    -- gets 2 s after the LAST teleport before any prompt press or
+    -- remote send for unlock.
     local sinceT = os.clock() - teleAt
-    if sinceT < 1.0 then task.wait(1.0 - sinceT) end
+    if sinceT < 2.0 then task.wait(2.0 - sinceT) end
     local dist = nil
     pcall(function()
         local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
