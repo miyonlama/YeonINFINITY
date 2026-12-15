@@ -354,6 +354,17 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v173: gem genie rarity quests now switch to a fixed
+             egg per rarity instead of the chosen egg / Infinity
+             Egg: common -> Common Egg, unique -> Magma Egg,
+             rare -> Ice Shard Egg, epic -> Spikey Egg,
+             legendary -> Spikey Egg. These eggs sit in the
+             Overworld egg plaza, so no Hesper/Heights trip.
+             "unique" was missing from the genie rarity words, so
+             a "hatch X unique pets" quest stayed a plain hatch
+             quest; added. Rarities above legendary keep the old
+             rule (chosen egg if its pool lists it, else Infinity
+             Egg). EGG_INFO name fixed to the real "Ice Shard Egg".
              v172: chest opens waited only 0.35 s after the chest
              teleport (chestGoTo) before the prompt press or the
              remote send, and the server sometimes refused or
@@ -1152,7 +1163,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 172
+local YEON_VERSION = 173
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -7154,7 +7165,7 @@ end
 -- no island/world fields. Def values win; this only backs them up.
 local EGG_INFO = {
     ["Common Egg"] = { "The Overworld", nil }, ["Spotted Egg"] = { "The Overworld", nil },
-    ["Iceshard Egg"] = { "The Overworld", nil },
+    ["Ice Shard Egg"] = { "The Overworld", nil },
     ["Spikey Egg"] = { "The Overworld", "Floating Island" },
     ["Magma Egg"] = { "The Overworld", "Outer Space" }, ["Crystal Egg"] = { "The Overworld", "Outer Space" },
     ["Lunar Egg"] = { "The Overworld", "Twilight" },
@@ -7839,7 +7850,7 @@ end
 -- otherwise it hatches the Infinity egg, and the pick comes back
 -- when the quest is done.
 do
-    local RARITIES = { "common", "uncommon", "rare", "epic", "legendary",
+    local RARITIES = { "common", "unique", "uncommon", "rare", "epic", "legendary",
         "mythical", "exotic", "divine", "ancient", "secret", "godly", "celestial" }
     Bot.genie = { at = 0, quest = nil, why = "not read yet", sig = "",
         eggBack = nil, openTried = 0 }
@@ -8033,10 +8044,23 @@ do
         return nil
     end
 
-    -- The egg a rarity quest hatches: the chosen one when its pool
-    -- lists the rarity, otherwise the Infinity egg.
+    -- v173: fixed egg per rarity for the Overworld egg plaza
+    -- (no trip to the heights). Rarities above legendary keep
+    -- the old rule below.
+    local GENIE_RARITY_EGG = {
+        common = "Common Egg",
+        unique = "Magma Egg",
+        rare = "Ice Shard Egg",
+        epic = "Spikey Egg",
+        legendary = "Spikey Egg",
+    }
+    -- The egg a rarity quest hatches: the fixed plaza egg when one
+    -- is listed, else the chosen one when its pool lists the
+    -- rarity, otherwise the Infinity egg.
     function Bot.genieTargetEgg(rarity)
         if type(rarity) ~= "string" then return nil end
+        local fixed = GENIE_RARITY_EGG[rarity:lower()]
+        if fixed then return fixed end
         if Bot.genieEggHas(CFG.EggName, rarity) == true then return CFG.EggName end
         return Bot.genieInfinityEgg()
     end
