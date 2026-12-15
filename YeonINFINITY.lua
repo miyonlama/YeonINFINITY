@@ -354,6 +354,13 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v179: Onboarding World 2 button now only teleports to
+             every island of Minigame Paradise (Bot.worldVisit). It
+             no longer checks coins, goes to Zen or presses the portal
+             pay flow. worldNode/worldIslands now find the world and
+             its Islands/Areas folder loosely (case/contains), and
+             also look directly under Workspace. Logs each island
+             Teleport sent/refused.
              v178: SPY CHEST CLICKS button moved from the Chests tab
              to the Debug tab. No logic change.
              v177: spy hook fix. Pressing SPY CHEST CLICKS again while
@@ -1212,7 +1219,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 178
+local YEON_VERSION = 179
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -2745,9 +2752,18 @@ resyncBtn = button(onbPage, "RESYNC DATA", COL.btn, function() end)
 spacer(onbPage, 2)
 caption(onbPage, "WORLDS (ZEN PORTALS)")
 local worldLbl = infoLabel(onbPage, "worlds: not tried", 34)
-worldTwoBtn = button(onbPage, "UNLOCK + VISIT WORLD 2 (1B COINS)", COL.btn, function()
+worldTwoBtn = button(onbPage, "TELEPORT ALL WORLD 2 ISLANDS", COL.btn, function()
     if dead() then return end
-    task.spawn(function() pcall(Bot.worldUnlock, "Minigame Paradise") end)
+    task.spawn(function()
+        if Bot.worlds and Bot.worlds.busy then
+            log("worlds: busy with another world - wait")
+            return
+        end
+        Bot.worlds.busy = true
+        local ok, err = pcall(Bot.worldVisit, "Minigame Paradise")
+        if not ok then log("worlds: visit error " .. tostring(err):sub(1, 140)) end
+        Bot.worlds.busy = false
+    end)
 end)
 worldThreeBtn = button(onbPage, "UNLOCK + VISIT WORLD 3 (2.5B COINS)", COL.btn, function()
     if dead() then return end
@@ -10606,8 +10622,27 @@ local WORLD_LABEL = { ["Minigame Paradise"] = "world 2", ["Seven Seas"] = "world
 Bot.worlds = { busy = false, note = "not tried" }
 
 local function worldNode(worldName)
+    -- v179: exact name first, then case/contains match. Also check
+    -- Workspace directly (some worlds are not under a Worlds folder).
+    local want = tostring(worldName or ""):lower()
+    local token = WORLD_PORTAL[worldName]
+    local function worldPick(parent)
+        if not parent then return nil end
+        local exact = parent:FindFirstChild(worldName)
+        if exact then return exact end
+        for _, c in ipairs(parent:GetChildren()) do
+            local n = type(c.Name) == "string" and c.Name:lower() or ""
+            if n == want or (token and n:find(token, 1, true)) then return c end
+        end
+        return nil
+    end
     local worlds = WS:FindFirstChild("Worlds")
-    return worlds and worlds:FindFirstChild(worldName)
+    local hit = worldPick(worlds) or worldPick(WS)
+    if hit then return hit end
+    -- last try: any matching top model below Workspace
+    local ok, deep = pcall(function() return WS:FindFirstChild(worldName, true) end)
+    if ok and deep and deep:IsA("Model") then return deep end
+    return nil
 end
 
 -- A Spawn part for an island: direct child first, then inside
@@ -10627,7 +10662,16 @@ end
 
 local function worldIslands(worldName)
     local w = worldNode(worldName)
-    local holder = w and (w:FindFirstChild("Islands") or w:FindFirstChild("Areas"))
+    if not w then return {}, nil end
+    local holder = w:FindFirstChild("Islands") or w:FindFirstChild("Areas")
+    if not holder then
+        local ok, deep = pcall(function() return w:FindFirstChild("Islands", true) end)
+        if ok and deep then holder = deep end
+    end
+    if not holder then
+        local okA, deepA = pcall(function() return w:FindFirstChild("Areas", true) end)
+        if okA and deepA then holder = deepA end
+    end
     local out = {}
     if holder then
         for _, c in ipairs(holder:GetChildren()) do
