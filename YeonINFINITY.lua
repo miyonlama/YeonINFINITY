@@ -354,6 +354,8 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v178: SPY CHEST CLICKS button moved from the Chests tab
+             to the Debug tab. No logic change.
              v177: spy hook fix. Pressing SPY CHEST CLICKS again while
              a spy is still running stacked __namecall hooks; logs
              doubled and stale hooks kept logging after "spy done"
@@ -1210,7 +1212,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 177
+local YEON_VERSION = 178
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -3211,13 +3213,6 @@ chestNowBtn = button(chestPage, "CHECK CHESTS NOW", COL.btn, function()
     if dead() then return end
     Bot.chestCheck()
 end)
--- v79: learn the real call for one chest. Click the spy, then click a
--- chest's own Unlock button in the game; the log prints the remote
--- name and the arguments the game itself sends.
-chestSpyBtn = button(chestPage, "SPY CHEST CLICKS (25 s)", COL.btn, function()
-    if dead() then return end
-    Bot.chestSpy(25)
-end)
 local _chestSeed = pcall(function() if Bot.chestLine then Bot.chestLine() end end)
 
 --------------------------------------------------------------------- shops tab
@@ -3763,6 +3758,15 @@ debugPage = Tab.Debug.page
 row(debugPage, "Print log lines to console (off = less work)", CFG.PrintLog, function(v)
     CFG.PrintLog = v
     Bot.saveSettings()
+end)
+spacer(debugPage, 2)
+caption(debugPage, "SPY")
+-- v79: learn the real call for one chest. Click the spy, then click a
+-- chest's own Unlock button in the game; the log prints the remote
+-- name and the arguments the game itself sends. v178: moved here.
+chestSpyBtn = button(debugPage, "SPY CHEST CLICKS (25 s)", COL.btn, function()
+    if dead() then return end
+    Bot.chestSpy(25)
 end)
 local function updateSelf(force)
     local body = fetchScript()
