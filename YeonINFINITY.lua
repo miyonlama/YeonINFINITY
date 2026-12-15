@@ -354,6 +354,17 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v177: spy hook fix. Pressing SPY CHEST CLICKS again while
+             a spy is still running stacked __namecall hooks; logs
+             doubled and stale hooks kept logging after "spy done"
+             (v176 log had spy #7/#8 after done). New spy now
+             restores the previous hook first and uses one generation
+             timer, so only one hook and one done line are active.
+             v177 note from the royal chest spy: the third argument
+             of UnlockRiftChest(key, multi) is the multi flag, not a
+             result. false = single open (keybind 1), true = multi
+             open (keybind 3). Both are valid opens; false opens one
+             chest, so false lines that opened chests are normal.
              v176: chest delay raised from 1 s to 2 s (teleport ->
              wait 2 s -> unlock send, every chest kind). Ghost
              pickup cleanup now has a second path for when the
@@ -1199,7 +1210,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 176
+local YEON_VERSION = 177
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -10528,6 +10539,7 @@ end
 -- seconds. The user clicks a chest's own Unlock button during that
 -- time, so the log shows the exact remote name and arguments the
 -- game itself uses for that chest.
+Bot.spy = nil
 function Bot.chestSpy(seconds)
     seconds = tonumber(seconds) or 25
     local gm = nil
@@ -10536,9 +10548,15 @@ function Bot.chestSpy(seconds)
         log("spy: this executor has no getrawmetatable - no spy")
         return
     end
+    -- v177: stop any running spy first, so hooks never stack.
+    local prev = Bot.spy
+    pcall(function() setreadonly(gm, false) end)
+    if prev and prev.gm == gm and prev.old then
+        pcall(function() gm.__namecall = prev.old end)
+    end
+    local gen = ((prev and prev.gen) or 0) + 1
     local count, shown = 0, 0
     local old = gm.__namecall
-    pcall(function() setreadonly(gm, false) end)
     gm.__namecall = newcclosure(function(self, ...)
         local a = table.pack(...)
         local ok, err = pcall(function()
@@ -10555,9 +10573,13 @@ function Bot.chestSpy(seconds)
         if not ok then log("spy hook error: " .. tostring(err)) end
         return old(self, ...)
     end)
+    Bot.spy = { gm = gm, old = old, gen = gen }
     log(("spy on for %ds | click a chest Unlock now"):format(seconds))
     task.delay(seconds, function()
+        local cur = Bot.spy
+        if not cur or cur.gen ~= gen then return end
         pcall(function() gm.__namecall = old setreadonly(gm, true) end)
+        Bot.spy = nil
         log(("spy done | %d FireServer call(s) seen"):format(count))
     end)
 end
