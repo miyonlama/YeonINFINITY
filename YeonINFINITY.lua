@@ -354,6 +354,15 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v172: chest opens waited only 0.35 s after the chest
+             teleport (chestGoTo) before the prompt press or the
+             remote send, and the server sometimes refused or
+             missed that open. chestGoTo now waits until 1.0 s
+             after the LAST teleport (the optional re-teleport
+             restarts the timer) before it returns the distance,
+             so every chest kind (world, event, key, obby, rift,
+             season) opens at least 1 s after the jump. Prompt
+             paths add their own prompt scan after this wait.
              v171: the game's own Auto button at the egg is now
              pressed while the script hatches. The egg HUD has
              Click / Click2 / Click3 (Open 1, Open 3/Multi,
@@ -1143,7 +1152,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 171
+local YEON_VERSION = 172
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -9589,6 +9598,7 @@ local function chestGoTo(inst)
         Bot.moveBypass = true goTo(stand) Bot.moveBypass = false
     end
     Bot.moveUntil = os.clock() + 10
+    local teleAt = os.clock()
     task.wait(0.35)
     -- Re-teleport once (v60) if another loop won the race.
     local d1 = nil
@@ -9610,8 +9620,15 @@ local function chestGoTo(inst)
             Bot.moveBypass = true goTo(stand) Bot.moveBypass = false
         end
         Bot.moveUntil = os.clock() + 10
+        teleAt = os.clock()
         task.wait(0.35)
     end
+    -- v172: settle wait. The server needs about 1 s after the
+    -- teleport before it accepts a chest open; the old 0.35 s
+    -- alone made opens fail now and then. Wait until 1.0 s after
+    -- the last teleport before any prompt press or remote send.
+    local sinceT = os.clock() - teleAt
+    if sinceT < 1.0 then task.wait(1.0 - sinceT) end
     local dist = nil
     pcall(function()
         local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
