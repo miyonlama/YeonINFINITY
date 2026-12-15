@@ -354,6 +354,18 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v175: leftover ghost pickup models on the map are
+             now stripped even when AutoPickups and AutoIceShards
+             are both OFF. The game's own client collects pickups
+             within 7.5 studs and leaves the model behind; the
+             script only stripped its own sends, so those ghosts
+             piled up while the switches were off. A read-only
+             cleanup now compares uuid models in the pickup folders
+             with the game's live pickup table (id -> model) and
+             strips the models the table no longer holds. It never
+             sends CollectPickup, so it collects nothing. It runs
+             only after the table is found and has matched at least
+             one live model (so it cannot hide live pickups).
              v174: guild claim spam stopped. v170 refused-tier
              memory was wiped every pass when the claims count or
              the drive text moved, or when any window button was
@@ -1175,7 +1187,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 174
+local YEON_VERSION = 175
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -3639,6 +3651,7 @@ local function selfTestReport()
     line("remote", Pickups.remote() and "ok" or "NOT FOUND")
     line("sent total/got", (Pickups.sent or 0) .. "/" .. (Pickups.got or 0))
     line("stripped/dropped", Pickups.stripped .. "/" .. Pickups.dropped)
+    line("ghost sweep", (Pickups.ghostClean or 0) .. " stripped | table live gate " .. (Pickups.gtLiveOk and "ok" or "waiting for a live match"))
     line("sent ids held", stCount(Pickups.sentIds))
     line("game table", Pickups.gameTbl and "found" or "not found (searched every 30s)")
     L[#L + 1] = "----- guild -----"
@@ -8347,7 +8360,7 @@ end
 Pickups = {
     queue = {}, qn = 0, sentIds = {}, sent = 0, got = 0, known = {}, gifts = {},
     shapes = {}, removed = 0, stripped = 0, roots = {}, cachedRemote = nil,
-    hidden = nil, scanAt = 0,
+    hidden = nil, scanAt = 0, ghostClean = 0, gtLiveOk = false, ghostLogAt = 0,
     -- v101: single release watcher + guarded game-table drop.
     holdWanted = false, holdDeadline = 0, watcherOn = false,
     gameTbl = nil, gameChunkers = nil, findAt = -100, dropped = 0, dropLogAt = 0,
@@ -8518,6 +8531,46 @@ end
 local function isUuid(s)
     return type(s) == "string" and s:match("^%x+%-%x+%-%x+%-%x+%-%x+$") ~= nil
 end
+-- v175: the game's own client collects pickups within 7.5 studs
+-- and leaves the model behind as a ghost. Those ghosts piled up
+-- while both pickup switches were off, because the script only
+-- stripped models it sent itself. The game keeps live pickups in
+-- an id -> model table; a uuid model in a pickup folder that is
+-- absent from that table is a leftover ghost. This sweep strips
+-- it and never sends CollectPickup, so it collects nothing.
+-- Safe gate: it waits until the table matched at least one live
+-- model, so a bad or empty table can never hide a live pickup.
+function Pickups.cleanGhosts()
+    local gt = Pickups.gameTbl or Pickups.findGame()
+    if type(gt) ~= "table" then return 0 end
+    local live, ghosts = 0, {}
+    for _, f in ipairs(pickupFolders()) do
+        for _, c in ipairs(f:GetChildren()) do
+            if isUuid(c.Name) and not Pickups.hidden[c] and not Pickups.gifts[c.Name] then
+                if gt[c.Name] ~= nil then
+                    live += 1
+                else
+                    ghosts[#ghosts + 1] = c
+                end
+            end
+        end
+    end
+    if live > 0 then Pickups.gtLiveOk = true end
+    if not Pickups.gtLiveOk then return 0 end
+    local n = 0
+    for _, c in ipairs(ghosts) do
+        if c.Parent and Pickups.strip(c) then n += 1 end
+    end
+    if n > 0 then
+        Pickups.ghostClean += n
+        local now = os.clock()
+        if now - Pickups.ghostLogAt >= 30 then
+            Pickups.ghostLogAt = now
+            log(("pickups: stripped %d leftover ghost model(s) the game left on the map"):format(n))
+        end
+    end
+    return n
+end
 -- Send one pickup id (once), then strip its ghost at once.
 local function collectId(r, id)
     if not Bot.botLive() then return false end
@@ -8632,6 +8685,18 @@ task.spawn(function()
             end
         end
         task.wait(1)
+    end
+end)
+
+-- v175: ghost sweep runs while the script runs, even when both
+-- pickup switches are OFF. It collects nothing; it only strips
+-- models the game's live pickup table no longer holds.
+task.spawn(function()
+    while true do
+        if dead() then break end
+        task.wait(2)
+        if dead() then break end
+        if Bot.running and not dead() then pcall(Pickups.cleanGhosts) end
     end
 end)
 
