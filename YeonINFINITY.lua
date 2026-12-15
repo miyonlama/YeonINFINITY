@@ -354,6 +354,18 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v174: guild claim spam stopped. v170 refused-tier
+             memory was wiped every pass when the claims count or
+             the drive text moved, or when any window button was
+             pressed, so an active guild or a stale "Claimed"
+             button (text holds "claim") resend every locked tier
+             again and again. Now the refused set is sticky for
+             the season (only a new season clears it), "Claimed"
+             and disabled buttons are never pressed, a window
+             button round stops when the claim count did not grow,
+             and each refused remote send closes its notice popup
+             at once (quietly). The popup shows at most once per
+             learned tier in a session.
              v173: gem genie rarity quests now switch to a fixed
              egg per rarity instead of the chosen egg / Infinity
              Egg: common -> Common Egg, unique -> Magma Egg,
@@ -1163,7 +1175,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 173
+local YEON_VERSION = 174
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -11192,7 +11204,16 @@ function Bot.guildClaimButtons()
             local label = txt:lower()
             -- v161: a hidden tab (Global) still holds live buttons,
             -- so Visible is not a filter here; only the text is.
-            if label:find("claim", 1, true) then out[#out + 1] = d end
+            -- v174: "Claimed" also holds "claim"; skip it, and skip
+            -- disabled buttons (Active/Interactable false), so a
+            -- spent or dead Claim button is never pressed again.
+            if label:find("claim", 1, true) and not label:find("claimed", 1, true) then
+                local enabled = true
+                pcall(function()
+                    if d.Active == false or d.Interactable == false then enabled = false end
+                end)
+                if enabled then out[#out + 1] = d end
+            end
         end
     end
     return out
@@ -11201,7 +11222,7 @@ end
 -- Closes the game's "That reward is not unlocked yet." notice, and
 -- the same shape for a guild notice. Runs after a claim pass and on
 -- a slow loop, so a popup never sits on the screen.
-function Bot.guildNoticeClose()
+function Bot.guildNoticeClose(quiet)
     local closed = 0
     local labels = {}
     pcall(function() labels = playerGui:GetDescendantsOfType("TextLabel") end)
@@ -11229,7 +11250,7 @@ function Bot.guildNoticeClose()
             end
         end
     end
-    if closed > 0 then log(("guild: closed %d notice popup(s)"):format(closed)) end
+    if closed > 0 and not quiet then log(("guild: closed %d notice popup(s)"):format(closed)) end
     return closed
 end
 
@@ -11274,6 +11295,8 @@ function Bot.claimGuild(force)
     if root then
         for _ = 1, 6 do
             if not Bot.botLive() then break end
+            local beforeRound = 0
+            for _ in pairs(claims) do beforeRound += 1 end
             local btns = Bot.guildClaimButtons()
             local hit = 0
             for _, b in ipairs(btns) do
@@ -11290,6 +11313,13 @@ function Bot.claimGuild(force)
             local _, s1, c1 = guildClaimsOf(d)
             season = s1 or season
             claims = c1
+            -- v174: a press must move the claim count. A button that
+            -- fires but claims nothing (spent/stale) is not pressed
+            -- again in this pass, so it cannot raise the notice
+            -- popup six times.
+            local afterRound = 0
+            for _ in pairs(claims) do afterRound += 1 end
+            if afterRound <= beforeRound then break end
         end
     end
     -- v170: check before sending. A tier refused by the server
@@ -11305,20 +11335,21 @@ function Bot.claimGuild(force)
     -- tier that unlocks mid-session is still reached.
     local set = Bot.guildClaimSet(claims)
     local seasonKey = tostring(season or "?")
+    -- v174: the refused set is sticky for the whole season. v170
+    -- cleared it whenever the claims count or the drive text moved,
+    -- and whenever a window button was pressed. An active guild or
+    -- a stale "Claimed" button therefore wiped the memory every
+    -- pass, and the walk resent every locked tier again and again
+    -- (notice popup spam). Now only a new season clears it. A tier
+    -- that unlocks later is claimed by the window Claim button
+    -- pass; locked tiers are learned again on the next session load.
     if Bot._guildRefusedSeason ~= seasonKey then
         Bot._guildRefusedSeason = seasonKey
         Bot._guildRefused = { Guild = {}, Global = {} }
-        Bot._guildRefusedClaims = before
-        Bot._guildRefusedDrive = drive
     end
     if type(Bot._guildRefused) ~= "table" then Bot._guildRefused = { Guild = {}, Global = {} } end
     if type(Bot._guildRefused.Guild) ~= "table" then Bot._guildRefused.Guild = {} end
     if type(Bot._guildRefused.Global) ~= "table" then Bot._guildRefused.Global = {} end
-    if before ~= (Bot._guildRefusedClaims or -1) or drive ~= (Bot._guildRefusedDrive or "") or pressed > 0 then
-        Bot._guildRefused = { Guild = {}, Global = {} }
-        Bot._guildRefusedClaims = before
-        Bot._guildRefusedDrive = drive
-    end
     local landed, refused, skipped = 0, 0, 0
     local walk = {}
     for _, track in ipairs({ "Guild", "Global" }) do
@@ -11346,6 +11377,10 @@ function Bot.claimGuild(force)
                         if firstRef == 0 then firstRef = tier end
                         -- v163: no stop here. Claimed keys have gaps,
                         -- so higher tiers sit above a refused one.
+                        -- v174: close the notice this refusal raised
+                        -- at once, quietly, so it never sits on screen
+                        -- while the walk goes on.
+                        pcall(Bot.guildNoticeClose, true)
                     end
                 end
             end
