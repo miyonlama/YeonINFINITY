@@ -358,6 +358,13 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v194: pet teams (EquipTeam). New Teams tab with 6
+             dropdowns: hatching, world 1, world 2, world 3, candycane,
+             ice shard. List size auto-detected from d.Teams count,
+             else from Pets Mastery (7 = 2, 13 = +2, 16 = +3, 17 = +4).
+             Hatching team goes on before every hatch; other teams by
+             where the player stands (IcePalace, Christmas26, world
+             1/2/3 via WorldUtil). AutoTeams toggle + saved settings.
              v193: auto obby added for the Seven Seas Classic Island
              obbies (was missing; only the obby chest key open was
              in the file). Sequence from the reference spy:
@@ -1305,6 +1312,14 @@ local CFG = {
     ObbyEasy    = true,
     ObbyMedium  = true,
     ObbyHard    = true,
+    -- v194 pet teams (EquipTeam). AutoTeams gates the whole Teams tab.
+    AutoTeams   = true,
+    TeamHatch   = "Off",
+    TeamWorld1  = "Off",
+    TeamWorld2  = "Off",
+    TeamWorld3  = "Off",
+    TeamCandy   = "Off",
+    TeamIce     = "Off",
 
     -- webhook
     WebhookURL  = "",
@@ -1317,7 +1332,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 193
+local YEON_VERSION = 194
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -1406,6 +1421,10 @@ function Bot.saveSettings()
             AutoFish = CFG.AutoFish,
             AutoObby = CFG.AutoObby,
             Obby = { Easy = CFG.ObbyEasy, Medium = CFG.ObbyMedium, Hard = CFG.ObbyHard },
+            AutoTeams = CFG.AutoTeams,
+            Teams = { Hatch = CFG.TeamHatch, World1 = CFG.TeamWorld1,
+                      World2 = CFG.TeamWorld2, World3 = CFG.TeamWorld3,
+                      Candycane = CFG.TeamCandy, IceShard = CFG.TeamIce },
             AutoPrizes = CFG.AutoPrizes,
             AutoMiles = CFG.AutoMiles, AutoDaily = CFG.AutoDaily,
             AutoPlay = CFG.AutoPlay, AutoPass = CFG.AutoPass,
@@ -1504,7 +1523,7 @@ function Bot.loadSettings()
                          "AutoChests", "AutoPeppermint", "AutoPresentRain",
                          "KeyNoLimit", "ChestFast",
                          "AutoBoxes", "GiftAnywhere", "AutoEggItems", "AutoFragments", "Mastery", "AntiLag",
-                         "PrintLog", "AutoFish", "AutoObby" }) do
+                         "PrintLog", "AutoFish", "AutoObby", "AutoTeams" }) do
         local b = bool(d[k]) if b ~= nil then CFG[k] = b end
     end
     -- v162: AutoGuild loaded OFF by default before v162 and the
@@ -1532,6 +1551,13 @@ function Bot.loadSettings()
     if type(d.Obby) == "table" then
         for k, cfgKey in pairs({ Easy = "ObbyEasy", Medium = "ObbyMedium", Hard = "ObbyHard" }) do
             local b = bool(d.Obby[k]) if b ~= nil then CFG[cfgKey] = b end
+        end
+    end
+    if type(d.Teams) == "table" then
+        for k, cfgKey in pairs({ Hatch = "TeamHatch", World1 = "TeamWorld1", World2 = "TeamWorld2",
+                                 World3 = "TeamWorld3", Candycane = "TeamCandy", IceShard = "TeamIce" }) do
+            local v = d.Teams[k]
+            if type(v) == "string" and (v == "Off" or v:match("^Team %d+$")) then CFG[cfgKey] = v end
         end
     end
     if type(d.Mini) == "table" then
@@ -2572,7 +2598,7 @@ local function addTab(name)
     }, tabsBar)
     corner(btn, 7)
     local letters = { Onboarding = "ON", Main = "MA", Event = "EV", Hatch = "HA",
-        Rewards = "RW", Pass = "PA", Chests = "CH", Mastery = "MY", Shrine = "SH",
+        Rewards = "RW", Pass = "PA", Chests = "CH", Mastery = "MY", Shrine = "SH", Teams = "TM",
         Inventory = "IN", Potions = "PO", Webhook = "WH", Debug = "DB" }
     local badge = new("TextLabel", {
         Size = UDim2.fromOffset(26, 20),
@@ -3479,6 +3505,153 @@ Bot.masteryPlanBtn = button(Tab.Mastery.page, "SHOW PLAN IN LOG", COL.btn, funct
     log("mastery plan: " .. Bot.masteryPlanText())
     log("mastery state: " .. tostring(Bot.mastery.note))
 end)
+
+--------------------------------------------------------------------- teams tab (v194)
+-- Pet teams: one dropdown per place. The game's TeamEquipped data says
+-- which team is on; EquipTeam(n) is the spy-confirmed remote. The list
+-- size comes from d.Teams when readable, else from the Pets Mastery
+-- levels (wiki: Teams I lvl 7, Teams II lvl 13 (+2), Teams III lvl 16
+-- (+3), Teams IV lvl 17 (+4); base 2 teams).
+addTab("Teams")
+Bot.teamPage = Tab.Teams.page
+caption(Bot.teamPage, "AUTO PET TEAMS (EquipTeam)")
+Bot.teamAutoToggle = row(Bot.teamPage, "Auto equip teams for the current place", CFG.AutoTeams, function(v)
+    CFG.AutoTeams = v
+    Bot.saveSettings()
+end)
+caption(Bot.teamPage, "TEAM FOR EACH PLACE (DROPDOWN)")
+Bot.teamDrops = {}
+Bot.teamDropMake = function(parent, text, cfgKey)
+    local f = card(parent, 34)
+    new("TextLabel", {
+        Size = UDim2.new(1, -150, 1, 0),
+        Position = UDim2.fromOffset(10, 0),
+        BackgroundTransparency = 1,
+        Text = text,
+        TextColor3 = COL.text,
+        Font = Enum.Font.Gotham,
+        TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 12,
+    }, f)
+    local btn = new("TextButton", {
+        Size = UDim2.fromOffset(120, 24),
+        Position = UDim2.new(1, -128, 0.5, -12),
+        BackgroundColor3 = COL.btn,
+        Text = tostring(CFG[cfgKey] or "Off") .. "  v",
+        TextColor3 = COL.text,
+        Font = Enum.Font.GothamBold,
+        TextSize = 12,
+        BorderSizePixel = 0,
+        ZIndex = 13,
+        AutoButtonColor = false,
+    }, f)
+    corner(btn, 5)
+    local list = new("ScrollingFrame", {
+        Size = UDim2.new(1, -8, 0, 0),
+        Position = UDim2.fromOffset(4, 36),
+        BackgroundColor3 = COL.bg,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 4,
+        CanvasSize = UDim2.new(0, 0, 0, 0),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        Visible = false,
+        ZIndex = 13,
+    }, f)
+    new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, list)
+    new("UIPadding", { PaddingBottom = UDim.new(0, 6) }, list)
+    local dr = { frame = f, btn = btn, list = list, key = cfgKey, text = text, open = false, sig = nil }
+    btn.MouseButton1Click:Connect(function()
+        if dead() then return end
+        for _, o in ipairs(Bot.teamDrops) do
+            if o ~= dr and o.open then
+                o.open = false
+                o.list.Visible = false
+                o.frame.Size = UDim2.new(1, -4, 0, 34)
+            end
+        end
+        dr.open = not dr.open
+        dr.sig = nil
+        list.Visible = dr.open
+        f.Size = UDim2.new(1, -4, 0, 34)
+        if dr.open and Bot.teamDropRefresh then pcall(Bot.teamDropRefresh) end
+    end)
+    Bot.teamDrops[#Bot.teamDrops + 1] = dr
+end
+Bot.teamDropRefresh = function()
+    local max = 0
+    if Bot.teamMax then
+        local okM, m = pcall(Bot.teamMax)
+        if okM and type(m) == "number" then max = m end
+    end
+    for _, dr in ipairs(Bot.teamDrops or {}) do
+        local cur = tostring(CFG[dr.key] or "Off")
+        dr.btn.Text = cur .. (dr.open and "  ^" or "  v")
+        if dr.open then
+            local opts = { "Off" }
+            for i = 1, math.max(max, 1) do opts[#opts + 1] = "Team " .. i end
+            local have = false
+            for _, o in ipairs(opts) do if o == cur then have = true break end end
+            if not have and cur ~= "Off" then table.insert(opts, 2, cur) end
+            local sig = table.concat(opts, "|")
+            if dr.sig ~= sig then
+                dr.sig = sig
+                for _, c in ipairs(dr.list:GetChildren()) do c:Destroy() end
+                new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, dr.list)
+                new("UIPadding", { PaddingBottom = UDim.new(0, 6) }, dr.list)
+                for _, o in ipairs(opts) do
+                    local opt = o
+                    local b = new("TextButton", {
+                        Size = UDim2.new(1, -6, 0, 24),
+                        BackgroundColor3 = COL.panel,
+                        Text = "  " .. opt,
+                        TextColor3 = COL.text,
+                        Font = Enum.Font.Gotham,
+                        TextSize = 12,
+                        TextXAlignment = Enum.TextXAlignment.Left,
+                        BorderSizePixel = 0,
+                        ZIndex = 14,
+                        AutoButtonColor = false,
+                    }, dr.list)
+                    corner(b, 5)
+                    b.MouseButton1Click:Connect(function()
+                        if dead() then return end
+                        CFG[dr.key] = opt
+                        Bot.saveSettings()
+                        dr.open = false
+                        dr.sig = nil
+                        dr.list.Visible = false
+                        dr.frame.Size = UDim2.new(1, -4, 0, 34)
+                        dr.btn.Text = opt .. "  v"
+                        log(("teams: %s = %s"):format(dr.text, opt))
+                        Bot.teamDropRefresh()
+                    end)
+                end
+            end
+            local rows = math.min(#opts, 6)
+            dr.list.Size = UDim2.new(1, -8, 0, rows * 28 + 8)
+            dr.frame.Size = UDim2.new(1, -4, 0, 34 + rows * 28 + 14)
+        else
+            dr.frame.Size = UDim2.new(1, -4, 0, 34)
+        end
+    end
+end
+Bot.teamDropMake(Bot.teamPage, "Hatching team (while hatching eggs)", "TeamHatch")
+Bot.teamDropMake(Bot.teamPage, "World 1 team (The Overworld)", "TeamWorld1")
+Bot.teamDropMake(Bot.teamPage, "World 2 team (Minigame Paradise)", "TeamWorld2")
+Bot.teamDropMake(Bot.teamPage, "World 3 team (Seven Seas)", "TeamWorld3")
+Bot.teamDropMake(Bot.teamPage, "Candycane team (Christmas event)", "TeamCandy")
+Bot.teamDropMake(Bot.teamPage, "Ice shard team (Ice Palace)", "TeamIce")
+Bot.teamLbl = infoLabel(Bot.teamPage, "teams: reading data", 60)
+Bot.teamNowBtn = button(Bot.teamPage, "EQUIP TEAM FOR THIS PLACE NOW", COL.btn, function()
+    if dead() then return end
+    local ok = false
+    if Bot.teamTick then ok = Bot.teamTick(true) end
+    if Bot.teamRefresh then pcall(Bot.teamRefresh) end
+    setFooter(ok and "team equip sent" or "no team picked for this place")
+end)
+spacer(Bot.teamPage, 2)
+infoLabel(Bot.teamPage, "v194: Pet teams via EquipTeam(n), n = team number in the game menu (spy: EquipTeam 3 -> TeamEquipped 3). List size: live d.Teams count, else Pets Mastery: level 7 = 2 teams, 13 = +2, 16 = +3, 17 = +4. Hatching team goes on before every hatch and wins for 8 s after; other places pick by where you stand (Ice Palace = ice shard, Christmas26 = candycane, else world 1/2/3).", 120)
 
 -- Shrines (v88)
 addTab("Shrine")
@@ -4487,6 +4660,123 @@ local function fire(key, ...)
     return (pcall(function()
         remoteEvent:FireServer(key, table.unpack(args, 1, args.n))
     end))
+end
+
+--------------------------------------------------------------------- pet teams (v194)
+-- EquipTeam(n): ("EquipTeam", 3) -> data TeamEquipped = 3 (spy 06:22).
+-- Team count: live d.Teams entries when readable; else Pets Mastery
+-- (wiki: Teams I lvl 7 unlocks teams (base 2), Teams II lvl 13 +2,
+-- Teams III lvl 16 +3, Teams IV lvl 17 +4). Pets mastery comes from
+-- Shared.Data.MasteryLevels.Pets via LocalData.
+Bot.team = Bot.team or { key = nil, n = nil, at = -100, sentAt = -100, hatchAt = -100, warned = "" }
+function Bot.teamMax()
+    local d = playerData()
+    local lv, on
+    if type(d) == "table" then
+        if type(d.MasteryLevels) == "table" then lv = tonumber(d.MasteryLevels.Pets) end
+        on = tonumber(d.TeamEquipped)
+        if type(d.Teams) == "table" then
+            local n = 0
+            for k in pairs(d.Teams) do
+                if type(k) == "number" or (type(k) == "string" and tonumber(k)) then n += 1 end
+            end
+            if n > 0 then return n, lv, on, "data" end
+        end
+    end
+    local max = 0
+    if lv then
+        for _, step in ipairs({ { 17, 11 }, { 16, 7 }, { 13, 4 }, { 7, 2 } }) do
+            if lv >= step[1] then max = step[2] break end
+        end
+    end
+    return max, lv, on, "mastery"
+end
+function Bot.teamEquip(cfgKey, why, force)
+    if not force and not CFG.AutoTeams then return false end
+    local n = tonumber(tostring(CFG[cfgKey] or "Off"):match("%d+"))
+    if not n then return false end
+    local max, lv = Bot.teamMax()
+    local T = Bot.team
+    if lv and max <= 0 then
+        if T.warned ~= "locked" then
+            T.warned = "locked"
+            log("teams: Teams are locked (Pets Mastery level 7 unlocks them) - skipped")
+        end
+        return false
+    end
+    if max > 0 and n > max then
+        local w = n .. "/" .. max
+        if T.warned ~= w then
+            T.warned = w
+            log((("teams: Team %d is picked for %s but only %d team(s) unlocked - skipped"):format(n, tostring(why), max)))
+        end
+        return false
+    end
+    local _, _, on = Bot.teamMax()
+    if on == n then
+        T.key, T.n = cfgKey, n
+        return true
+    end
+    local now = os.clock()
+    if not force then
+        if T.n == n and now - (T.sentAt or -100) < 5 then return false end
+        if now - (T.at or -100) < 2 then return false end
+    end
+    T.at = now
+    local ok = fire("EquipTeam", n)
+    T.key, T.n, T.sentAt = cfgKey, n, now
+    log((("teams: EquipTeam %d (%s, %s)%s"):format(n, tostring(why), tostring(CFG[cfgKey]), ok and "" or " SEND FAILED")))
+    return ok
+end
+function Bot.teamZone()
+    local pos = here()
+    local pal = WS:FindFirstChild("IcePalace")
+    local xm = WS:FindFirstChild("Christmas26")
+    local palA, mainA
+    if pal then
+        local pp = pal:FindFirstChild("Pickups") or pal:FindFirstChild("Spawn", true)
+        if pp and pp:IsA("BasePart") then palA = pp.Position end
+    end
+    if xm then
+        local mp = xm:FindFirstChild("Spawn", true)
+        if mp and mp:IsA("BasePart") then mainA = mp.Position end
+    end
+    if pos and pos ~= Vector3.zero then
+        local dP = palA and (pos - palA).Magnitude or nil
+        local dM = mainA and (pos - mainA).Magnitude or nil
+        if dP and dP < 600 and (not dM or dP < dM) then return "TeamIce", "ice shard (Ice Palace)" end
+        if dM and dM < 900 then return "TeamCandy", "candycane (Christmas event)" end
+    end
+    local w = nil
+    if WorldUtil then
+        local okW, ww = pcall(function() return WorldUtil:GetPlayerWorld(LP) end)
+        if okW and type(ww) == "string" then w = ww end
+    end
+    if w == "Minigame Paradise" then return "TeamWorld2", "world 2 (Minigame Paradise)" end
+    if w == "Seven Seas" then return "TeamWorld3", "world 3 (Seven Seas)" end
+    return "TeamWorld1", "world 1 (The Overworld)"
+end
+function Bot.teamTick(force)
+    if not force and not (Bot.running and CFG.AutoTeams) then return false end
+    local T = Bot.team
+    if os.clock() - (T.hatchAt or -100) < 8 and tostring(CFG.TeamHatch or "Off") ~= "Off" then
+        return Bot.teamEquip("TeamHatch", "hatching", force)
+    end
+    local key, why = Bot.teamZone()
+    return Bot.teamEquip(key, why, force)
+end
+function Bot.teamRefresh()
+    local max, lv, on, src = Bot.teamMax()
+    local why = "?"
+    pcall(function() local _, w = Bot.teamZone() why = w end)
+    if Bot.teamLbl then
+        Bot.teamLbl.Text = ("teams unlocked: %d (%s) | Pets mastery: %s | game says on: %s | here: %s"):format(
+            max, src == "data" and "Teams data" or "mastery level",
+            lv and ("Lv " .. tostring(lv)) or "not readable",
+            on and ("Team " .. on) or "unknown",
+            tostring(why))
+    end
+    if Bot.teamDropRefresh then pcall(Bot.teamDropRefresh) end
 end
 
 -- nearest BasePart under a node with the given name
@@ -7827,6 +8117,9 @@ local function hatch(egg, eggName)
     if not egg:IsA("Model") or egg.Name:lower() ~= eggName:lower() then return false, "not an egg model" end
     local base = eggPosition(egg)
     if not base then return false, "no pivot" end
+    -- v194: put the hatching pet team on right before the hatch send.
+    if Bot.team then Bot.team.hatchAt = os.clock() end
+    if Bot.teamEquip then pcall(Bot.teamEquip, "TeamHatch", "hatching") end
     -- v171: while we are at the egg, turn the game's own Auto
     -- hatch on too. Skipped quietly when the HUD is not shown.
     pcall(Bot.pressEggAuto, eggName)
@@ -9149,7 +9442,7 @@ function Bot.otherWorkOn()
         "AutoGuild", "AutoPass", "AutoChal", "AutoChests", "AutoPresentRain",
         "AutoPeppermint", "AutoBoxes", "AutoEggItems", "AutoFragments", "AutoPotions",
         "AutoPickups", "AutoIceShards", "AutoShops", "AutoDice", "AutoDarts",
-        "AutoClaw", "AutoCart", "AutoMatch", "AutoFish", "AutoObby", "Mastery",
+        "AutoClaw", "AutoCart", "AutoMatch", "AutoFish", "AutoObby", "Mastery", "AutoTeams",
         "AutoShrineBubble", "AutoShrineIce", "AutoDreamer", "AutoShrineReroll",
     }
     for _, k in ipairs(keys) do
@@ -13994,7 +14287,7 @@ function Bot.claimLoopStart(name, tokenAttr, fn, waitS)
                         or CFG.AutoBoxes or CFG.AutoEggItems or CFG.AutoFragments or CFG.AutoPotions
                         or CFG.AutoPickups or CFG.AutoIceShards or CFG.AutoShops
                         or CFG.AutoDice or CFG.AutoDarts or CFG.AutoClaw
-                        or CFG.AutoCart or CFG.AutoMatch or CFG.AutoObby) then
+                        or CFG.AutoCart or CFG.AutoMatch or CFG.AutoObby or CFG.AutoTeams) then
                         local ok, err = pcall(fn)
                         if not ok then log(name .. " loop error: " .. tostring(err)) end
                         -- Lock safety (v62): only the chest pass clears, only its own lock.
@@ -14039,6 +14332,8 @@ Bot.claimLoopStart("pass", "YeonPassLoop", Bot.claimPass, 4)
 Bot.claimLoopStart("chest", "YeonChestLoop", Bot.claimChests, 5)
 -- v193: auto obby on its own 2 s loop; one run holds the pass ~16 s.
 Bot.claimLoopStart("obby", "YeonObbyLoop", Bot.obbyTick, 2)
+-- v194: pet team loop (EquipTeam) on its own 2 s loop.
+Bot.claimLoopStart("teams", "YeonTeamLoop", Bot.teamTick, 2)
 Bot.claimLoopStart("rain", "YeonRainLoop", Bot.claimPresentRain, 2)
 Bot.claimLoopStart("inventory", "YeonInvLoop", Bot.openInventory, 2)
 Bot.claimLoopStart("potions", "YeonPotionLoop", Bot.potionTick, 5)
@@ -14055,6 +14350,14 @@ task.spawn(function()
         if dead() then break end
         pcall(Bot.fishTick)
         task.wait(1)
+    end
+end)
+-- v194: Teams tab readout refresh (read-only), every 5 s.
+task.spawn(function()
+    while true do
+        if dead() then break end
+        pcall(Bot.teamRefresh)
+        task.wait(5)
     end
 end)
 -- v129: pickups collect on an own fast loop, like Clauded
