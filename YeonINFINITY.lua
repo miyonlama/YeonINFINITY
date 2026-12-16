@@ -354,6 +354,11 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v188: fly sweep is now a real jump. The body starts
+             below the island, gets one upward impulse, rises in
+             Jumping / Freefall through the column, and lands on
+             the island top under normal gravity. User idea: the
+             server wants to see the character jumping or falling.
              v187: fly sweep now climbs with a BodyVelocity and
              the Climbing humanoid state instead of PivotTo steps.
              User idea: the server rejects the unlock while the
@@ -1268,7 +1273,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 187
+local YEON_VERSION = 188
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -10968,46 +10973,40 @@ local function worldFlySweep(node, place)
     local function setState(st)
         if hum then pcall(function() hum:ChangeState(st) end) end
     end
-    -- v187: physics climb. BodyVelocity moves the body up at a
-    -- constant speed and the Climbing state keeps it out of
-    -- Jumping and Falling, so a movement check can pass.
-    local bv = nil
+    -- v188: real jump up through the island column. The body
+    -- leaves the ground below the island, rises in Jumping /
+    -- Freefall, then lands on the island top under normal gravity.
     pcall(function()
-        bv = Instance.new("BodyVelocity")
-        bv.MaxForce = Vector3.new(1e6, 1e6, 1e6)
-        bv.Velocity = Vector3.new(0, 280, 0)
-        bv.Parent = root
+        if hum then hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true) end
     end)
-    if bv then
-        pcall(function() char:PivotTo(CFrame.new(tx, y0, tz)) end)
-        setState(climb)
-        local t0 = os.clock()
-        while not dead() and os.clock() - t0 < 40 do
-            local p = here()
-            if p.Y >= y1 then break end
-            setState(climb)
-            task.wait(0.05)
-        end
-        pcall(function() bv:Destroy() end)
-    else
-        local step, dt = 16, 0.05
-        local y = y0
-        while y <= y1 and not dead() do
-            setState(climb)
-            pcall(function()
-                char:PivotTo(CFrame.new(tx, y, tz))
-                root.AssemblyLinearVelocity = Vector3.zero
-            end)
-            y = y + step
-            task.wait(dt)
-        end
+    pcall(function() char:PivotTo(CFrame.new(tx, y0, tz)) end)
+    task.wait(0.2)
+    setState(Enum.HumanoidStateType.Jumping)
+    local rise = math.max(1, y1 - y0)
+    local v0 = math.sqrt(2 * 196.2 * rise) + 40
+    pcall(function()
+        root.AssemblyLinearVelocity = Vector3.new(0, v0, 0)
+    end)
+    local t0 = os.clock()
+    local reached = false
+    while not dead() and os.clock() - t0 < 20 do
+        local p = here()
+        if p.Y >= y1 then reached = true break end
+        if p.Y < y0 - 50 then break end
+        task.wait(0.05)
     end
-    -- land on the island top and stand there, grounded.
-    local okT2, pos2 = pcall(worldIslandTop, place)
-    if okT2 and pos2 then
-        pcall(function() goTo(pos2) end)
-    else
-        pcall(function() char:PivotTo(CFrame.new(tx, y1, tz)) end)
+    -- wait for the landing on the island top.
+    local t1 = os.clock()
+    while not dead() and os.clock() - t1 < 15 do
+        local st = nil
+        if hum then pcall(function() st = hum:GetState() end) end
+        local vy = 0
+        pcall(function() vy = root.AssemblyLinearVelocity.Y end)
+        if st == Enum.HumanoidStateType.Running or st == Enum.HumanoidStateType.Landed
+            or (st ~= Enum.HumanoidStateType.Freefall and vy > -1 and vy < 1) then
+            break
+        end
+        task.wait(0.05)
     end
     setState(Enum.HumanoidStateType.Running)
     task.wait(2.5)
