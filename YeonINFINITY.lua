@@ -358,6 +358,12 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v197: minigame difficulty climb. Each game unlocks Easy,
+             then Medium, Hard, Insane after one finish each. Auto
+             climb (default on) tracks the next difficulty per game
+             and advances after each start+finish. Remote formats:
+             StartMinigame(game, diff), FinishMinigame(),
+             SkipMinigameCooldown(game) for Super Ticket.
              v196: minigames and dice put the World 2 team on while
              they run (Bot.teamHold TeamWorld2, 20 s hold per send).
              v195: Ticket Chest uses the World 2 team. The chest
@@ -1264,7 +1270,9 @@ local CFG = {
     AutoCart    = false,
     AutoMatch   = false,
     AutoSuperTicket = false,
-    MiniDiff    = "Insane",
+    MiniDiff    = "Easy",
+    MiniAuto    = true,
+    MiniNext    = { AutoDarts = "Easy", AutoClaw = "Easy", AutoCart = "Easy", AutoMatch = "Easy" },
     AutoDice    = false,
     DiceType    = "Dice",
     PrizeEvery  = 3,
@@ -1337,7 +1345,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 196
+local YEON_VERSION = 197
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -1460,6 +1468,7 @@ function Bot.saveSettings()
             Mini = { Darts = CFG.AutoDarts, Claw = CFG.AutoClaw,
                      Cart = CFG.AutoCart, Match = CFG.AutoMatch,
                      SuperTicket = CFG.AutoSuperTicket, Diff = CFG.MiniDiff,
+                     Auto = CFG.MiniAuto, Next = CFG.MiniNext,
                      Dice = CFG.AutoDice, DiceType = CFG.DiceType },
             Shops = { Master = CFG.AutoShops, Picks = CFG.ShopPicks,
                       PicksBy = CFG.ShopPickBy,
@@ -1568,10 +1577,25 @@ function Bot.loadSettings()
     if type(d.Mini) == "table" then
         for k, cfgKey in pairs({ Darts = "AutoDarts", Claw = "AutoClaw", Cart = "AutoCart",
                                  Match = "AutoMatch", SuperTicket = "AutoSuperTicket",
-                                 Dice = "AutoDice" }) do
+                                 Dice = "AutoDice", Auto = "MiniAuto" }) do
             local b = bool(d.Mini[k]) if b ~= nil then CFG[cfgKey] = b end
         end
-        if type(d.Mini.Diff) == "string" then CFG.MiniDiff = d.Mini.Diff:sub(1, 30) end
+        if type(d.Mini.Diff) == "string" then
+            local dv = d.Mini.Diff:sub(1, 30)
+            for _, okd in ipairs({ "Easy", "Medium", "Hard", "Insane" }) do
+                if dv:lower() == okd:lower() then CFG.MiniDiff = okd end
+            end
+        end
+        if type(d.Mini.Next) == "table" then
+            for _, k in ipairs({ "AutoDarts", "AutoClaw", "AutoCart", "AutoMatch" }) do
+                local nv = d.Mini.Next[k]
+                if type(nv) == "string" then
+                    for _, okd in ipairs({ "Easy", "Medium", "Hard", "Insane" }) do
+                        if nv:lower() == okd:lower() then CFG.MiniNext[k] = okd end
+                    end
+                end
+            end
+        end
         if type(d.Mini.DiceType) == "string" then CFG.DiceType = d.Mini.DiceType:sub(1, 30) end
     end
     if type(d.Shops) == "table" then
@@ -3440,8 +3464,15 @@ infoLabel(shopPage, "v154: each shop uses its own slot count from the shop data,
 addTab("Minigames")
 Bot.miniPage = Tab.Minigames.page
 caption(Bot.miniPage, "MINIGAMES (World 2 - Minigame Paradise)")
-field(Bot.miniPage, "Difficulty (e.g. Insane)", CFG.MiniDiff, function(s)
-    CFG.MiniDiff = tostring(s or ""):sub(1, 30)
+row(Bot.miniPage, "Auto climb difficulties", CFG.MiniAuto, function(v)
+    CFG.MiniAuto = v
+    Bot.saveSettings()
+end)
+field(Bot.miniPage, "Fixed difficulty (only if auto climb is off: Easy / Medium / Hard / Insane)", CFG.MiniDiff, function(s)
+    local v = tostring(s or ""):sub(1, 30)
+    for _, okd in ipairs({ "Easy", "Medium", "Hard", "Insane" }) do
+        if v:lower() == okd:lower() then CFG.MiniDiff = okd end
+    end
     Bot.saveSettings()
 end)
 row(Bot.miniPage, "Auto Hyper Darts", CFG.AutoDarts, function(v) CFG.AutoDarts = v; Bot.saveSettings() end)
@@ -3453,6 +3484,13 @@ row(Bot.miniPage, "Use Super Tickets to replay", CFG.AutoSuperTicket, function(v
     Bot.saveSettings()
 end)
 Bot.miniLbl = infoLabel(Bot.miniPage, "minigames: not tried", 34)
+Bot.miniProgLbl = infoLabel(Bot.miniPage, "next difficulty: reading", 34)
+Bot.miniResetBtn = button(Bot.miniPage, "RESET AUTO DIFFICULTIES TO EASY", COL.btn, function()
+    if dead() then return end
+    for _, k in ipairs({ "AutoDarts", "AutoClaw", "AutoCart", "AutoMatch" }) do CFG.MiniNext[k] = "Easy" end
+    Bot.saveSettings()
+    if Bot.miniProgUpdate then pcall(Bot.miniProgUpdate) end
+end)
 Bot.miniNowBtn = button(Bot.miniPage, "RUN MINIGAMES NOW", COL.btn, function()
     if dead() then return end
     pcall(Bot.miniCheck)
@@ -3473,7 +3511,7 @@ Bot.diceNowBtn = button(Bot.miniPage, "ROLL DICE NOW", COL.btn, function()
     pcall(Bot.rollDice, true)
 end)
 spacer(Bot.miniPage, 2)
-infoLabel(Bot.miniPage, "v166: StartMinigame(game, difficulty) then FinishMinigame(), 1.5 s apart, one minigame every 15 s (round-robin over the games on). The super ticket calls SkipMinigameCooldown(game). RollDice goes through InvokeServer every 15 s. The game's own board is the only proof.", 92)
+infoLabel(Bot.miniPage, "v197: each game unlocks Easy, then Medium, then Hard, then Insane, one finish each. Auto climb (default ON) uses the next unfinished difficulty per game (saved in settings) and moves up after a sent start+finish. Turn it off to send the fixed difficulty. Remotes: StartMinigame(game, difficulty), then FinishMinigame() 1.5 s later; with Super Tickets on, SkipMinigameCooldown(game) spends one to clear the cooldown. One game every 15 s, round-robin over the games on. RollDice goes through InvokeServer every 15 s. The game's own board is the only proof.", 150)
 
 --------------------------------------------------------------------- mastery tab
 -- v83: auto mastery. The remote takes one tree name (spy proof), so
@@ -11825,6 +11863,47 @@ local MINI_GAMES = {
 Bot.miniGames = MINI_GAMES
 Bot.mini = { at = 0, note = "not tried" }
 Bot.dice = { at = 0, n = 0, note = "not tried" }
+Bot.MINI_DIFFS = { "Easy", "Medium", "Hard", "Insane" }
+
+-- v197: next difficulty to finish for a game (Easy -> Medium -> Hard -> Insane).
+function Bot.miniNextDiff(g)
+    CFG.MiniNext = type(CFG.MiniNext) == "table" and CFG.MiniNext or {}
+    local cur = CFG.MiniNext[g.key]
+    for _, d in ipairs(Bot.MINI_DIFFS) do
+        if cur == d then return d end
+    end
+    return "Easy"
+end
+function Bot.miniDiffFor(g)
+    if not CFG.MiniAuto then
+        local want = tostring(CFG.MiniDiff or "")
+        for _, d in ipairs(Bot.MINI_DIFFS) do
+            if want:lower() == d:lower() then return d end
+        end
+        return "Easy"
+    end
+    return Bot.miniNextDiff(g)
+end
+function Bot.miniAdvance(g)
+    CFG.MiniNext = type(CFG.MiniNext) == "table" and CFG.MiniNext or {}
+    local cur = Bot.miniNextDiff(g)
+    local nxt = cur
+    for i, d in ipairs(Bot.MINI_DIFFS) do
+        if d == cur then nxt = Bot.MINI_DIFFS[math.min(#Bot.MINI_DIFFS, i + 1)] break end
+    end
+    CFG.MiniNext[g.key] = nxt
+    return cur, nxt
+end
+function Bot.miniProgUpdate()
+    local bits = {}
+    for _, g in ipairs(MINI_GAMES) do
+        bits[#bits + 1] = g.name .. "=" .. (CFG.MiniAuto and Bot.miniNextDiff(g) or "fixed " .. Bot.miniDiffFor(g))
+    end
+    local txt = "next difficulty: " .. table.concat(bits, " | ")
+    if Bot.miniProgLbl then Bot.miniProgLbl.Text = txt end
+    return txt
+end
+pcall(Bot.miniProgUpdate)
 
 function Bot.rollDice(force)
     if not Bot.botLive() then return false end
@@ -11858,12 +11937,6 @@ function Bot.miniTick(force)
     if CFG.AutoDice then pcall(Bot.rollDice, force) end
     if (Bot.mini.at or 0) > now and not force then return 0 end
     Bot.mini.at = now + 15
-    local diff = tostring(CFG.MiniDiff or "")
-    if diff == "" then
-        Bot.mini.note = "no difficulty set"
-        if Bot.miniLbl then Bot.miniLbl.Text = "minigames: set a difficulty first" end
-        return 0
-    end
     -- v166: one game per pass, round-robin over the games switched
     -- on. Was every enabled game back to back every 5 s, which
     -- spammed Start/Finish sends and one log line per game.
@@ -11879,28 +11952,37 @@ function Bot.miniTick(force)
     local pickIdx = ((Bot.mini.idx or 1) - 1) % #on + 1
     Bot.mini.idx = pickIdx + 1
     local g = on[pickIdx]
+    local diff = Bot.miniDiffFor(g)
     if not Bot.botLive() then return 0 end
     -- v196: minigames run in World 2; put its team on first.
     if Bot.teamHold then pcall(Bot.teamHold, "TeamWorld2", "minigame", 20) end
     local sent = fire("StartMinigame", g.name, diff)
     task.wait(1.5)
     if dead() then return 0 end
-    fire("FinishMinigame")
+    local fin = fire("FinishMinigame")
     local skip = false
     if CFG.AutoSuperTicket then
         task.wait(0.5)
         if dead() then return 0 end
         skip = fire("SkipMinigameCooldown", g.name)
     end
+    local moved = nil
+    if sent and fin and CFG.MiniAuto then
+        local oldD, newD = Bot.miniAdvance(g)
+        if newD ~= oldD then moved = oldD .. " -> " .. newD end
+    end
+    -- v197: real "sent" checks on the return values of all three remotes.
     Bot.mini.n = (Bot.mini.n or 0) + 1
-    if not sent or Bot.mini.n % 4 == 1 then
-        log(("minigames: %s on %s | StartMinigame %s, FinishMinigame sent%s"):format(
-            g.name, diff, sent and "sent" or "FAILED",
-            CFG.AutoSuperTicket and (", SkipMinigameCooldown " .. (skip and "sent" or "FAILED")) or ""))
+    if not sent or not fin or Bot.mini.n % 4 == 1 then
+        log(("minigames: StartMinigame(%s, %s) %s | FinishMinigame %s%s%s"):format(
+            g.name, diff, sent and "sent" or "FAILED", fin and "sent" or "FAILED",
+            CFG.AutoSuperTicket and (", SkipMinigameCooldown(" .. g.name .. ") " .. (skip and "sent" or "FAILED")) or "",
+            moved and (", next " .. moved) or ""))
     end
     task.wait(0.5)
     Bot.mini.note = ("ran %s on %s"):format(g.name, diff)
     if Bot.miniLbl then Bot.miniLbl.Text = "minigames: " .. Bot.mini.note end
+    pcall(Bot.miniProgUpdate)
     return 1
 end
 
@@ -11910,13 +11992,18 @@ function Bot.miniCheck()
     for _, g in ipairs(MINI_GAMES) do
         if CFG[g.key] then on[#on + 1] = g.name end
     end
-    log(("minigames check: difficulty %q | on %s | super ticket %s | dice %s %s"):format(
-        tostring(CFG.MiniDiff or ""),
-        #on > 0 and table.concat(on, ", ") or "none",
+    local bits = {}
+    for _, g in ipairs(MINI_GAMES) do
+        if CFG[g.key] then bits[#bits + 1] = g.name .. " on " .. Bot.miniDiffFor(g) end
+    end
+    log(("minigames check: auto climb %s | fixed %s | on %s | super ticket %s | dice %s %s"):format(
+        tostring(CFG.MiniAuto), tostring(CFG.MiniDiff or ""),
+        #on > 0 and table.concat(bits, ", ") or "none",
         tostring(CFG.AutoSuperTicket),
         tostring(CFG.DiceType or "Dice"), CFG.AutoDice and "auto roll on" or "auto roll off"))
     local ran = Bot.miniTick(true)
     log("minigames check: " .. tostring(ran) .. " minigame(s) run")
+    pcall(Bot.miniProgUpdate)
     setFooter("minigames checked")
 end
 
