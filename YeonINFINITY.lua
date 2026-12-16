@@ -354,6 +354,14 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v180: Auto fish on the Main tab. It turns on the game's
+             own auto fish module (ReplicatedStorage.Client.Gui.
+             Frames.Fishing.FishingWorldAutoFish, SetEnabled - no
+             gamepass check). That module sends EquipRod,
+             BeginCastCharge, FinishCastCharge (2x zone) and Reel
+             itself, including the green-line hold and HP taps.
+             Needs the rod in the inventory and the player facing a
+             fishing spot. Off with STOP or toggle. Status label.
              v179: Onboarding World 2 button now only teleports to
              every island of Minigame Paradise (Bot.worldVisit). It
              no longer checks coins, goes to Zen or presses the portal
@@ -1207,6 +1215,8 @@ local CFG = {
     -- v158: console echo of every log line. Off by default: the
     -- panel log already shows the text and print() costs work.
     PrintLog    = false,
+    -- v180: game's own auto fish module, on while the bot runs.
+    AutoFish    = false,
 
     -- webhook
     WebhookURL  = "",
@@ -1219,7 +1229,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 179
+local YEON_VERSION = 180
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -1305,6 +1315,7 @@ function Bot.saveSettings()
             AutoIceShards = CFG.AutoIceShards, HatchFailBackoff = CFG.HatchFailBackoff,
             BlockAFK = CFG.BlockAFK, KeepAlive = CFG.KeepAlive,
             AntiLag = CFG.AntiLag,
+            AutoFish = CFG.AutoFish,
             AutoPrizes = CFG.AutoPrizes,
             AutoMiles = CFG.AutoMiles, AutoDaily = CFG.AutoDaily,
             AutoPlay = CFG.AutoPlay, AutoPass = CFG.AutoPass,
@@ -1403,7 +1414,7 @@ function Bot.loadSettings()
                          "AutoChests", "AutoPeppermint", "AutoPresentRain",
                          "KeyNoLimit", "ChestFast",
                          "AutoBoxes", "GiftAnywhere", "AutoEggItems", "AutoFragments", "Mastery", "AntiLag",
-                         "PrintLog" }) do
+                         "PrintLog", "AutoFish" }) do
         local b = bool(d[k]) if b ~= nil then CFG[k] = b end
     end
     -- v162: AutoGuild loaded OFF by default before v162 and the
@@ -2819,6 +2830,14 @@ aliveToggle = row(mainPage, "Keep alive (stops Roblox 20 min idle kick)", CFG.Ke
     if Bot.aliveLbl then Bot.aliveLbl.Text = aliveState() end
 end)
 Bot.aliveLbl = infoLabel(mainPage, "keep alive: on | no ping yet", 16)
+spacer(mainPage, 2)
+caption(mainPage, "FISHING (SEVEN SEAS / FISHER'S ISLAND)")
+fishToggle = row(mainPage, "Auto fish (game auto fish: 2x cast + reel)", CFG.AutoFish, function(v)
+    CFG.AutoFish = v
+    Bot.saveSettings()
+    pcall(Bot.fishTick)
+end)
+Bot.fishLbl = infoLabel(mainPage, "auto fish: off", 32)
 -- v133 MAX ANTI-LAG. On: 3D view off (black screen, the
 -- biggest saver - Clauded's RenderOff), graphics quality
 -- to Level01, and one pass over the whole place turns off
@@ -10968,6 +10987,98 @@ function Bot.worldUnlock(worldName)
     return true
 end
 
+----------------------------------------------------------------------- fishing
+-- v180: the game has its own auto fish module, same as the gamepass:
+--   ReplicatedStorage.Client.Gui.Frames.Fishing.FishingWorldAutoFish
+-- Reference probe (PlaceVersion 10773): SetEnabled has no pass check,
+-- and while on it does the whole game for you - EquipRod, BeginCastCharge,
+-- FinishCastCharge at high precision (the x2.0 zone), then Reel with
+-- the green-line hold and HP taps. We only switch it on and off.
+Bot.fish = Bot.fish or { want = false, on = false, mod = nil, noted = "", findAt = 0, caught = 0, lastOn = 0 }
+
+function Bot.fishModule()
+    local F = Bot.fish
+    if F.mod then return F.mod end
+    local now = os.clock()
+    if now - (F.findAt or 0) < 5 then return nil end
+    F.findAt = now
+    local node = nil
+    pcall(function()
+        local c = RS:FindFirstChild("Client")
+        local g = c and c:FindFirstChild("Gui")
+        local fr = g and g:FindFirstChild("Frames")
+        local fi = fr and fr:FindFirstChild("Fishing")
+        node = fi and fi:FindFirstChild("FishingWorldAutoFish")
+    end)
+    if not node then
+        pcall(function() node = RS:FindFirstChild("FishingWorldAutoFish", true) end)
+    end
+    if not node and type(Bot.wsSnap) == "function" then
+        -- some builds keep client modules under ReplicatedStorage only;
+        -- last resort: direct child scan by name
+        pcall(function()
+            for _, d in ipairs(RS:GetChildren()) do
+                if d.Name == "FishingWorldAutoFish" then node = d break end
+            end
+        end)
+    end
+    if not node then return nil end
+    local ok, mod = pcall(require, node)
+    if ok and type(mod) == "table" and type(mod.SetEnabled) == "function" then
+        F.mod = mod
+        return mod
+    end
+    return nil
+end
+
+function Bot.fishTick()
+    local F = Bot.fish
+    local want = (Bot.running and CFG.AutoFish) == true
+    local mod = (want or F.on or F.mod) and Bot.fishModule() or nil
+    local state = "off"
+    if want then
+        if not mod then
+            state = "auto fish: game auto fish module not found - stay on a fishing island"
+        else
+            local okNow, isOn = pcall(function() return mod:IsEnabled() end)
+            if not okNow or not isOn then
+                local okSet, err = pcall(function() mod:SetEnabled(true) end)
+                if not okSet then
+                    state = "auto fish: SetEnabled failed - " .. tostring(err):sub(1, 80)
+                else
+                    F.on = true
+                    state = "auto fish: ON (rod held, face water) - game handles 2x cast and reel"
+                end
+            else
+                F.on = true
+                state = "auto fish: ON (rod held, face water) - game handles 2x cast and reel"
+            end
+        end
+    else
+        if mod and F.on then
+            pcall(function() mod:SetEnabled(false) end)
+        end
+        F.on = false
+    end
+    F.want = want
+    if Bot.fishLbl then
+        local t = state
+        if want and mod and F.on then
+            -- one compact line; the count is the game's fishing stat if present
+            t = t .. " | panel toggle OFF stops it"
+        end
+        if Bot.fishLbl.Text ~= t then Bot.fishLbl.Text = t end
+    end
+    if want and state ~= F.noted then
+        F.noted = state
+        log(state)
+    elseif not want and F.noted ~= "" and F.noted ~= "off" then
+        F.noted = "off"
+        log("auto fish: off")
+    end
+    return want and F.on
+end
+
 ----------------------------------------------------------------------- minigames
 -- v156: Minigames tab. Call shapes copied from the reference
 -- (Worlds > minigames, Worlds > board-game):
@@ -13521,6 +13632,15 @@ Bot.claimLoopStart("shop", "YeonShopLoop", Bot.claimShops, 4)
 -- v156: minigames and the dice roll. miniTick self-checks every
 -- toggle, and the roll has its own 2.5 s gate inside.
 Bot.claimLoopStart("mini", "YeonMiniLoop", Bot.miniTick, 5)
+-- v180: auto fish runs on its own 1 s loop, also when the bot is
+-- stopped, so it can switch the game module off again.
+task.spawn(function()
+    while true do
+        if dead() then break end
+        pcall(Bot.fishTick)
+        task.wait(1)
+    end
+end)
 -- v129: pickups collect on an own fast loop, like Clauded
 -- (0.25 s). The main tick cannot be trusted with this: it
 -- returns early in onboarding and during a chest walk
