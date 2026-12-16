@@ -354,6 +354,13 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v181: Hatch off no longer stops the whole bot. The
+             main loop idle-stop used to set Bot.running = false
+             when no gift house was found (or no egg was up), and
+             every other loop (fish, pickups, chests, minigames,
+             prizes) needs Bot.running. Now the idle stop only
+             fires when no other job is on; otherwise the idle
+             count resets and the other loops keep running.
              v180: Auto fish on the Main tab. It turns on the game's
              own auto fish module (ReplicatedStorage.Client.Gui.
              Frames.Fishing.FishingWorldAutoFish, SetEnabled - no
@@ -1229,7 +1236,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 180
+local YEON_VERSION = 181
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -8985,6 +8992,21 @@ local function tick(my)
     return #list, ready
 end
 
+function Bot.otherWorkOn()
+    local keys = {
+        "AutoPrizes", "AutoMiles", "AutoDaily", "AutoPlay", "AutoIndex",
+        "AutoGuild", "AutoPass", "AutoChal", "AutoChests", "AutoPresentRain",
+        "AutoPeppermint", "AutoBoxes", "AutoEggItems", "AutoFragments", "AutoPotions",
+        "AutoPickups", "AutoIceShards", "AutoShops", "AutoDice", "AutoDarts",
+        "AutoClaw", "AutoCart", "AutoMatch", "AutoFish", "Mastery",
+        "AutoShrineBubble", "AutoShrineIce", "AutoDreamer", "AutoShrineReroll",
+    }
+    for _, k in ipairs(keys) do
+        if CFG[k] then return true end
+    end
+    return CFG.Hatch == true and (CFG.RiftAuto == true or CFG.AutoGenie == true)
+end
+
 function Bot.startBot()
     if Bot.running then return end
     if not remoteEvent then
@@ -9050,8 +9072,13 @@ function Bot.startBot()
                     end
                 end
                 if idle >= CFG.IdleCycles then
-                    log(("idle for %d scans"):format(idle))
-                    break
+                    if Bot.otherWorkOn() then
+                        idle = 0
+                        log(("idle for %d scans - gifts/eggs idle, other jobs stay on"):format(CFG.IdleCycles))
+                    else
+                        log(("idle for %d scans"):format(idle))
+                        break
+                    end
                 end
             end
         end
