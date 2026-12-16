@@ -1350,7 +1350,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 198
+local YEON_VERSION = 199
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -3145,9 +3145,8 @@ iceShardToggle = row(eventPage, "Auto collect Ice Shards", CFG.AutoIceShards, fu
     CFG.AutoIceShards = v
     Bot.saveSettings()
 end)
-rainToggle = row(eventPage, "Auto collect Present Rain giftboxes", CFG.AutoPresentRain, function(v) CFG.AutoPresentRain = v; Bot.saveSettings() end)
-rainLbl = infoLabel(eventPage, "present rain: -", 18)
-infoLabel(eventPage, "v198: present rain drops use the same CollectPickup(uuid) remote as ground pickups. While Auto collect Present Rain giftboxes is ON, the Pickups collector also collects announced and uuid-named pickups, from any world. The old marker + CollectPresentRain path stays as fallback; each path skips ids the other path already sent. Server world and range checks are not known until a live test.", 120)
+rainToggle = row(eventPage, "Auto present rain (stay in christmas world)", CFG.AutoPresentRain, function(v) CFG.AutoPresentRain = v; Bot.saveSettings() end)
+infoLabel(eventPage, "Present rain: when a rain starts, if the bot is not already in the Christmas event world, it teleports there and stays 5 seconds. Gift collection is handled by the generic pickups collector when Auto pickups is on.", 120)
 spacer(eventPage, 4)
 field(eventPage, "Idle stop after N scans", CFG.IdleCycles, function(s)
     local n = tonumber(s)
@@ -9134,7 +9133,6 @@ end
 local function collectId(r, id)
     if not Bot.botLive() then return false end
     if Pickups.sentIds[id] or Pickups.gifts[id] then return false end
-    if Bot.rainSeen and Bot.rainSeen[id] then Pickups.sentIds[id] = true return false end
     -- v191: mark sent only after the send succeeds; a failed send
     -- is retried and triggers the walk fallback.
     local ok = pcall(function() r:FireServer(id) end)
@@ -9194,7 +9192,7 @@ task.spawn(function()
             link(sp.OnClientEvent:Connect(function(list)
                 if dead() then return end
                 if type(list) ~= "table" then return end
-                local on = Bot.running and (CFG.AutoPickups or CFG.AutoIceShards or CFG.AutoPresentRain)
+                local on = Bot.running and (CFG.AutoPickups or CFG.AutoIceShards)
                 local r = on and Pickups.remote() or nil
                 for _, p in ipairs(list) do
                     if type(p) == "table" and type(p.Id) == "string" then
@@ -9335,7 +9333,7 @@ end
 -- watch below, never by waiting in the tick.
 function Bot.collectPickups()
     Bot.jobGen = Bot.gen
-    if not CFG.AutoPickups and not CFG.AutoIceShards and not CFG.AutoPresentRain then return 0 end
+    if not CFG.AutoPickups and not CFG.AutoIceShards then return 0 end
     if not Bot.botLive() then return 0 end
     local now = os.clock()
     if Pick.at > now then return 0 end
@@ -13576,202 +13574,56 @@ function Bot.chestCheck()
     setFooter("chests checked")
 end
 
--- Present Rain collector (v67; retry + intercept fix v68). Markers in
--- workspace.Markers.PresentRain carry Origin/Target/Index/Scale/
--- FallDuration attrs; the game frame shows the popup from the
--- "PresentRain" event key. We read markers directly, teleport onto
--- the falling box, and send the same CollectPresentRain(id) the
--- Touched handler sends. A marker counts as done only when the send
--- fired AND the marker is gone shortly after; otherwise it retries.
-Bot.rainSeen = Bot.rainSeen or {}
-Bot.rainFirst = Bot.rainFirst or {}
-Bot.rainTries = Bot.rainTries or {}
-Bot.rainGot = Bot.rainGot or 0
-local function rainFolder()
-    return WS:FindFirstChild("Markers") and WS.Markers:FindFirstChild("PresentRain") or nil
-end
-local function rainUntilNext()
-    -- v125: ask the game for its own countdown. PresentRainUtil
-    -- reads the exact game clock (Shared...Math.Time.now), the
-    -- same clock chestNow uses. On any failure say "unknown"
-    -- instead of guessing from a possibly stale local clock.
-    local ok, util = pcall(function() return require(RS.Shared.Utils.PresentRainUtil) end)
-    if ok and type(util) == "table" and type(util.GetTimeUntilNextRain) == "function" then
-        local ok2, v = pcall(util.GetTimeUntilNextRain, util)
-        if ok2 and type(v) == "number" and v >= 0 then return v end
-        local ok3, v3 = pcall(util.GetTimeUntilNextRain)
-        if ok3 and type(v3) == "number" and v3 >= 0 then return v3 end
-    end
-    return nil
-end
-local function rainStatus(txt)
-    pcall(function() if rainLbl then rainLbl.Text = txt end end)
-end
-local function rainRelease()
+-- Present Rain (simplified): at the start of a rain, if the bot is
+-- not already in the Christmas event world (same world as the
+-- Hollygala Egg), teleport there and stay 5 seconds. Gift collection
+-- is handled by the generic pickups collector (Rendered.PresentRain)
+-- when Auto pickups is on.
+Bot.rainKnownIds = Bot.rainKnownIds or {}
+function Bot.rainTick()
+    Bot.jobGen = Bot.gen
+    if not CFG.AutoPresentRain then return end
+    if dead() then return end
+    local folder = nil
     pcall(function()
-        if Bot.moveOwner == "rain" then Bot.moveUntil = 0 Bot.moveOwner = nil Bot.moveWhy = nil end
-        Bot.moveBypass = false
+        local m = WS:FindFirstChild("Markers")
+        folder = m and m:FindFirstChild("PresentRain")
     end)
-end
-local function rainPredicted(mk)
-    local origin = mk:GetAttribute("Origin")
-    local target = mk:GetAttribute("Target")
-    if typeof(target) ~= "Vector3" then return nil end
-    if typeof(origin) ~= "Vector3" then return target end
-    local firstAt = Bot.rainFirst[mk.Name]
-    local dur = tonumber(mk:GetAttribute("FallDuration")) or 3
-    local n = chestNow()
-    if type(firstAt) ~= "number" or type(n) ~= "number" or dur <= 0 then return target end
-    local a = math.clamp((n - firstAt) / dur, 0, 1)
-    return origin:Lerp(target, a)
-end
-local function rainBoxNear(pos)
-    if typeof(pos) ~= "Vector3" then return nil, nil end
-    local rendered = WS:FindFirstChild("Rendered")
-    local holder = rendered and rendered:FindFirstChild("PresentRain") or nil
-    if not holder then return nil, nil end
-    local bestPos, bestD = nil, nil
-    for _, c in ipairs(holder:GetChildren()) do
-        local p = nil
-        pcall(function() p = c:GetPivot().Position end)
-        if p then
-            local d = (p - pos).Magnitude
-            if bestD == nil or d < bestD then bestPos, bestD = p, d end
-        end
+    local ids = {}
+    if folder then
+        for _, mk in ipairs(folder:GetChildren()) do ids[mk.Name] = true end
     end
-    if bestPos and bestD and bestD <= 30 then return bestPos, bestD end
-    return nil, bestD
-end
-local function rainTry(mk)
-    -- v125: the server only pays a landed present. It checks the
-    -- player is within 30 studs of the marker Target and that
-    -- FallDuration seconds have passed since the client first saw
-    -- the marker (server spawn time). So: wait until landed, then
-    -- teleport onto the Target with goTo (the helper used by every
-    -- other feature) and send CollectPresentRain once. A giftbox
-    -- reward answers with ItemsReceived; that answer, not the
-    -- marker leaving, is the only proof we count.
-    local id = mk.Name
-    -- v198: the generic CollectPickup collector may have sent this id.
-    if Pickups and Pickups.sentIds and Pickups.sentIds[id] then
-        Bot.rainSeen[id] = true
-        return true
+    if not next(ids) then Bot.rainKnownIds = {} return end
+    local newStart = false
+    for id in pairs(ids) do
+        if not Bot.rainKnownIds[id] then newStart = true break end
     end
-    local tries = Bot.rainTries[id] or 1
-    local target = mk:GetAttribute("Target")
-    local origin = mk:GetAttribute("Origin")
-    local dur = tonumber(mk:GetAttribute("FallDuration")) or 3
-    if typeof(target) ~= "Vector3" then
-        log(("present rain try %s #%d | no Target on marker | skip"):format(tostring(id), tries))
-        return false
+    Bot.rainKnownIds = ids
+    if not newStart then return end
+    local xm = WS:FindFirstChild("Christmas26")
+    local xs = xm and xm:FindFirstChild("Spawn")
+    local pos = here()
+    local inXmas = false
+    if xm and xs and pos ~= Vector3.zero then
+        local ok, d = pcall(function() return (pos - xs.Position).Magnitude end)
+        if ok and type(d) == "number" and d <= 300 then inXmas = true end
     end
-    local now = chestNow()
-    local firstAt = Bot.rainFirst[id]
-    local landed = type(firstAt) ~= "number" or type(now) ~= "number" or (now - firstAt) >= dur
-    log(("present rain try %s #%d | landed=%s | %s"):format(tostring(id), tries, tostring(landed),
-        landed and ("target=" .. tostring(target)) or ("still falling, wait " .. math.max(0, math.ceil(dur - ((now or 0) - (firstAt or 0)))) .. "s")))
-    if not landed then
-        local waitN = math.clamp(dur - (now - firstAt), 0.15, 6)
-        task.wait(waitN)
-        if not Bot.botLive() then return false end
-        if not mk.Parent then
-            log(("present rain %s | marker gone while falling (expired/unloaded) | not counted"):format(tostring(id)))
-            return false
-        end
-        landed = true
+    if inXmas then
+        log("present rain: started, already in christmas event world")
+        return
     end
-    Bot.moveUntil = os.clock() + 10
+    local targetName = "Workspace.Christmas26.Spawn"
+    pcall(function() if xs then targetName = xs:GetFullName() end end)
+    log("present rain: started, teleporting to christmas event world")
+    fire("Teleport", targetName)
+    task.wait(2.5)
+    if not Bot.botLive() then return end
+    Bot.moveUntil = os.clock() + 5
     Bot.moveOwner = "rain"
     Bot.moveWhy = "present rain"
-    Bot.moveBypass = true
-    local beforeItems = Rw.itemsN or 0
-    local okGo, goRes = pcall(goTo, target, 2)
-    Bot.moveBypass = false
-    local distTxt = "?"
-    local hp = here()
-    if hp and hp.Magnitude > 0 then
-        local okD, dv = pcall(function() return (hp - target).Magnitude end)
-        if okD and dv then distTxt = tostring(math.floor(dv + 0.5)) end
-    end
-    log(("present rain %s | teleport ok=%s | dist to target=%s studs"):format(
-        tostring(id), tostring(okGo and goRes ~= nil), distTxt))
-    rainRelease()
-    if not Bot.botLive() then return false end
-    local sent = fire("CollectPresentRain", id)
-    if not sent then
-        log(("present rain FAILED %s | send failed | will retry"):format(tostring(id)))
-        return false
-    end
-    local paid = false
-    for _ = 1, 6 do
-        task.wait(0.4)
-        if not Bot.botLive() then return false end
-        if (Rw.itemsN or 0) > beforeItems then paid = true break end
-    end
-    if paid then
-        Bot.rainSeen[id] = true
-        Bot.rainFirst[id] = nil
-        Bot.rainTries[id] = nil
-        Bot.rainGot = (Bot.rainGot or 0) + 1
-        log(("present rain collected %s | reward confirmed (ItemsReceived) | total %d"):format(tostring(id), Bot.rainGot))
-        return true
-    end
-    local folder = rainFolder()
-    local still = folder and folder:FindFirstChild(id) or nil
-    if still then
-        log(("present rain SENT unconfirmed %s | no reward answer, marker still there | will retry"):format(tostring(id)))
-    else
-        log(("present rain SENT unconfirmed %s | no reward answer, marker gone (expired?) | NOT counted"):format(tostring(id)))
-    end
-    return false
-end
-function Bot.claimPresentRain()
-    Bot.jobGen = Bot.gen
-    if not CFG.AutoPresentRain then
-        rainStatus("present rain: off")
-        return
-    end
-    if dead() then return end
-    local folder = rainFolder()
-    local untilNext = rainUntilNext()
-    if untilNext ~= nil then
-        local mm = math.floor(untilNext / 60)
-        local ss = math.floor(untilNext % 60)
-        rainStatus(("present rain: next in %02d:%02d | got %d"):format(mm, ss, Bot.rainGot or 0))
-    else
-        rainStatus(("present rain: next in unknown (game clock unreadable) | got %d"):format(Bot.rainGot or 0))
-    end
-    if not folder then return end
-    local kids = folder:GetChildren()
-    if #kids == 0 then
-        Bot.rainSeen, Bot.rainFirst, Bot.rainTries = {}, {}, {}
-        return
-    end
-    local liveIds = {}
-    for _, mk in ipairs(kids) do liveIds[mk.Name] = true end
-    for id in pairs(Bot.rainSeen) do if not liveIds[id] then Bot.rainSeen[id] = nil end end
-    for id in pairs(Bot.rainFirst) do if not liveIds[id] then Bot.rainFirst[id] = nil end end
-    for id in pairs(Bot.rainTries) do if not liveIds[id] then Bot.rainTries[id] = nil end end
-    for _, mk in ipairs(kids) do
-        if not Bot.botLive() then rainRelease() return end
-        local id = mk.Name
-        if not Bot.rainSeen[id] then
-            if Bot.rainFirst[id] == nil then Bot.rainFirst[id] = chestNow() end
-            Bot.rainTries[id] = (Bot.rainTries[id] or 0) + 1
-            if Bot.rainTries[id] == 1 then
-                log(("present rain marker %s | index=%s fall=%ss origin=%s target=%s"):format(
-                    tostring(id), tostring(mk:GetAttribute("Index")),
-                    tostring(mk:GetAttribute("FallDuration")),
-                    tostring(mk:GetAttribute("Origin")), tostring(mk:GetAttribute("Target"))))
-            end
-            local ok, err = pcall(rainTry, mk)
-            rainRelease()
-            if not ok then
-                log(("present rain try %s error: %s | lock released, will retry"):format(tostring(id), tostring(err):sub(1, 120)))
-            end
-            if dead() then rainRelease() return end
-        end
-    end
+    log("present rain: staying in christmas event world 5s")
+    task.wait(5)
+    if Bot.moveOwner == "rain" then Bot.moveUntil = 0 Bot.moveOwner = nil Bot.moveWhy = nil end
 end
 
 --------------------------------------------------------------------- inventory
@@ -14460,7 +14312,7 @@ Bot.claimLoopStart("chest", "YeonChestLoop", Bot.claimChests, 5)
 Bot.claimLoopStart("obby", "YeonObbyLoop", Bot.obbyTick, 2)
 -- v194: pet team loop (EquipTeam) on its own 2 s loop.
 Bot.claimLoopStart("teams", "YeonTeamLoop", Bot.teamTick, 2)
-Bot.claimLoopStart("rain", "YeonRainLoop", Bot.claimPresentRain, 2)
+Bot.claimLoopStart("rain", "YeonRainLoop", Bot.rainTick, 2)
 Bot.claimLoopStart("inventory", "YeonInvLoop", Bot.openInventory, 2)
 Bot.claimLoopStart("potions", "YeonPotionLoop", Bot.potionTick, 5)
 -- v152: shop pass, one send per slot with a 0.35 s gap, so a full
