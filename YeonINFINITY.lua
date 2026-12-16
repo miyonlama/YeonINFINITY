@@ -354,6 +354,11 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v189: world 2 sweep now runs the full column, Y 0 to
+             20100 (user: World 2 spans 0 m to 20,030 m). One
+             sweep at the first locked island's X,Z passes all 4
+             islands, then each island is checked for its Spawn
+             part and logged UNLOCKED or still locked.
              v188: fly sweep is now a real jump. The body starts
              below the island, gets one upward impulse, rises in
              Jumping / Freefall through the column, and lands on
@@ -1273,7 +1278,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 188
+local YEON_VERSION = 189
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -10928,11 +10933,12 @@ end
 
 -- Teleport to every island of a world once. Called after the unlock is
 -- proved, or straight away when the world was already open.
--- v185: fly the body straight up through an island column,
--- from below the island to above it, in small steps. User idea:
--- the locked gate unlocks when the character flies bottom to top.
--- Returns (ok, y0, y1).
-local function worldFlySweep(node, place)
+-- v189: fly up the whole world column, Y 0 to 20100 (user:
+-- World 2 spans 0 m to 20,030 m). One sweep passes all 4 islands.
+-- Real physics motion: the body rises in Jumping / Freefall, then
+-- falls under gravity and lands. Returns (ok, y0, y1).
+local WORLD_SWEEP_Y0, WORLD_SWEEP_Y1 = 0, 20100
+local function worldFlySweep(place)
     local char = LP.Character
     if not char then return false end
     if not char.PrimaryPart then
@@ -10951,64 +10957,31 @@ local function worldFlySweep(node, place)
         end)
     end
     if not tx then return false end
-    local lo, hi = nil, nil
-    for _, d in ipairs(place:GetDescendants()) do
-        if d:IsA("BasePart") then
-            local y = d.Position.Y
-            if not lo or y < lo then lo = y end
-            if not hi or y > hi then hi = y end
-        end
-    end
-    if not lo then return false end
-    local floorY = -500
-    pcall(function()
-        local f = (WS :: any).FallenPartsDestroyHeight
-        if type(f) == "number" and f == f then floorY = f end
-    end)
-    local y0 = math.max(floorY + 50, lo - 600)
-    local y1 = hi + 150
-    if y1 <= y0 then return false end
     local hum = char:FindFirstChildOfClass("Humanoid")
-    local climb = Enum.HumanoidStateType.Climbing
-    local function setState(st)
-        if hum then pcall(function() hum:ChangeState(st) end) end
-    end
-    -- v188: real jump up through the island column. The body
-    -- leaves the ground below the island, rises in Jumping /
-    -- Freefall, then lands on the island top under normal gravity.
+    local y0, y1 = WORLD_SWEEP_Y0, WORLD_SWEEP_Y1
     pcall(function()
         if hum then hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, true) end
     end)
     pcall(function() char:PivotTo(CFrame.new(tx, y0, tz)) end)
     task.wait(0.2)
-    setState(Enum.HumanoidStateType.Jumping)
-    local rise = math.max(1, y1 - y0)
-    local v0 = math.sqrt(2 * 196.2 * rise) + 40
-    pcall(function()
-        root.AssemblyLinearVelocity = Vector3.new(0, v0, 0)
-    end)
+    if hum then pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end) end
+    local speed = 900
     local t0 = os.clock()
-    local reached = false
-    while not dead() and os.clock() - t0 < 20 do
+    while not dead() and os.clock() - t0 < 60 do
         local p = here()
-        if p.Y >= y1 then reached = true break end
-        if p.Y < y0 - 50 then break end
+        if p.Y >= y1 then break end
+        pcall(function() root.AssemblyLinearVelocity = Vector3.new(0, speed, 0) end)
         task.wait(0.05)
     end
-    -- wait for the landing on the island top.
+    -- stop lifting: fall under normal gravity and land.
+    pcall(function() root.AssemblyLinearVelocity = Vector3.new(0, -50, 0) end)
     local t1 = os.clock()
-    while not dead() and os.clock() - t1 < 15 do
+    while not dead() and os.clock() - t1 < 30 do
         local st = nil
         if hum then pcall(function() st = hum:GetState() end) end
-        local vy = 0
-        pcall(function() vy = root.AssemblyLinearVelocity.Y end)
-        if st == Enum.HumanoidStateType.Running or st == Enum.HumanoidStateType.Landed
-            or (st ~= Enum.HumanoidStateType.Freefall and vy > -1 and vy < 1) then
-            break
-        end
+        if st == Enum.HumanoidStateType.Running or st == Enum.HumanoidStateType.Landed then break end
         task.wait(0.05)
     end
-    setState(Enum.HumanoidStateType.Running)
     task.wait(2.5)
     return true, y0, y1
 end
@@ -11026,6 +10999,7 @@ function Bot.worldVisit(worldName)
         return 0
     end
     local visited = 0
+    local pending = {}
     for i, node in ipairs(list) do
         if dead() then break end
         local place = node:FindFirstChild("Island") or node
@@ -11068,26 +11042,25 @@ function Bot.worldVisit(worldName)
                 log(("worlds %s: %d/%d %s (Teleport moved, UNLOCKED, path=%s)"):format(
                     worldName, i, #list, node.Name, tostring(sentPath)))
             else
-                -- v185: fly the body up through the island column,
-                -- from below the island to above it.
-                local okF, y0, y1 = pcall(worldFlySweep, node, place)
-                if okF and y0 then
-                    visited += 1
-                    local unlocked = worldSpawn(place) ~= nil or worldSpawn(node) ~= nil
-                    log(("worlds %s: %d/%d %s (fly sweep %.0f to %.0f - %s)"):format(
-                        worldName, i, #list, node.Name, y0, y1,
-                        unlocked and "UNLOCKED" or "still locked"))
-                elseif moved then
-                    visited += 1
-                    log(("worlds %s: %d/%d %s (Teleport moved, path=%s, fly sweep skipped)"):format(
-                        worldName, i, #list, node.Name, tostring(sentPath)))
-                else
-                    log(("worlds %s: %d/%d %s (Teleport no move, fly sweep failed)"):format(
-                        worldName, i, #list, node.Name))
-                end
+                pending[#pending + 1] = { i = i, node = node, place = place }
             end
         end
-        task.wait(1.5)
+        task.wait(0.5)
+    end
+    -- v189: one full-column sweep 0 -> 20100 for all islands that
+    -- stayed locked, then check each one.
+    if #pending > 0 and not dead() then
+        local okF, y0, y1 = pcall(worldFlySweep, pending[1].place)
+        local f0 = (okF and y0) or WORLD_SWEEP_Y0
+        local f1 = (okF and y1) or WORLD_SWEEP_Y1
+        for _, pd in ipairs(pending) do
+            if dead() then break end
+            local unlocked = worldSpawn(pd.place) ~= nil or worldSpawn(pd.node) ~= nil
+            if unlocked then visited += 1 end
+            local status = not okF and "sweep failed" or (unlocked and "UNLOCKED" or "still locked")
+            log(("worlds %s: %d/%d %s (full sweep %.0f to %.0f - %s)"):format(
+                worldName, pd.i, #list, pd.node.Name, f0, f1, status))
+        end
     end
     Bot.worlds.note = ("%s: visited %d/%d island(s)"):format(worldName, visited, #list)
     log("worlds: " .. Bot.worlds.note .. " - check the map")
