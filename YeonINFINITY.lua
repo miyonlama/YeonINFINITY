@@ -358,6 +358,15 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v193: auto obby added for the Seven Seas Classic Island
+             obbies (was missing; only the obby chest key open was
+             in the file). Sequence from the reference spy:
+             StartObby(Easy/Medium/Hard), wait 13 s, CompleteObby,
+             wait 1.5 s, ClaimObbyChest(false), wait 1 s. One
+             difficulty per loop pass, picked via CFG.ObbyEasy /
+             ObbyMedium / ObbyHard, only when a key is held. New
+             toggle "Auto run obbies" on the Chests tab. The chest
+             pass skips obby chests while an obby run is active.
              v192: Gem Genie toggle now uses the game remote
              StartGenieQuest (slot 1) through fire(). It sends
              when the Genie window shows no quest or a completed
@@ -1290,6 +1299,12 @@ local CFG = {
     PrintLog    = false,
     -- v180: game's own auto fish module, on while the bot runs.
     AutoFish    = false,
+    -- v193 auto obby (Seven Seas Classic Island). Runs only on
+    -- the picked difficulties and only while a key is held.
+    AutoObby    = false,
+    ObbyEasy    = true,
+    ObbyMedium  = true,
+    ObbyHard    = true,
 
     -- webhook
     WebhookURL  = "",
@@ -1302,7 +1317,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 192
+local YEON_VERSION = 193
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -1389,6 +1404,8 @@ function Bot.saveSettings()
             BlockAFK = CFG.BlockAFK, KeepAlive = CFG.KeepAlive,
             AntiLag = CFG.AntiLag,
             AutoFish = CFG.AutoFish,
+            AutoObby = CFG.AutoObby,
+            Obby = { Easy = CFG.ObbyEasy, Medium = CFG.ObbyMedium, Hard = CFG.ObbyHard },
             AutoPrizes = CFG.AutoPrizes,
             AutoMiles = CFG.AutoMiles, AutoDaily = CFG.AutoDaily,
             AutoPlay = CFG.AutoPlay, AutoPass = CFG.AutoPass,
@@ -1487,7 +1504,7 @@ function Bot.loadSettings()
                          "AutoChests", "AutoPeppermint", "AutoPresentRain",
                          "KeyNoLimit", "ChestFast",
                          "AutoBoxes", "GiftAnywhere", "AutoEggItems", "AutoFragments", "Mastery", "AntiLag",
-                         "PrintLog", "AutoFish" }) do
+                         "PrintLog", "AutoFish", "AutoObby" }) do
         local b = bool(d[k]) if b ~= nil then CFG[k] = b end
     end
     -- v162: AutoGuild loaded OFF by default before v162 and the
@@ -1510,6 +1527,11 @@ function Bot.loadSettings()
         for tag, cfgKey in pairs({ Bubble = "AutoShrineBubble", Ice = "AutoShrineIce",
                                    Dreamer = "AutoDreamer", Reroll = "AutoShrineReroll" }) do
             local b = bool(sh[tag]) if b ~= nil then CFG[cfgKey] = b end
+        end
+    end
+    if type(d.Obby) == "table" then
+        for k, cfgKey in pairs({ Easy = "ObbyEasy", Medium = "ObbyMedium", Hard = "ObbyHard" }) do
+            local b = bool(d.Obby[k]) if b ~= nil then CFG[cfgKey] = b end
         end
     end
     if type(d.Mini) == "table" then
@@ -3285,6 +3307,12 @@ end)
 addTab("Chests")
 local chestPage = Tab.Chests.page
 chestToggle = row(chestPage, "Auto claim all chests", CFG.AutoChests, function(v) CFG.AutoChests = v; Bot.saveSettings() end)
+caption(chestPage, "AUTO OBBY (SEVEN SEAS - USES OBBY KEYS)")
+obbyToggle = row(chestPage, "Auto run obbies (StartObby, CompleteObby, chest)", CFG.AutoObby, function(v) CFG.AutoObby = v; Bot.saveSettings() end)
+row(chestPage, "Easy obby", CFG.ObbyEasy, function(v) CFG.ObbyEasy = v; Bot.saveSettings() end)
+row(chestPage, "Medium obby", CFG.ObbyMedium, function(v) CFG.ObbyMedium = v; Bot.saveSettings() end)
+row(chestPage, "Hard obby", CFG.ObbyHard, function(v) CFG.ObbyHard = v; Bot.saveSettings() end)
+Bot.obbyLbl = infoLabel(chestPage, "obby: idle", 18)
 caption(chestPage, "WORLD CHESTS")
 local chestWorldLbl = infoLabel(chestPage, "world chests: reading data", 62)
 caption(chestPage, "RIFT + KEY CHESTS (need keys)")
@@ -9121,7 +9149,7 @@ function Bot.otherWorkOn()
         "AutoGuild", "AutoPass", "AutoChal", "AutoChests", "AutoPresentRain",
         "AutoPeppermint", "AutoBoxes", "AutoEggItems", "AutoFragments", "AutoPotions",
         "AutoPickups", "AutoIceShards", "AutoShops", "AutoDice", "AutoDarts",
-        "AutoClaw", "AutoCart", "AutoMatch", "AutoFish", "Mastery",
+        "AutoClaw", "AutoCart", "AutoMatch", "AutoFish", "AutoObby", "Mastery",
         "AutoShrineBubble", "AutoShrineIce", "AutoDreamer", "AutoShrineReroll",
     }
     for _, k in ipairs(keys) do
@@ -9552,6 +9580,68 @@ local function chestKeyDiag(d)
         log("chest diag: key powerups: " .. table.concat(hits, ", "))
     else
         log("chest diag: no key powerups in LocalData.Powerups")
+    end
+end
+
+--------------------------------------------------------------------- auto obby
+-- v193: Classic Island obbies (Seven Seas). Spy sequence from the
+-- reference: StartObby(difficulty), 13 s later CompleteObby,
+-- 1.5 s later ClaimObbyChest(false), 1 s gap. 13 s is how long the
+-- user's run took; the server minimum time is not known, lower it
+-- only if a test shows the server accepts it. One difficulty per
+-- loop pass, so one pass is about 16 s. Keys are read from the same
+-- Powerups field the chest pass uses; no key, no run.
+local OBBY_LEVELS = {
+    { name = "Easy",   pick = "ObbyEasy",   key = "KeyObbyEasy" },
+    { name = "Medium", pick = "ObbyMedium", key = "KeyObbyMedium" },
+    { name = "Hard",   pick = "ObbyHard",   key = "KeyObbyHard" },
+}
+Bot.obby = Bot.obby or { busy = false, idx = 0, noKey = {} }
+function Bot.obbyTick()
+    if not (Bot.running and CFG.AutoObby) then return end
+    local n = #OBBY_LEVELS
+    for _ = 1, n do
+        Bot.obby.idx = (Bot.obby.idx % n) + 1
+        local lv = OBBY_LEVELS[Bot.obby.idx]
+        if CFG[lv.pick] then
+            local have = chestKeyCount({ cfg = lv.key })
+            if type(have) == "number" and have <= 0 then
+                if not Bot.obby.noKey[lv.name] then
+                    Bot.obby.noKey[lv.name] = true
+                    log(("auto obby %s: no %s key - skipped"):format(lv.name, lv.name))
+                end
+                if Bot.obbyLbl then Bot.obbyLbl.Text = "obby: " .. lv.name .. " - no key" end
+            else
+                Bot.obby.noKey[lv.name] = nil
+                Bot.obby.busy = true
+                Bot.moveUntil = os.clock() + 18
+                Bot.moveOwner = "obby"
+                if Bot.obbyLbl then Bot.obbyLbl.Text = "obby: " .. lv.name .. " run (13s)" end
+                log(("auto obby %s: StartObby (keys %s)"):format(lv.name, tostring(have)))
+                local okS = fire("StartObby", lv.name)
+                if not okS then
+                    log(("auto obby %s: StartObby send failed"):format(lv.name))
+                else
+                    task.wait(13)
+                    if Bot.running and CFG.AutoObby then
+                        local okC = fire("CompleteObby")
+                        log(("auto obby %s: CompleteObby %s"):format(lv.name, okC and "sent" or "send failed"))
+                        task.wait(1.5)
+                        if Bot.running and CFG.AutoObby then
+                            local okB = fire("ClaimObbyChest", false)
+                            local after = chestKeyCount({ cfg = lv.key })
+                            log(("auto obby %s: ClaimObbyChest(false) %s | keys now %s"):format(
+                                lv.name, okB and "sent" or "send failed", tostring(after)))
+                            task.wait(1)
+                        end
+                    end
+                end
+                Bot.obby.busy = false
+                if Bot.moveOwner == "obby" then Bot.moveUntil = 0 Bot.moveOwner = nil end
+                if Bot.obbyLbl then Bot.obbyLbl.Text = "obby: " .. lv.name .. " done" end
+                return
+            end
+        end
     end
 end
 
@@ -10369,7 +10459,10 @@ function Bot.claimChests()
         -- chests are not rift spawns and are not gated by this.
         local riftGated = (c.cfg == "KeyGolden" or c.cfg == "KeyRoyal"
             or c.cfg == "KeySuper" or c.cfg == "KeyDice")
+        local obbyKeyChest = (c.cfg == "KeyObbyEasy" or c.cfg == "KeyObbyMedium"
+            or c.cfg == "KeyObbyHard")
         if limit > 0 and (Bot.chests.nextAt[c.name] or 0) <= now
+            and (not obbyKeyChest or not (Bot.obby and Bot.obby.busy))
             and (not riftGated or (riftHere and riftHere[c.name])) then
             if not Bot.botLive() then return end
             local have, fname = chestKeyCount(c)
@@ -13901,7 +13994,7 @@ function Bot.claimLoopStart(name, tokenAttr, fn, waitS)
                         or CFG.AutoBoxes or CFG.AutoEggItems or CFG.AutoFragments or CFG.AutoPotions
                         or CFG.AutoPickups or CFG.AutoIceShards or CFG.AutoShops
                         or CFG.AutoDice or CFG.AutoDarts or CFG.AutoClaw
-                        or CFG.AutoCart or CFG.AutoMatch) then
+                        or CFG.AutoCart or CFG.AutoMatch or CFG.AutoObby) then
                         local ok, err = pcall(fn)
                         if not ok then log(name .. " loop error: " .. tostring(err)) end
                         -- Lock safety (v62): only the chest pass clears, only its own lock.
@@ -13944,6 +14037,8 @@ __tail()
 Bot.claimLoopStart("prize", "YeonPrizeLoop", claimPrizes, 3)
 Bot.claimLoopStart("pass", "YeonPassLoop", Bot.claimPass, 4)
 Bot.claimLoopStart("chest", "YeonChestLoop", Bot.claimChests, 5)
+-- v193: auto obby on its own 2 s loop; one run holds the pass ~16 s.
+Bot.claimLoopStart("obby", "YeonObbyLoop", Bot.obbyTick, 2)
 Bot.claimLoopStart("rain", "YeonRainLoop", Bot.claimPresentRain, 2)
 Bot.claimLoopStart("inventory", "YeonInvLoop", Bot.openInventory, 2)
 Bot.claimLoopStart("potions", "YeonPotionLoop", Bot.potionTick, 5)
