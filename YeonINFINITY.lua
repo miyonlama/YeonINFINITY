@@ -354,6 +354,12 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v187: fly sweep now climbs with a BodyVelocity and
+             the Climbing humanoid state instead of PivotTo steps.
+             User idea: the server rejects the unlock while the
+             character looks like it is jumping or falling. After
+             the climb, the body lands on the island top, the
+             state is set to Running, and it waits 2.5 s.
              v186: Debug spy button renamed to SPY GAME CALLS
              (60 s), and Bot.chestSpy default raised to 60 s.
              v185: World 2 locked islands. No spy call on a gate
@@ -1262,7 +1268,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 186
+local YEON_VERSION = 187
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -10957,17 +10963,54 @@ local function worldFlySweep(node, place)
     local y0 = math.max(floorY + 50, lo - 600)
     local y1 = hi + 150
     if y1 <= y0 then return false end
-    local step, dt = 16, 0.05
-    local y = y0
-    pcall(function() root.AssemblyLinearVelocity = Vector3.zero end)
-    while y <= y1 and not dead() do
-        pcall(function()
-            char:PivotTo(CFrame.new(tx, y, tz))
-            root.AssemblyLinearVelocity = Vector3.zero
-        end)
-        y = y + step
-        task.wait(dt)
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local climb = Enum.HumanoidStateType.Climbing
+    local function setState(st)
+        if hum then pcall(function() hum:ChangeState(st) end) end
     end
+    -- v187: physics climb. BodyVelocity moves the body up at a
+    -- constant speed and the Climbing state keeps it out of
+    -- Jumping and Falling, so a movement check can pass.
+    local bv = nil
+    pcall(function()
+        bv = Instance.new("BodyVelocity")
+        bv.MaxForce = Vector3.new(1e6, 1e6, 1e6)
+        bv.Velocity = Vector3.new(0, 280, 0)
+        bv.Parent = root
+    end)
+    if bv then
+        pcall(function() char:PivotTo(CFrame.new(tx, y0, tz)) end)
+        setState(climb)
+        local t0 = os.clock()
+        while not dead() and os.clock() - t0 < 40 do
+            local p = here()
+            if p.Y >= y1 then break end
+            setState(climb)
+            task.wait(0.05)
+        end
+        pcall(function() bv:Destroy() end)
+    else
+        local step, dt = 16, 0.05
+        local y = y0
+        while y <= y1 and not dead() do
+            setState(climb)
+            pcall(function()
+                char:PivotTo(CFrame.new(tx, y, tz))
+                root.AssemblyLinearVelocity = Vector3.zero
+            end)
+            y = y + step
+            task.wait(dt)
+        end
+    end
+    -- land on the island top and stand there, grounded.
+    local okT2, pos2 = pcall(worldIslandTop, place)
+    if okT2 and pos2 then
+        pcall(function() goTo(pos2) end)
+    else
+        pcall(function() char:PivotTo(CFrame.new(tx, y1, tz)) end)
+    end
+    setState(Enum.HumanoidStateType.Running)
+    task.wait(2.5)
     return true, y0, y1
 end
 
