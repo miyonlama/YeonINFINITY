@@ -354,6 +354,10 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v184: spy now skips the script's own FireServer calls
+             with checkcaller, so the log shows only the game's
+             calls. Bot sends no longer fill the 40-line limit
+             before a hand click on a locked island gate shows.
              v183: World 2 islands still did not unlock from the
              client move (server pulled back). Now the button sends
              the game's own Teleport remote with the island spawn
@@ -1249,7 +1253,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 183
+local YEON_VERSION = 184
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -10640,6 +10644,8 @@ function Bot.chestSpy(seconds)
         local a = table.pack(...)
         local ok, err = pcall(function()
             if getnamecallmethod() ~= "FireServer" then return end
+            -- v184: skip calls from this script; log only game calls.
+            if type(checkcaller) == "function" and checkcaller() then return end
             count = count + 1
             if shown >= 40 then return end
             shown = shown + 1
@@ -10653,7 +10659,7 @@ function Bot.chestSpy(seconds)
         return old(self, ...)
     end)
     Bot.spy = { gm = gm, old = old, gen = gen }
-    log(("spy on for %ds | click a chest Unlock now"):format(seconds))
+    log(("spy on for %ds (game calls only) | click a chest Unlock or a locked island gate now"):format(seconds))
     task.delay(seconds, function()
         local cur = Bot.spy
         if not cur or cur.gen ~= gen then return end
