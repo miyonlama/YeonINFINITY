@@ -358,6 +358,12 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v192: Gem Genie toggle now uses the game remote
+             StartGenieQuest (slot 1) through fire(). It sends
+             when the Genie window shows no quest or a completed
+             quest, at most once per 30 s; the quest text is still
+             read from the Genie window, and the quest actions
+             (BlowBubble, sell, target egg hatching) stay the same.
              v191: CollectPickup remote collector checked. It was
              already in the file (v96, strict uuid-only, ghost
              strip and drop). Fixed collectId: an id is marked sent
@@ -1296,7 +1302,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 191
+local YEON_VERSION = 192
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -3236,7 +3242,7 @@ dailyToggle = row(rewPage, "Auto claim Daily gift + free wheel spin", CFG.AutoDa
 playToggle = row(rewPage, "Auto claim Playtime gifts", CFG.AutoPlay, function(v) CFG.AutoPlay = v; Bot.saveSettings() end)
 Bot.rwIndexToggle = row(rewPage, "Auto claim Egg index rewards", CFG.AutoIndex, function(v) CFG.AutoIndex = v; Bot.saveSettings() end)
 Bot.rwGuildToggle = row(rewPage, "Auto claim Guild rewards (Guild + Global)", CFG.AutoGuild, function(v) CFG.AutoGuild = v; Bot.saveSettings() end)
-Bot.rwGenieToggle = row(rewPage, "Auto Gem Genie quests (runs before egg hatching)", CFG.AutoGenie, function(v) CFG.AutoGenie = v; Bot.saveSettings() end)
+Bot.rwGenieToggle = row(rewPage, "Auto Gem Genie quests (StartGenieQuest, before egg hatching)", CFG.AutoGenie, function(v) CFG.AutoGenie = v; Bot.saveSettings() end)
 spacer(rewPage, 2)
 caption(rewPage, "PRIZES")
 local prizeLbl = infoLabel(rewPage, "prizes: reading data", 32)
@@ -8004,7 +8010,7 @@ do
     local RARITIES = { "common", "unique", "uncommon", "rare", "epic", "legendary",
         "mythical", "exotic", "divine", "ancient", "secret", "godly", "celestial" }
     Bot.genie = { at = 0, quest = nil, why = "not read yet", sig = "",
-        eggBack = nil, openTried = 0 }
+        eggBack = nil, openTried = 0, startAt = 0 }
 
     -- v158: this was the hottest scan in the script: every 2 s it
     -- walked all of PlayerGui and built a full path string for every
@@ -8108,6 +8114,21 @@ do
         return best
     end
 
+    -- v192: start a quest through the game's own remote
+    -- (key StartGenieQuest, arg = quest slot 1..3), the same
+    -- call the reference script uses. Sent only when no quest
+    -- is shown or the shown quest is complete, at most once
+    -- per 30 s. The quest text is still read from the window.
+    function Bot.genieStartQuest(slot)
+        slot = tonumber(slot) or 1
+        local now = os.clock()
+        if now - (Bot.genie.startAt or 0) < 30 then return false end
+        Bot.genie.startAt = now
+        local ok = fire("StartGenieQuest", slot)
+        log(("gem genie: StartGenieQuest slot %d %s"):format(slot, ok and "sent" or "failed"))
+        return ok
+    end
+
     function Bot.genieRead()
         local now = os.clock()
         if now - (Bot.genie.at or 0) < 5 then return Bot.genie.quest end
@@ -8116,9 +8137,11 @@ do
         local q = parseGenie(lines)
         if not q then
             if #lines == 0 then genieTryOpen() end
+            Bot.genieStartQuest(1)
             Bot.genie.why = "no Genie quest text yet"
         else
             Bot.genie.why = q.text
+            if q.done then Bot.genieStartQuest(1) end
         end
         local sig = q and (tostring(q.kind) .. "|" .. tostring(q.rarity) .. "|" .. tostring(q.text)) or "none"
         if sig ~= Bot.genie.sig then
