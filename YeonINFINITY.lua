@@ -354,6 +354,13 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v190: real unlock remote found by spy:
+             FireServer("UnlockWorld", "Seven Seas"). World 2 and
+             World 3 buttons now send fire("UnlockWorld", <world>).
+             World 2 button renamed "UNLOCK WORLD 2 + ALL ISLANDS"
+             and then runs the island sweep. World 3 button renamed
+             "UNLOCK WORLD 3" and only sends the remote. Old portal
+             and coins code stays in Bot.worldUnlock but unused.
              v189: world 2 sweep now runs the full column, Y 0 to
              20100 (user: World 2 spans 0 m to 20,030 m). One
              sweep at the first locked island's X,Z passes all 4
@@ -1278,7 +1285,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 189
+local YEON_VERSION = 190
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -2812,22 +2819,19 @@ resyncBtn = button(onbPage, "RESYNC DATA", COL.btn, function() end)
 spacer(onbPage, 2)
 caption(onbPage, "WORLDS (ZEN PORTALS)")
 local worldLbl = infoLabel(onbPage, "worlds: not tried", 34)
-worldTwoBtn = button(onbPage, "TELEPORT ALL WORLD 2 ISLANDS", COL.btn, function()
+worldTwoBtn = button(onbPage, "UNLOCK WORLD 2 + ALL ISLANDS", COL.btn, function()
     if dead() then return end
     task.spawn(function()
-        if Bot.worlds and Bot.worlds.busy then
-            log("worlds: busy with another world - wait")
-            return
-        end
-        Bot.worlds.busy = true
-        local ok, err = pcall(Bot.worldVisit, "Minigame Paradise")
-        if not ok then log("worlds: visit error " .. tostring(err):sub(1, 140)) end
-        Bot.worlds.busy = false
+        local ok, err = pcall(Bot.worldUnlockNow, "Minigame Paradise", true)
+        if not ok then log("worlds: unlock error " .. tostring(err):sub(1, 140)) end
     end)
 end)
-worldThreeBtn = button(onbPage, "UNLOCK + VISIT WORLD 3 (2.5B COINS)", COL.btn, function()
+worldThreeBtn = button(onbPage, "UNLOCK WORLD 3", COL.btn, function()
     if dead() then return end
-    task.spawn(function() pcall(Bot.worldUnlock, "Seven Seas") end)
+    task.spawn(function()
+        local ok, err = pcall(Bot.worldUnlockNow, "Seven Seas", false)
+        if not ok then log("worlds: unlock error " .. tostring(err):sub(1, 140)) end
+    end)
 end)
 Bot.worldLbl = worldLbl
 spacer(onbPage, 2)
@@ -11066,6 +11070,35 @@ function Bot.worldVisit(worldName)
     log("worlds: " .. Bot.worlds.note .. " - check the map")
     if Bot.worldLbl then Bot.worldLbl.Text = "worlds: " .. Bot.worlds.note end
     return visited
+end
+
+-- v190: real unlock remote from the spy:
+-- FireServer("UnlockWorld", "Seven Seas"). Same format for
+-- Minigame Paradise. Sends the remote, waits, reads the data.
+-- alsoVisit = true then runs the island sweep (World 2).
+function Bot.worldUnlockNow(worldName, alsoVisit)
+    local W = Bot.worlds
+    if W.busy then
+        log("worlds: busy with another world - wait")
+        return false
+    end
+    W.busy = true
+    local function fin() W.busy = false end
+    local sent = fire("UnlockWorld", worldName)
+    log(("worlds %s: UnlockWorld sent (%s)"):format(worldName, sent and "ok" or "refused"))
+    if Bot.worldLbl then
+        Bot.worldLbl.Text = "worlds: UnlockWorld " .. worldName .. " sent"
+    end
+    task.wait(2)
+    local unlocked = worldUnlockedFlag(playerData(), worldName)
+    log(("worlds %s: data unlock=%s"):format(worldName,
+        unlocked == true and "yes" or (unlocked == false and "no" or "unknown")))
+    if alsoVisit then
+        local ok, err = pcall(Bot.worldVisit, worldName)
+        if not ok then log("worlds: visit error " .. tostring(err):sub(1, 140)) end
+    end
+    fin()
+    return unlocked == true
 end
 
 function Bot.worldUnlock(worldName)
