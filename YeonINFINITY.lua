@@ -358,6 +358,11 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v198: Present Rain reuse. Spy shows present drops use the
+             same CollectPickup(uuid) remote as ground pickups. The
+             Pickups collector now also runs for AutoPresentRain and
+             scans Rendered.PresentRain; the old marker path stays as
+             a fallback and the two paths skip ids the other collected.
              v197: minigame difficulty climb. Each game unlocks Easy,
              then Medium, Hard, Insane after one finish each. Auto
              climb (default on) tracks the next difficulty per game
@@ -1345,7 +1350,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 197
+local YEON_VERSION = 198
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -3142,6 +3147,7 @@ iceShardToggle = row(eventPage, "Auto collect Ice Shards", CFG.AutoIceShards, fu
 end)
 rainToggle = row(eventPage, "Auto collect Present Rain giftboxes", CFG.AutoPresentRain, function(v) CFG.AutoPresentRain = v; Bot.saveSettings() end)
 rainLbl = infoLabel(eventPage, "present rain: -", 18)
+infoLabel(eventPage, "v198: present rain drops use the same CollectPickup(uuid) remote as ground pickups. While Auto collect Present Rain giftboxes is ON, the Pickups collector also collects announced and uuid-named pickups, from any world. The old marker + CollectPresentRain path stays as fallback; each path skips ids the other path already sent. Server world and range checks are not known until a live test.", 120)
 spacer(eventPage, 4)
 field(eventPage, "Idle stop after N scans", CFG.IdleCycles, function(s)
     local n = tonumber(s)
@@ -8916,6 +8922,8 @@ local function pickupFolders()
             for _, c in ipairs(rend:GetChildren()) do
                 if c.Name == "Chunker" then addFolder(c) end
             end
+            -- v198: present rain drops are generic pickups too (spy).
+            addFolder(rend:FindFirstChild("PresentRain"))
         end
         for _, area in ipairs({ "ShadowRealm", "IcePalace" }) do
             local a = WS:FindFirstChild(area)
@@ -9126,6 +9134,7 @@ end
 local function collectId(r, id)
     if not Bot.botLive() then return false end
     if Pickups.sentIds[id] or Pickups.gifts[id] then return false end
+    if Bot.rainSeen and Bot.rainSeen[id] then Pickups.sentIds[id] = true return false end
     -- v191: mark sent only after the send succeeds; a failed send
     -- is retried and triggers the walk fallback.
     local ok = pcall(function() r:FireServer(id) end)
@@ -9185,7 +9194,7 @@ task.spawn(function()
             link(sp.OnClientEvent:Connect(function(list)
                 if dead() then return end
                 if type(list) ~= "table" then return end
-                local on = Bot.running and (CFG.AutoPickups or CFG.AutoIceShards)
+                local on = Bot.running and (CFG.AutoPickups or CFG.AutoIceShards or CFG.AutoPresentRain)
                 local r = on and Pickups.remote() or nil
                 for _, p in ipairs(list) do
                     if type(p) == "table" and type(p.Id) == "string" then
@@ -9326,7 +9335,7 @@ end
 -- watch below, never by waiting in the tick.
 function Bot.collectPickups()
     Bot.jobGen = Bot.gen
-    if not CFG.AutoPickups and not CFG.AutoIceShards then return 0 end
+    if not CFG.AutoPickups and not CFG.AutoIceShards and not CFG.AutoPresentRain then return 0 end
     if not Bot.botLive() then return 0 end
     local now = os.clock()
     if Pick.at > now then return 0 end
@@ -13643,6 +13652,11 @@ local function rainTry(mk)
     -- reward answers with ItemsReceived; that answer, not the
     -- marker leaving, is the only proof we count.
     local id = mk.Name
+    -- v198: the generic CollectPickup collector may have sent this id.
+    if Pickups and Pickups.sentIds and Pickups.sentIds[id] then
+        Bot.rainSeen[id] = true
+        return true
+    end
     local tries = Bot.rainTries[id] or 1
     local target = mk:GetAttribute("Target")
     local origin = mk:GetAttribute("Origin")
