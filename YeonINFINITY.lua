@@ -358,6 +358,9 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v195: Ticket Chest uses the World 2 team. The chest
+             pass sets a 20 s team hold to TeamWorld2 before the
+             Ticket Chest walk/send. Hatching still wins for 8 s.
              v194: pet teams (EquipTeam). New Teams tab with 6
              dropdowns: hatching, world 1, world 2, world 3, candycane,
              ice shard. List size auto-detected from d.Teams count,
@@ -1332,7 +1335,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 194
+local YEON_VERSION = 195
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -3651,7 +3654,7 @@ Bot.teamNowBtn = button(Bot.teamPage, "EQUIP TEAM FOR THIS PLACE NOW", COL.btn, 
     setFooter(ok and "team equip sent" or "no team picked for this place")
 end)
 spacer(Bot.teamPage, 2)
-infoLabel(Bot.teamPage, "v194: Pet teams via EquipTeam(n), n = team number in the game menu (spy: EquipTeam 3 -> TeamEquipped 3). List size: live d.Teams count, else Pets Mastery: level 7 = 2 teams, 13 = +2, 16 = +3, 17 = +4. Hatching team goes on before every hatch and wins for 8 s after; other places pick by where you stand (Ice Palace = ice shard, Christmas26 = candycane, else world 1/2/3).", 120)
+infoLabel(Bot.teamPage, "v195: Pet teams via EquipTeam(n), n = team number in the game menu (spy: EquipTeam 3 -> TeamEquipped 3). List size: live d.Teams count, else Pets Mastery: level 7 = 2 teams, 13 = +2, 16 = +3, 17 = +4. Hatching team goes on before every hatch and wins for 8 s after. Ticket Chest uses World 2 team and holds it 20 s. Other places pick by where you stand: near Ice Palace = ice shard, near Christmas26 Spawn = candycane, else WorldUtil world (Minigame Paradise = world 2, Seven Seas = world 3, all other = world 1).", 140)
 
 -- Shrines (v88)
 addTab("Shrine")
@@ -4668,7 +4671,8 @@ end
 -- (wiki: Teams I lvl 7 unlocks teams (base 2), Teams II lvl 13 +2,
 -- Teams III lvl 16 +3, Teams IV lvl 17 +4). Pets mastery comes from
 -- Shared.Data.MasteryLevels.Pets via LocalData.
-Bot.team = Bot.team or { key = nil, n = nil, at = -100, sentAt = -100, hatchAt = -100, warned = "" }
+Bot.team = Bot.team or { key = nil, n = nil, at = -100, sentAt = -100, hatchAt = -100, warned = "",
+                         holdKey = nil, holdWhy = nil, holdUntil = -100 }
 function Bot.teamMax()
     local d = playerData()
     local lv, on
@@ -4761,6 +4765,9 @@ function Bot.teamTick(force)
     local T = Bot.team
     if os.clock() - (T.hatchAt or -100) < 8 and tostring(CFG.TeamHatch or "Off") ~= "Off" then
         return Bot.teamEquip("TeamHatch", "hatching", force)
+    end
+    if T.holdKey and os.clock() < (T.holdUntil or 0) then
+        return Bot.teamEquip(T.holdKey, T.holdWhy or "hold", force)
     end
     local key, why = Bot.teamZone()
     return Bot.teamEquip(key, why, force)
@@ -10414,6 +10421,12 @@ function Bot.chestSendWorld(c, label)
     end
     if (Bot.chests.nextAt[c.name] or 0) > now then return end
     if Bot.chests.confirming[c.name] then return end
+    -- v195: Ticket Chest puts the World 2 team on before the walk
+    -- and send, and holds it 20 s so the zone loop does not undo it.
+    if c.name == "Ticket Chest" and Bot.team then
+        Bot.team.holdKey, Bot.team.holdWhy, Bot.team.holdUntil = "TeamWorld2", "ticket chest", os.clock() + 20
+        if Bot.teamEquip then pcall(Bot.teamEquip, "TeamWorld2", "ticket chest") end
+    end
     -- PROOF (v55), same shape as key chests: log BEFORE, walk,
     -- dist gate, send ONE, re-check THIS chest's Cooldowns entry.
     -- The re-check wait runs in the background thread, so this
