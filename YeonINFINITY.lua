@@ -354,6 +354,12 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v183: World 2 islands still did not unlock from the
+             client move (server pulled back). Now the button sends
+             the game's own Teleport remote with the island spawn
+             path even when the Spawn part is not loaded, checks if
+             the body moved, and only falls back to standing on the
+             island top when Teleport did not move the player.
              v182: World 2 button fixed. Locked islands have no
              Spawn part, so the old pivot+4 fallback put the body
              in empty space and the server pulled it back. Now it
@@ -1243,7 +1249,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 182
+local YEON_VERSION = 183
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -10919,19 +10925,51 @@ function Bot.worldVisit(worldName)
             log(("worlds %s: %d/%d %s (Teleport %s)"):format(
                 worldName, i, #list, node.Name, sent and "sent" or "refused"))
         else
-            -- Locked island: the game refuses Teleport (no Spawn yet).
-            -- Stand the body on top of the island model instead.
-            local ok, pos = pcall(worldIslandTop, place)
-            if ok and pos then
-                goTo(pos)
+            -- v183: locked island. Send the game's own Teleport with
+            -- the known spawn path even if the Spawn part is not on
+            -- the client. A moved body proves the server took it.
+            local holder = w:FindFirstChild("Islands") or w:FindFirstChild("Areas")
+            local hname = holder and holder.Name or "Islands"
+            local paths = {
+                ("Workspace.Worlds.%s.%s.%s.Island.Portal.Spawn"):format(worldName, hname, node.Name),
+                ("Workspace.Worlds.%s.%s.%s.IslandTeleport.Spawn"):format(worldName, hname, node.Name),
+                ("Workspace.Worlds.%s.%s.%s.Island.Spawn"):format(worldName, hname, node.Name),
+                ("Workspace.Worlds.%s.%s.%s.Spawn"):format(worldName, hname, node.Name),
+            }
+            local startPos = here()
+            local moved = false
+            local sentPath = nil
+            for _, path in ipairs(paths) do
+                if dead() then break end
+                local sent = fire("Teleport", path)
+                sentPath = path
+                task.wait(1.5)
+                local nowPos = here()
+                if sent and startPos ~= Vector3.zero and nowPos ~= Vector3.zero
+                    and (nowPos - startPos).Magnitude > 50 then
+                    moved = true
+                    break
+                end
+            end
+            if moved then
                 visited += 1
-                log(("worlds %s: %d/%d %s (stood on island top, %.0f, %.0f, %.0f)"):format(
-                    worldName, i, #list, node.Name, pos.X, pos.Y, pos.Z))
+                log(("worlds %s: %d/%d %s (Teleport moved, path=%s)"):format(
+                    worldName, i, #list, node.Name, tostring(sentPath)))
             else
-                log(("worlds %s: %d/%d %s (no Spawn and no solid part)"):format(worldName, i, #list, node.Name))
+                -- No move: stand the body on top of the island model.
+                local ok, pos = pcall(worldIslandTop, place)
+                if ok and pos then
+                    goTo(pos)
+                    visited += 1
+                    log(("worlds %s: %d/%d %s (Teleport no move, stood on island top, %.0f, %.0f, %.0f)"):format(
+                        worldName, i, #list, node.Name, pos.X, pos.Y, pos.Z))
+                else
+                    log(("worlds %s: %d/%d %s (Teleport no move, no Spawn and no solid part)"):format(
+                        worldName, i, #list, node.Name))
+                end
             end
         end
-        task.wait(2)
+        task.wait(1.5)
     end
     Bot.worlds.note = ("%s: visited %d/%d island(s)"):format(worldName, visited, #list)
     log("worlds: " .. Bot.worlds.note .. " - check the map")
