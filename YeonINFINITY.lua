@@ -354,6 +354,13 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v182: World 2 button fixed. Locked islands have no
+             Spawn part, so the old pivot+4 fallback put the body
+             in empty space and the server pulled it back. Now it
+             uses the reference islandTop rule (Spawn or widest
+             solid part, raycast down, +4) and stands the body
+             there with goTo. Known island names are a fallback
+             list when the Islands folder is not found.
              v181: Hatch off no longer stops the whole bot. The
              main loop idle-stop used to set Bot.running = false
              when no gift house was found (or no egg was up), and
@@ -1236,7 +1243,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 181
+local YEON_VERSION = 182
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -10664,6 +10671,13 @@ local WORLD_COST = { ["Minigame Paradise"] = 1000000000, ["Seven Seas"] = 250000
 local WORLD_PORTAL = { ["Minigame Paradise"] = "minigame", ["Seven Seas"] = "seven seas" }
 -- v155: the popup title. The buy button under it shows the price only.
 local WORLD_LABEL = { ["Minigame Paradise"] = "world 2", ["Seven Seas"] = "world 3" }
+-- Known island names (reference Game.Worlds). Used when the live
+-- Islands/Areas folder is missing or empty.
+local WORLD_ISLANDS = {
+    ["Minigame Paradise"] = { "Dice Island", "Minecart Forest", "Robot Factory", "Hyperwave Island" },
+    ["Seven Seas"] = { "Fisher's Island", "Blizzard Hills", "Poison Jungle", "Infernite Volcano",
+                       "Lost Atlantis", "Dream Island", "Classic Island" },
+}
 
 Bot.worlds = { busy = false, note = "not tried" }
 
@@ -10718,13 +10732,50 @@ local function worldIslands(worldName)
         local okA, deepA = pcall(function() return w:FindFirstChild("Areas", true) end)
         if okA and deepA then holder = deepA end
     end
-    local out = {}
+    local out, seen = {}, {}
     if holder then
         for _, c in ipairs(holder:GetChildren()) do
-            if c:IsA("Model") or c:IsA("Folder") then out[#out + 1] = c end
+            if c:IsA("Model") or c:IsA("Folder") then
+                out[#out + 1] = c
+                seen[c.Name:lower()] = true
+            end
+        end
+    end
+    -- v182: fallback to the known island names when the folder is
+    -- missing/empty or streams only some islands.
+    for _, nm in ipairs(WORLD_ISLANDS[worldName] or {}) do
+        if not seen[nm:lower()] then
+            local node = (holder and holder:FindFirstChild(nm))
+                or w:FindFirstChild(nm, true)
+            if node then
+                out[#out + 1] = node
+                seen[nm:lower()] = true
+            end
         end
     end
     return out, w
+end
+
+-- v182: where to stand on an island model. Its pivot can be empty
+-- space. Spawn part if present, else the widest solid part, then a
+-- raycast from 300 studs up lands on the real floor (+4 studs).
+local function worldIslandTop(model)
+    local best, area
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("BasePart") then
+            if d.Name == "Spawn" then best = d break end
+            local a = d.Size.X * d.Size.Z
+            if d.CanCollide and (not area or a > area) then best, area = d, a end
+        end
+    end
+    if not best then return nil end
+    local top = best.Position + Vector3.new(0, best.Size.Y / 2, 0)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { LP.Character }
+    params.RespectCanCollide = true
+    local hit = WS:Raycast(top + Vector3.new(0, 300, 0), Vector3.new(0, -310, 0), params)
+    return (hit and hit.Position or top) + Vector3.new(0, 4, 0)
 end
 
 -- v155: the data key may be the display name ("Minigame Paradise") or
@@ -10860,23 +10911,27 @@ function Bot.worldVisit(worldName)
     local visited = 0
     for i, node in ipairs(list) do
         if dead() then break end
-        local spawn = worldSpawn(node)
+        local place = node:FindFirstChild("Island") or node
+        local spawn = worldSpawn(place) or worldSpawn(node)
         if spawn then
             local sent = fire("Teleport", spawn:GetFullName())
             visited += 1
             log(("worlds %s: %d/%d %s (Teleport %s)"):format(
                 worldName, i, #list, node.Name, sent and "sent" or "refused"))
         else
-            local ok, pivot = pcall(function() return node:GetPivot().Position end)
-            if ok and type(pivot) == "Vector3" then
-                goTo(pivot, 4)
+            -- Locked island: the game refuses Teleport (no Spawn yet).
+            -- Stand the body on top of the island model instead.
+            local ok, pos = pcall(worldIslandTop, place)
+            if ok and pos then
+                goTo(pos)
                 visited += 1
-                log(("worlds %s: %d/%d %s (walked, no Spawn part)"):format(worldName, i, #list, node.Name))
+                log(("worlds %s: %d/%d %s (stood on island top, %.0f, %.0f, %.0f)"):format(
+                    worldName, i, #list, node.Name, pos.X, pos.Y, pos.Z))
             else
-                log(("worlds %s: %d/%d %s (no Spawn and no pivot)"):format(worldName, i, #list, node.Name))
+                log(("worlds %s: %d/%d %s (no Spawn and no solid part)"):format(worldName, i, #list, node.Name))
             end
         end
-        task.wait(1.5)
+        task.wait(2)
     end
     Bot.worlds.note = ("%s: visited %d/%d island(s)"):format(worldName, visited, #list)
     log("worlds: " .. Bot.worlds.note .. " - check the map")
