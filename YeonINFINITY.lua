@@ -358,6 +358,8 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v196: minigames and dice put the World 2 team on while
+             they run (Bot.teamHold TeamWorld2, 20 s hold per send).
              v195: Ticket Chest uses the World 2 team. The chest
              pass sets a 20 s team hold to TeamWorld2 before the
              Ticket Chest walk/send. Hatching still wins for 8 s.
@@ -1335,7 +1337,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 195
+local YEON_VERSION = 196
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -3654,7 +3656,7 @@ Bot.teamNowBtn = button(Bot.teamPage, "EQUIP TEAM FOR THIS PLACE NOW", COL.btn, 
     setFooter(ok and "team equip sent" or "no team picked for this place")
 end)
 spacer(Bot.teamPage, 2)
-infoLabel(Bot.teamPage, "v195: Pet teams via EquipTeam(n), n = team number in the game menu (spy: EquipTeam 3 -> TeamEquipped 3). List size: live d.Teams count, else Pets Mastery: level 7 = 2 teams, 13 = +2, 16 = +3, 17 = +4. Hatching team goes on before every hatch and wins for 8 s after. Ticket Chest uses World 2 team and holds it 20 s. Other places pick by where you stand: near Ice Palace = ice shard, near Christmas26 Spawn = candycane, else WorldUtil world (Minigame Paradise = world 2, Seven Seas = world 3, all other = world 1).", 140)
+infoLabel(Bot.teamPage, "v196: Pet teams via EquipTeam(n), n = team number in the game menu (spy: EquipTeam 3 -> TeamEquipped 3). List size: live d.Teams count, else Pets Mastery: level 7 = 2 teams, 13 = +2, 16 = +3, 17 = +4. Hatching team goes on before every hatch and wins for 8 s after. Ticket Chest, minigames and dice use World 2 team and hold it 20 s. Other places pick by where you stand: near Ice Palace = ice shard, near Christmas26 Spawn = candycane, else WorldUtil world (Minigame Paradise = world 2, Seven Seas = world 3, all other = world 1).", 140)
 
 -- Shrines (v88)
 addTab("Shrine")
@@ -4731,6 +4733,13 @@ function Bot.teamEquip(cfgKey, why, force)
     T.key, T.n, T.sentAt = cfgKey, n, now
     log((("teams: EquipTeam %d (%s, %s)%s"):format(n, tostring(why), tostring(CFG[cfgKey]), ok and "" or " SEND FAILED")))
     return ok
+end
+-- Hold a picked team for a while so Bot.teamTick keeps it on.
+function Bot.teamHold(cfgKey, why, secs)
+    if not Bot.team then return false end
+    Bot.team.holdKey, Bot.team.holdWhy, Bot.team.holdUntil = cfgKey, why, os.clock() + (secs or 20)
+    if Bot.teamEquip then return Bot.teamEquip(cfgKey, why) end
+    return false
 end
 function Bot.teamZone()
     local pos = here()
@@ -10424,8 +10433,7 @@ function Bot.chestSendWorld(c, label)
     -- v195: Ticket Chest puts the World 2 team on before the walk
     -- and send, and holds it 20 s so the zone loop does not undo it.
     if c.name == "Ticket Chest" and Bot.team then
-        Bot.team.holdKey, Bot.team.holdWhy, Bot.team.holdUntil = "TeamWorld2", "ticket chest", os.clock() + 20
-        if Bot.teamEquip then pcall(Bot.teamEquip, "TeamWorld2", "ticket chest") end
+        if Bot.teamHold then pcall(Bot.teamHold, "TeamWorld2", "ticket chest", 20) end
     end
     -- PROOF (v55), same shape as key chests: log BEFORE, walk,
     -- dist gate, send ONE, re-check THIS chest's Cooldowns entry.
@@ -11823,6 +11831,8 @@ function Bot.rollDice(force)
     local now = os.clock()
     if not force and (Bot.dice.at or 0) > now then return false end
     Bot.dice.at = now + 15
+    -- v196: the board game runs in World 2; put its team on first.
+    if Bot.teamHold then pcall(Bot.teamHold, "TeamWorld2", "dice", 20) end
     local kind = tostring(CFG.DiceType or "Dice")
     local via = "event"
     local ok
@@ -11870,6 +11880,8 @@ function Bot.miniTick(force)
     Bot.mini.idx = pickIdx + 1
     local g = on[pickIdx]
     if not Bot.botLive() then return 0 end
+    -- v196: minigames run in World 2; put its team on first.
+    if Bot.teamHold then pcall(Bot.teamHold, "TeamWorld2", "minigame", 20) end
     local sent = fire("StartMinigame", g.name, diff)
     task.wait(1.5)
     if dead() then return 0 end
