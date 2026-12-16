@@ -354,6 +354,13 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v185: World 2 locked islands. No spy call on a gate
+             click, so the user's idea: fly the character straight
+             up through the island column, from below the island
+             to above it, in small steps. New worldFlySweep does
+             that after the Teleport paths do not unlock it. The
+             log says "fly sweep <y0> to <y1> - UNLOCKED" or
+             "still locked".
              v184: spy now skips the script's own FireServer calls
              with checkcaller, so the log shows only the game's
              calls. Bot sends no longer fill the 40-line limit
@@ -1253,7 +1260,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 184
+local YEON_VERSION = 185
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -10908,6 +10915,60 @@ end
 
 -- Teleport to every island of a world once. Called after the unlock is
 -- proved, or straight away when the world was already open.
+-- v185: fly the body straight up through an island column,
+-- from below the island to above it, in small steps. User idea:
+-- the locked gate unlocks when the character flies bottom to top.
+-- Returns (ok, y0, y1).
+local function worldFlySweep(node, place)
+    local char = LP.Character
+    if not char then return false end
+    if not char.PrimaryPart then
+        local fp = char:FindFirstChildOfClass("BasePart")
+        if fp then pcall(function() char.PrimaryPart = fp end) end
+    end
+    local okRoot, root = pcall(function() return char.PrimaryPart end)
+    if not okRoot or not root then return false end
+    local tx, tz = nil, nil
+    local okT, pos = pcall(worldIslandTop, place)
+    if okT and pos then tx, tz = pos.X, pos.Z end
+    if not tx then
+        pcall(function()
+            local p = place:GetPivot().Position
+            tx, tz = p.X, p.Z
+        end)
+    end
+    if not tx then return false end
+    local lo, hi = nil, nil
+    for _, d in ipairs(place:GetDescendants()) do
+        if d:IsA("BasePart") then
+            local y = d.Position.Y
+            if not lo or y < lo then lo = y end
+            if not hi or y > hi then hi = y end
+        end
+    end
+    if not lo then return false end
+    local floorY = -500
+    pcall(function()
+        local f = (WS :: any).FallenPartsDestroyHeight
+        if type(f) == "number" and f == f then floorY = f end
+    end)
+    local y0 = math.max(floorY + 50, lo - 600)
+    local y1 = hi + 150
+    if y1 <= y0 then return false end
+    local step, dt = 16, 0.05
+    local y = y0
+    pcall(function() root.AssemblyLinearVelocity = Vector3.zero end)
+    while y <= y1 and not dead() do
+        pcall(function()
+            char:PivotTo(CFrame.new(tx, y, tz))
+            root.AssemblyLinearVelocity = Vector3.zero
+        end)
+        y = y + step
+        task.wait(dt)
+    end
+    return true, y0, y1
+end
+
 function Bot.worldVisit(worldName)
     local list, w = worldIslands(worldName)
     if not w then
@@ -10957,20 +11018,27 @@ function Bot.worldVisit(worldName)
                     break
                 end
             end
-            if moved then
+            local unlockedByTp = moved and (worldSpawn(place) ~= nil or worldSpawn(node) ~= nil)
+            if unlockedByTp then
                 visited += 1
-                log(("worlds %s: %d/%d %s (Teleport moved, path=%s)"):format(
+                log(("worlds %s: %d/%d %s (Teleport moved, UNLOCKED, path=%s)"):format(
                     worldName, i, #list, node.Name, tostring(sentPath)))
             else
-                -- No move: stand the body on top of the island model.
-                local ok, pos = pcall(worldIslandTop, place)
-                if ok and pos then
-                    goTo(pos)
+                -- v185: fly the body up through the island column,
+                -- from below the island to above it.
+                local okF, y0, y1 = pcall(worldFlySweep, node, place)
+                if okF and y0 then
                     visited += 1
-                    log(("worlds %s: %d/%d %s (Teleport no move, stood on island top, %.0f, %.0f, %.0f)"):format(
-                        worldName, i, #list, node.Name, pos.X, pos.Y, pos.Z))
+                    local unlocked = worldSpawn(place) ~= nil or worldSpawn(node) ~= nil
+                    log(("worlds %s: %d/%d %s (fly sweep %.0f to %.0f - %s)"):format(
+                        worldName, i, #list, node.Name, y0, y1,
+                        unlocked and "UNLOCKED" or "still locked"))
+                elseif moved then
+                    visited += 1
+                    log(("worlds %s: %d/%d %s (Teleport moved, path=%s, fly sweep skipped)"):format(
+                        worldName, i, #list, node.Name, tostring(sentPath)))
                 else
-                    log(("worlds %s: %d/%d %s (Teleport no move, no Spawn and no solid part)"):format(
+                    log(("worlds %s: %d/%d %s (Teleport no move, fly sweep failed)"):format(
                         worldName, i, #list, node.Name))
                 end
             end
