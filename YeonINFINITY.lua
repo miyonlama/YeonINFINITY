@@ -354,6 +354,8 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v186: Debug spy button renamed to SPY GAME CALLS
+             (60 s), and Bot.chestSpy default raised to 60 s.
              v185: World 2 locked islands. No spy call on a gate
              click, so the user's idea: fly the character straight
              up through the island column, from below the island
@@ -1260,7 +1262,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 185
+local YEON_VERSION = 186
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -3830,9 +3832,9 @@ caption(debugPage, "SPY")
 -- v79: learn the real call for one chest. Click the spy, then click a
 -- chest's own Unlock button in the game; the log prints the remote
 -- name and the arguments the game itself sends. v178: moved here.
-chestSpyBtn = button(debugPage, "SPY CHEST CLICKS (25 s)", COL.btn, function()
+chestSpyBtn = button(debugPage, "SPY GAME CALLS (60 s)", COL.btn, function()
     if dead() then return end
-    Bot.chestSpy(25)
+    Bot.chestSpy(60)
 end)
 local function updateSelf(force)
     local body = fetchScript()
@@ -10631,7 +10633,7 @@ end
 -- game itself uses for that chest.
 Bot.spy = nil
 function Bot.chestSpy(seconds)
-    seconds = tonumber(seconds) or 25
+    seconds = tonumber(seconds) or 60
     local gm = nil
     pcall(function() gm = getrawmetatable(game) end)
     if not gm or type(gm.__namecall) ~= "function" then
@@ -10666,7 +10668,7 @@ function Bot.chestSpy(seconds)
         return old(self, ...)
     end)
     Bot.spy = { gm = gm, old = old, gen = gen }
-    log(("spy on for %ds (game calls only) | click a chest Unlock or a locked island gate now"):format(seconds))
+    log(("spy on for %ds (game calls only) | do the action in game now"):format(seconds))
     task.delay(seconds, function()
         local cur = Bot.spy
         if not cur or cur.gen ~= gen then return end
