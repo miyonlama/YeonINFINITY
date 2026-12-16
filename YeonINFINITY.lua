@@ -22,9 +22,13 @@
              counting, pickups and remotes. One report block copies
              to the clipboard; offline fake-game tests cover cost
              parsing, the finder and teleport targets.
-     Pickups: Rendered.Pickups holds coin and gem models. The game's own
-             client collects them when you stand within 7.5 studs, so the bot
-             walks to the nearest one and lets the game fire CollectPickup.
+     Pickups: Remotes.Pickups.CollectPickup (FireServer with one
+             uuid id). The bot collects announced and ground
+             uuid pickups by remote, strips the ghost model, and
+             drops the id from the game pickup table. If the remote
+             is missing or a send fails, it walks to the nearest
+             uuid pickup (within PickupRange) and lets the game
+             client collect it. Gifts are never sent.
      Rwds:   Prizes tab of Quests. Remote "ClaimPrize", row number. Milestone
              rewards arrive on rank up by themselves; the tab only watches.
              Daily:    remote "DailyRewardClaimStars" (one login gift per day).
@@ -354,6 +358,13 @@
              refresh only while the Pass tab is shown.
              Old loads now disconnect their saved links
              on update, so reloads stop piling up.
+             v191: CollectPickup remote collector checked. It was
+             already in the file (v96, strict uuid-only, ghost
+             strip and drop). Fixed collectId: an id is marked sent
+             only after pcall succeeds. Added the walk fallback:
+             if the remote is missing or a send fails, the bot
+             walks to the nearest uuid pickup inside PickupRange
+             and lets the game client collect it.
              v190: real unlock remote found by spy:
              FireServer("UnlockWorld", "Seven Seas"). World 2 and
              World 3 buttons now send fire("UnlockWorld", <world>).
@@ -1285,7 +1296,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 190
+local YEON_VERSION = 191
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -8717,12 +8728,18 @@ end
 local function collectId(r, id)
     if not Bot.botLive() then return false end
     if Pickups.sentIds[id] or Pickups.gifts[id] then return false end
-    Pickups.sentIds[id] = true
+    -- v191: mark sent only after the send succeeds; a failed send
+    -- is retried and triggers the walk fallback.
     local ok = pcall(function() r:FireServer(id) end)
-    if ok then Pickups.sent += 1 end
+    if not ok then
+        Pickups.failAt = os.clock()
+        return false
+    end
+    Pickups.sentIds[id] = true
+    Pickups.sent += 1
     removeVisual(findVisual(id))
     Pickups.drop(id)
-    return ok
+    return true
 end
 function Pickups.sendId(id)
     local r = Pickups.remote()
@@ -8872,6 +8889,38 @@ task.spawn(function()
     Pickups.watcherOn = false
 end)
 
+-- v191: walk fallback. Used only when the CollectPickup remote is
+-- missing or a send fails. Walks to the nearest uuid pickup model
+-- inside CFG.PickupRange; the game's own client collects it when
+-- the player is within 7.5 studs. Never sends the remote.
+function Pickups.walkOne()
+    local pos = here()
+    if pos == Vector3.zero then return false end
+    local best, bestD = nil, nil
+    for _, f in ipairs(pickupFolders()) do
+        for _, c in ipairs(f:GetChildren()) do
+            if isUuid(c.Name) and not Pickups.gifts[c.Name] and not Pickups.hidden[c]
+                and not Pickups.sentIds[c.Name] then
+                local p = nil
+                pcall(function()
+                    if c:IsA("Model") then p = c:GetPivot().Position
+                    else p = c:GetBoundingBox().Position end
+                end)
+                if p then
+                    local d = (p - pos).Magnitude
+                    if d <= (CFG.PickupRange or 30) and (not bestD or d < bestD) then
+                        best, bestD = p, d
+                    end
+                end
+            end
+        end
+    end
+    if not best then return false end
+    Pickups.walked = (Pickups.walked or 0) + 1
+    pcall(function() goTo(best + Vector3.new(0, 4, 0), 4) end)
+    return true
+end
+
 -- v100: remote collector by pickup id, with ghost strip. The sweep
 -- sends only uuid-named models (announced or pre-loaded pickups);
 -- every sent model is stripped at once, so nothing fake stays drawn
@@ -8886,9 +8935,12 @@ function Bot.collectPickups()
     Pick.at = now + CFG.PickupEvery
     local r = Pickups.remote()
     if not r then
-        if pickLabel then pickLabel.Text = "pickups: remote NOT FOUND" end
+        -- v191: remote missing - walk fallback.
+        Pickups.walkOne()
+        if pickLabel then pickLabel.Text = "pickups: remote NOT FOUND - walking fallback" end
         return 0
     end
+    local passStart = now
     -- v101: mark the hold wanted; the single watcher thread above
     -- taps and releases it. No per-pass thread is spawned here.
     Pickups.holdWanted = true
@@ -8924,11 +8976,13 @@ function Bot.collectPickups()
             end
         end
     end
+    -- v191: any failed send this pass -> walk to the nearest one.
+    if (Pickups.failAt or 0) > passStart then Pickups.walkOne() end
     -- The single watcher releases the hold in the background. The
     -- tick never waits and no per-pass thread is spawned.
     if pickLabel then
-        pickLabel.Text = ("pickups: %d on ground | %d sent | %d collected | %d stripped | %d dropped | remote ok"):format(
-            ground, Pickups.sent, Pickups.got, Pickups.stripped, Pickups.dropped)
+        pickLabel.Text = ("pickups: %d on ground | %d sent | %d collected | %d stripped | %d dropped | %d walked | remote ok"):format(
+            ground, Pickups.sent, Pickups.got, Pickups.stripped, Pickups.dropped, Pickups.walked or 0)
     end
     return ground
 end
