@@ -371,6 +371,11 @@
              SkipMinigameCooldown(game) for Super Ticket.
              v196: minigames and dice put the World 2 team on while
              they run (Bot.teamHold TeamWorld2, 20 s hold per send).
+             v200: team holds are scoped. Ticket Chest releases the
+             World 2 team and puts the place team back as soon as its
+             send ends; dice/minigame holds release after their action.
+             A non-Ticket world chest send is skipped while another
+             feature holds the team, so Ticket team stays Ticket-only.
              v195: Ticket Chest uses the World 2 team. The chest
              pass sets a 20 s team hold to TeamWorld2 before the
              Ticket Chest walk/send. Hatching still wins for 8 s.
@@ -1350,7 +1355,7 @@ local SCRIPT_URL = "https://raw.githubusercontent.com/miyonlama/YeonINFINITY/mai
 -- Version marker. The Debug check reads this value out of the
 -- fetched hosted file and compares it with the running copy. Raise
 -- it by 1 for every deploy.
-local YEON_VERSION = 199
+local YEON_VERSION = 200
 -- v157: the error banner at the end of the file is outside the pcall,
 -- so the version must leave the pcall too. A local made inside reads
 -- as nil out there ("YEON LOAD ERROR vnil").
@@ -3699,7 +3704,7 @@ Bot.teamNowBtn = button(Bot.teamPage, "EQUIP TEAM FOR THIS PLACE NOW", COL.btn, 
     setFooter(ok and "team equip sent" or "no team picked for this place")
 end)
 spacer(Bot.teamPage, 2)
-infoLabel(Bot.teamPage, "v196: Pet teams via EquipTeam(n), n = team number in the game menu (spy: EquipTeam 3 -> TeamEquipped 3). List size: live d.Teams count, else Pets Mastery: level 7 = 2 teams, 13 = +2, 16 = +3, 17 = +4. Hatching team goes on before every hatch and wins for 8 s after. Ticket Chest, minigames and dice use World 2 team and hold it 20 s. Other places pick by where you stand: near Ice Palace = ice shard, near Christmas26 Spawn = candycane, else WorldUtil world (Minigame Paradise = world 2, Seven Seas = world 3, all other = world 1).", 140)
+infoLabel(Bot.teamPage, "v196: Pet teams via EquipTeam(n), n = team number in the game menu (spy: EquipTeam 3 -> TeamEquipped 3). List size: live d.Teams count, else Pets Mastery: level 7 = 2 teams, 13 = +2, 16 = +3, 17 = +4. Hatching team goes on before every hatch and wins for 8 s after. Ticket Chest, minigames and dice use World 2 team only while their own action runs; the hold is released after, so other chests do not get the Ticket team. Other places pick by where you stand: near Ice Palace = ice shard, near Christmas26 Spawn = candycane, else WorldUtil world (Minigame Paradise = world 2, Seven Seas = world 3, all other = world 1).", 140)
 
 -- Shrines (v88)
 addTab("Shrine")
@@ -4780,9 +4785,22 @@ end
 -- Hold a picked team for a while so Bot.teamTick keeps it on.
 function Bot.teamHold(cfgKey, why, secs)
     if not Bot.team then return false end
+    if not CFG.AutoTeams then return false end
     Bot.team.holdKey, Bot.team.holdWhy, Bot.team.holdUntil = cfgKey, why, os.clock() + (secs or 20)
     if Bot.teamEquip then return Bot.teamEquip(cfgKey, why) end
     return false
+end
+-- v200: drop a hold and put this place's team back at once.
+function Bot.teamRelease(why)
+    local T = Bot.team
+    if not T or not T.holdKey then return false end
+    if why and T.holdWhy ~= why then return false end
+    T.holdKey, T.holdWhy, T.holdUntil = nil, nil, -100
+    if CFG.AutoTeams and Bot.teamZone and Bot.teamEquip then
+        local key, zwhy = Bot.teamZone()
+        return Bot.teamEquip(key, zwhy, true)
+    end
+    return true
 end
 function Bot.teamZone()
     local pos = here()
@@ -10475,10 +10493,22 @@ function Bot.chestSendWorld(c, label)
     end
     if (Bot.chests.nextAt[c.name] or 0) > now then return end
     if Bot.chests.confirming[c.name] then return end
-    -- v195: Ticket Chest puts the World 2 team on before the walk
-    -- and send, and holds it 20 s so the zone loop does not undo it.
+    -- v200: Ticket Chest uses the World 2 team only for its own walk
+    -- and send. The hold stops the zone loop while the chest runs,
+    -- then it is released and the place team goes back on, so other
+    -- chests never inherit the Ticket team. A chest send that falls
+    -- inside another feature's hold (dice/minigame) is skipped.
+    if c.name ~= "Ticket Chest" and CFG.AutoTeams and Bot.team then
+        local T = Bot.team
+        if T.holdKey and os.clock() < (T.holdUntil or 0) then return end
+    end
+    local ticketHeld = false
     if c.name == "Ticket Chest" and Bot.team then
-        if Bot.teamHold then pcall(Bot.teamHold, "TeamWorld2", "ticket chest", 20) end
+        if Bot.teamHold then ticketHeld = pcall(Bot.teamHold, "TeamWorld2", "ticket chest", 20) and true or false end
+    end
+    local function ticketRelease()
+        if ticketHeld and Bot.teamRelease then pcall(Bot.teamRelease, "ticket chest") end
+        ticketHeld = false
     end
     -- PROOF (v55), same shape as key chests: log BEFORE, walk,
     -- dist gate, send ONE, re-check THIS chest's Cooldowns entry.
@@ -10492,6 +10522,7 @@ function Bot.chestSendWorld(c, label)
     if dist == nil or dist > 20 then
         log(("world chest REJECT %s | dist %s > 20 (prompt range) - not sent"):format(c.name, dist ~= nil and tostring(math.floor(dist)) or "?"))
         Bot.chests.nextAt[c.name] = os.clock() + (chestNoProof(c) and c.cd or 60)
+        ticketRelease()
         return
     end
     -- Infinity and Ticket have no cooldown field, so a send can never
@@ -10509,6 +10540,7 @@ function Bot.chestSendWorld(c, label)
     if not sentOne then
         Bot.chests.nextAt[c.name] = now + (chestNoProof(c) and c.cd or 60)
         log(("world chest REJECT %s | local send failed (no remote)"):format(c.name))
+        ticketRelease()
         return
     end
     -- Local timer is only a fallback until fresh data lands; the
@@ -10516,6 +10548,7 @@ function Bot.chestSendWorld(c, label)
     -- of THIS chest's entry (whole-token match, v55).
     Bot.chests.nextAt[c.name] = os.clock() + c.cd
     chestConfirmBg(c, label, before, false, nil)
+    ticketRelease()
 end
 
 -- Rift chest presence: the game spawns rift chests as children of
@@ -11918,7 +11951,8 @@ function Bot.rollDice(force)
     if not force and (Bot.dice.at or 0) > now then return false end
     Bot.dice.at = now + 15
     -- v196: the board game runs in World 2; put its team on first.
-    if Bot.teamHold then pcall(Bot.teamHold, "TeamWorld2", "dice", 20) end
+    local diceHeld = false
+    if Bot.teamHold then diceHeld = pcall(Bot.teamHold, "TeamWorld2", "dice", 20) and true or false end
     local kind = tostring(CFG.DiceType or "Dice")
     local via = "event"
     local ok
@@ -11935,6 +11969,7 @@ function Bot.rollDice(force)
     if force or not ok or Bot.dice.n % 4 == 1 then
         log("board game: RollDice(" .. kind .. ") via " .. via .. " | " .. (ok and "sent" or "FAILED"))
     end
+    if diceHeld and Bot.teamRelease then pcall(Bot.teamRelease, "dice") end
     return ok
 end
 
@@ -11962,17 +11997,23 @@ function Bot.miniTick(force)
     local diff = Bot.miniDiffFor(g)
     if not Bot.botLive() then return 0 end
     -- v196: minigames run in World 2; put its team on first.
-    if Bot.teamHold then pcall(Bot.teamHold, "TeamWorld2", "minigame", 20) end
+    local miniHeld = false
+    if Bot.teamHold then miniHeld = pcall(Bot.teamHold, "TeamWorld2", "minigame", 20) and true or false end
+    local function miniRelease()
+        if miniHeld and Bot.teamRelease then pcall(Bot.teamRelease, "minigame") end
+        miniHeld = false
+    end
     local sent = fire("StartMinigame", g.name, diff)
     task.wait(1.5)
-    if dead() then return 0 end
+    if dead() then miniRelease() return 0 end
     local fin = fire("FinishMinigame")
     local skip = false
     if CFG.AutoSuperTicket then
         task.wait(0.5)
-        if dead() then return 0 end
+        if dead() then miniRelease() return 0 end
         skip = fire("SkipMinigameCooldown", g.name)
     end
+    miniRelease()
     local moved = nil
     if sent and fin and CFG.MiniAuto then
         local oldD, newD = Bot.miniAdvance(g)
